@@ -1,4 +1,4 @@
-//! 插件运行时：把 [`HostApi`] 的 22 个能力接到基座真实实现上。
+//! 插件运行时：把 [`HostApi`] 的 23 个能力接到基座真实实现上。
 //!
 //! ## 为什么所有出网流量必须走这里
 //!
@@ -209,7 +209,7 @@ extern "C" fn h_http(req: *const c_char) -> *mut c_char {
         audit_event(
             &plugin_id(),
             "http",
-            json!({"url": fr.url, "status": resp.status, "bytes": resp.body.len()}),
+            json!({"url": fr.url, "status": resp.status, "bytes": resp.bytes}),
         );
         Ok(resp.to_json())
     })
@@ -1127,46 +1127,215 @@ extern "C" fn h_kv_put(req: *const c_char) -> *mut c_char {
     })
 }
 
+/// 插件给的扩展名：只允许短小的字母数字（防止 `..` / 路径分隔 / 超长后缀）。
+fn safe_ext(ext: &str) -> Option<String> {
+    let e: String = ext
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(8)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if e.is_empty() || e.len() != ext.trim_start_matches('.').len() {
+        return None;
+    }
+    Some(e)
+}
+
+/// mime → 默认扩展名。插件可显式给 `ext` 覆盖。
+fn ext_for_mime(mime: &str) -> &'static str {
+    match mime {
+        "text/html" => "html",
+        "application/json" => "json",
+        "text/csv" => "csv",
+        "text/markdown" => "md",
+        "image/png" => "png",
+        "image/jpeg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        "image/svg+xml" => "svg",
+        "application/pdf" => "pdf",
+        "application/zip" => "zip",
+        "video/mp4" => "mp4",
+        "video/mp2t" => "ts",
+        "audio/mpeg" => "mp3",
+        "audio/mp4" => "m4a",
+        "application/octet-stream" => "bin",
+        _ => "txt",
+    }
+}
+
+/// 文件名净化：只留安全字符，禁路径分隔。
+fn safe_file_name(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(120)
+        .collect()
+}
+
+/// 原始结果落盘。
+///
+/// 支持三种写模式，都是为了"能续传、能存二进制"：
+/// - `content`（文本，老用法）或 `content_b64`（任意字节）；
+/// - `offset` 指定写入位置：给了就是定位写（续传），不给就新建/覆盖；
+/// - `file` 指定固定文件名：不给则按 `name-<毫秒>.<ext>` 生成。
 extern "C" fn h_raw_store(req: *const c_char) -> *mut c_char {
     guard(move || {
         let v = parse_arg(req)?;
-        let name = v
-            .get("name")
-            .and_then(Value::as_str)
-            .ok_or("缺少 name")?
-            .to_string();
-        let content = v.get("content").and_then(Value::as_str).unwrap_or("");
+        let name = v.get("name").and_then(Value::as_str).unwrap_or("raw");
         let mime = v.get("mime").and_then(Value::as_str).unwrap_or("text/plain");
         let env = need_env()?;
 
-        // 文件名净化：插件给的 name 不能带路径
-        let safe: String = name
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '_' })
-            .take(80)
-            .collect();
-        let ext = match mime {
-            "text/html" => "html",
-            "application/json" => "json",
-            _ => "txt",
+        // 内容：优先二进制（content_b64），否则文本
+        let data: Vec<u8> = if let Some(b64) = v.get("content_b64").and_then(Value::as_str) {
+            codec::b64_decode(b64)
+        } else {
+            v.get("content")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .as_bytes()
+                .to_vec()
         };
+
+        let ext = v
+            .get("ext")
+            .and_then(Value::as_str)
+            .and_then(safe_ext)
+            .unwrap_or_else(|| ext_for_mime(mime).to_string());
+
+        let file = match v.get("file").and_then(Value::as_str) {
+            Some(f) if !f.trim().is_empty() => {
+                let f = safe_file_name(f.trim());
+                if f.is_empty() {
+                    return Err("file 净化后为空".into());
+                }
+                f
+            }
+            _ => format!("{}-{}.{ext}", safe_file_name(name), now_ms()),
+        };
+
         let dir = env.data_dir.join("raw");
         std::fs::create_dir_all(&dir).map_err(|e| format!("创建目录失败：{e}"))?;
-        let file = format!("{safe}-{}.{ext}", now_ms());
         let path = dir.join(&file);
-        std::fs::write(&path, content).map_err(|e| format!("写文件失败：{e}"))?;
-        let sha = digest::sha256_hex(content.as_bytes());
+
+        let offset = v.get("offset").and_then(Value::as_u64);
+        let written = data.len();
+        let bytes = match offset {
+            Some(off) => {
+                let off = off as usize;
+                // 定位写只允许"接在已有内容后面"，否则会造出空洞垃圾文件
+                let cur = std::fs::metadata(&path).map(|m| m.len() as usize).unwrap_or(0);
+                if off > cur {
+                    return Err(format!("offset {off} 超过当前文件长度 {cur}"));
+                }
+                let mut f = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(&path)
+                    .map_err(|e| format!("打开文件失败：{e}"))?;
+                use std::io::{Seek, SeekFrom, Write};
+                f.seek(SeekFrom::Start(off as u64))
+                    .map_err(|e| format!("定位失败：{e}"))?;
+                f.write_all(&data).map_err(|e| format!("写文件失败：{e}"))?;
+                off + written
+            }
+            None => {
+                std::fs::write(&path, &data).map_err(|e| format!("写文件失败：{e}"))?;
+                written
+            }
+        };
+
+        // 摘要默认只在"整文件写"时算；分片写由插件在最后一片显式要
+        let want_digest = v
+            .get("digest")
+            .and_then(Value::as_bool)
+            .unwrap_or(offset.is_none());
+        let sha = if want_digest {
+            std::fs::read(&path)
+                .ok()
+                .map(|b| digest::sha256_hex(&b))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+
         audit_event(
             &plugin_id(),
             "raw_store",
-            json!({"file": file, "bytes": content.len(), "sha256": sha}),
+            json!({
+                "file": file,
+                "written": written,
+                "bytes": bytes,
+                "offset": offset,
+            }),
         );
-        Ok(json!({
+        let mut out = json!({
             "handle": format!("raw:{file}"),
+            "file": file,
             "path": path.to_string_lossy(),
-            "sha256": sha,
-            "bytes": content.len(),
-        }))
+            "written": written,
+            "bytes": bytes,
+        });
+        if !sha.is_empty() {
+            out["sha256"] = Value::String(sha);
+        }
+        Ok(out)
+    })
+}
+
+/// 已落盘文件的元信息（续传前查"已经下到第几字节"）。
+extern "C" fn h_raw_stat(req: *const c_char) -> *mut c_char {
+    guard(move || {
+        let v = parse_arg(req)?;
+        // 接受 name / file / handle（handle 形如 `raw:xxx`）
+        let raw = v
+            .get("file")
+            .and_then(Value::as_str)
+            .or_else(|| v.get("handle").and_then(Value::as_str))
+            .or_else(|| v.get("name").and_then(Value::as_str))
+            .ok_or("缺少 name / file / handle")?;
+        let fname = raw.trim().strip_prefix("raw:").unwrap_or(raw.trim());
+        let fname = safe_file_name(fname);
+        if fname.is_empty() {
+            return Err("文件名净化后为空".into());
+        }
+        let env = need_env()?;
+        let path = env.data_dir.join("raw").join(&fname);
+        let meta = std::fs::metadata(&path).ok();
+        let bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        let mtime_ms = meta
+            .as_ref()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let want_digest = v.get("digest").and_then(Value::as_bool).unwrap_or(false);
+        let sha = if want_digest && bytes > 0 {
+            std::fs::read(&path)
+                .ok()
+                .map(|b| digest::sha256_hex(&b))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let mut out = json!({
+            "handle": format!("raw:{fname}"),
+            "file": fname,
+            "path": path.to_string_lossy(),
+            "exists": meta.is_some(),
+            "bytes": bytes,
+            "mtime_ms": mtime_ms,
+        });
+        if !sha.is_empty() {
+            out["sha256"] = Value::String(sha);
+        }
+        Ok(out)
     })
 }
 
@@ -1248,6 +1417,7 @@ pub fn build_table(perms: &[String]) -> HostApi {
     }
     if has("raw_store") {
         api.raw_store = Some(h_raw_store);
+        api.raw_stat = Some(h_raw_stat);
     }
     // 审计与日志恒开放：它们不产生外部副作用，且是追责所必需
     api.audit = Some(h_audit);
@@ -1402,6 +1572,74 @@ mod tests {
         // 文件名已净化：不含路径分隔
         let fname = path.file_name().unwrap().to_string_lossy().to_string();
         assert!(!fname.contains('/'), "{fname}");
+    }
+
+    #[test]
+    fn raw_store_append_and_stat() {
+        install_env(env_with_rt());
+        let api = build_table(&["raw_store".into()]);
+        let file = format!("append_test_{}.bin", std::process::id());
+
+        // 第一片
+        let a = call(
+            api.raw_store,
+            &json!({"name": "x", "file": file, "content_b64": "AAEC", "ext": "bin"}),
+        );
+        assert_eq!(a["ok"], true, "{a}");
+        assert_eq!(a["bytes"], 3);
+        assert_eq!(a["written"], 3);
+        assert_eq!(a["sha256"].as_str().unwrap().len(), 64, "整文件写默认算摘要");
+
+        // 查长度
+        let st = call(api.raw_stat, &json!({"file": file}));
+        assert_eq!(st["exists"], true);
+        assert_eq!(st["bytes"], 3);
+
+        // 续写：定位到末尾追加
+        let b = call(
+            api.raw_store,
+            &json!({"file": file, "content_b64": "AwQF", "offset": 3}),
+        );
+        assert_eq!(b["bytes"], 6);
+        assert_eq!(b["written"], 3);
+        assert!(b.get("sha256").is_none(), "分片写默认不算摘要");
+
+        // 最后一片要摘要
+        let c = call(
+            api.raw_store,
+            &json!({"file": file, "content_b64": "", "offset": 6, "digest": true}),
+        );
+        assert_eq!(c["sha256"].as_str().unwrap().len(), 64);
+
+        // offset 超过当前长度必须拒绝（否则会写出空洞文件）
+        let bad = call(api.raw_store, &json!({"file": file, "content_b64": "AA", "offset": 99}));
+        assert_eq!(bad["ok"], false);
+        assert!(bad["error"].as_str().unwrap().contains("超过当前文件长度"));
+
+        // 内容确实是 6 字节
+        let p = PathBuf::from(a["path"].as_str().unwrap());
+        assert_eq!(std::fs::read(&p).unwrap().len(), 6);
+    }
+
+    #[test]
+    fn raw_stat_missing_is_not_error() {
+        install_env(env_with_rt());
+        let api = build_table(&["raw_store".into()]);
+        let st = call(api.raw_stat, &json!({"name": "no_such_file_abcdef"}));
+        assert_eq!(st["ok"], true, "不存在不是错误，交给调用方判断");
+        assert_eq!(st["exists"], false);
+        assert_eq!(st["bytes"], 0);
+    }
+
+    #[test]
+    fn raw_store_ext_is_whitelisted() {
+        assert_eq!(safe_ext("png").unwrap(), "png");
+        assert_eq!(safe_ext(".PNG").unwrap(), "png");
+        assert!(safe_ext("../../etc").is_none(), "路径分隔不能进扩展名");
+        assert!(safe_ext("a".repeat(20).as_str()).is_none(), "超长后缀拒绝");
+        assert_eq!(ext_for_mime("video/mp4"), "mp4");
+        assert_eq!(ext_for_mime("application/octet-stream"), "bin");
+        assert_eq!(ext_for_mime("谁说/这个"), "txt");
     }
 
     #[test]

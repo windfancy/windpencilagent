@@ -91,6 +91,13 @@ pub struct HostApi {
     /// 本机信息：`{what:"net"}` → `{ok,interfaces:[{name,addr,prefix}],routes:[..]}`；
     /// `{what:"host"}` → `{ok,hostname,user,os}`
     pub sysinfo: Option<JsonCallFn>,
+
+    /// 已落盘文件元信息：`{name}` / `{file}` / `{handle}` →
+    /// `{ok,exists,bytes,sha256,path,mtime_ms}`
+    ///
+    /// 断点续传要知道"已经下到第几字节"，必须能查文件长度而不把内容读回来。
+    /// 与 `raw_store` 同一权限位（`raw_store`）。
+    pub raw_stat: Option<JsonCallFn>,
 }
 
 // SAFETY: 整张表只含函数指针与整数，跨线程只读共享安全。
@@ -128,6 +135,7 @@ impl HostApi {
             udp: None,
             tls_cert: None,
             sysinfo: None,
+            raw_stat: None,
         }
     }
 }
@@ -160,10 +168,11 @@ mod tests {
 
     #[test]
     fn layout_is_stable() {
-        // 指针 8 字节平台上：2 个 u32（8）+ 22 个函数指针（176）= 184。
-        // 这条断言是"两边结构体漂移"的守门员——改了布局必须同步改这里并升 ABI 版本。
+        // 指针 8 字节平台上：2 个 u32（8）+ 23 个函数指针（184）= 192。
+        // 这条断言是"两边结构体漂移"的守门员——改布局必须同步改这里；
+        // 末尾追加字段属于兼容变更，不改 `ABI_VERSION`。
         let ptr = std::mem::size_of::<usize>();
-        assert_eq!(HostApi::SIZE as usize, 8 + 22 * ptr);
+        assert_eq!(HostApi::SIZE as usize, 8 + 23 * ptr);
         assert_eq!(HostApi::empty().size, HostApi::SIZE);
         assert_eq!(HostApi::empty().abi_version, ABI_VERSION);
     }

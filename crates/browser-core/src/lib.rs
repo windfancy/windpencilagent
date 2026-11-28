@@ -59,6 +59,13 @@ impl Default for NetBudget {
 }
 
 impl NetBudget {
+    /// 单请求正文上限的硬天花板。
+    ///
+    /// 插件可以按请求要更大的 `max_bytes`（下载分片用），但不能无限要——
+    /// 正文会以 base64 塞进 JSON 跨 FFI 边界，几十 MB 的串会让内存翻倍。
+    /// 分片下载按 4~8MB 走，64MB 留足余量。
+    pub const MAX_BODY_CEILING: usize = 64 * 1024 * 1024;
+
     /// 按配置 `[net]` 生成预算。
     ///
     /// 只覆盖配置里真有对应项的三个：请求超时、单域 QPS、User-Agent（UA 由
@@ -369,6 +376,13 @@ pub struct FetchReq {
     pub body: Option<String>,
     pub timeout_ms: Option<u64>,
     pub follow: bool,
+    /// 按字节返回（`body_b64`），不做 UTF-8 容错解码。
+    ///
+    /// 文本页面走 `body` 方便直接用；图片/音视频/压缩包等二进制必须置 true，
+    /// 否则会被 `from_utf8_lossy` 破坏成不可逆的乱码。
+    pub binary: bool,
+    /// 本次响应的字节上限；`None` 用预算默认值，超过天花板按天花板截。
+    pub max_bytes: Option<usize>,
 }
 
 impl FetchReq {
@@ -380,6 +394,8 @@ impl FetchReq {
             body: None,
             timeout_ms: None,
             follow: true,
+            binary: false,
+            max_bytes: None,
         }
     }
 
@@ -391,7 +407,21 @@ impl FetchReq {
             body: Some(body.into()),
             timeout_ms: None,
             follow: true,
+            binary: false,
+            max_bytes: None,
         }
+    }
+
+    /// 要求按原始字节返回（二进制下载 / 分片）。
+    pub fn as_binary(mut self) -> Self {
+        self.binary = true;
+        self
+    }
+
+    /// 本次响应的字节上限（会被 [`NetBudget::MAX_BODY_CEILING`] 截断）。
+    pub fn max_bytes(mut self, n: usize) -> Self {
+        self.max_bytes = Some(n);
+        self
     }
 
     pub fn header(mut self, k: impl Into<String>, v: impl Into<String>) -> Self {
@@ -399,7 +429,7 @@ impl FetchReq {
         self
     }
 
-    /// 从插件传来的 JSON 解析（`{method,url,headers,body,timeout_ms,follow}`）。
+    /// 从插件传来的 JSON 解析（`{method,url,headers,body,timeout_ms,follow,binary,max_bytes}`）。
     pub fn from_json(v: &Value) -> Result<Self, String> {
         let url = v
             .get("url")
@@ -433,6 +463,10 @@ impl FetchReq {
             body: v.get("body").and_then(Value::as_str).map(str::to_string),
             timeout_ms: v.get("timeout_ms").and_then(Value::as_u64),
             follow: v.get("follow").and_then(Value::as_bool).unwrap_or(true),
+            binary: v.get("binary").and_then(Value::as_bool).unwrap_or(false),
+            max_bytes: v.get("max_bytes").and_then(Value::as_u64).map(|n| {
+                (n as usize).min(NetBudget::MAX_BODY_CEILING)
+            }),
         })
     }
 }
@@ -442,11 +476,17 @@ impl FetchReq {
 pub struct FetchResp {
     pub status: u16,
     pub headers: Vec<(String, String)>,
+    /// 文本正文（二进制请求时为空串）。
     pub body: String,
+    /// 二进制正文（仅 `binary: true` 时返回，base64）。
+    pub body_b64: Option<String>,
+    /// 实际拿到的字节数（截断前）。
+    pub bytes: usize,
+    /// 本次响应是否被字节上限截断。
+    pub truncated: bool,
     pub final_url: String,
     pub elapsed_ms: u64,
     pub redirects: u32,
-    pub truncated: bool,
 }
 
 impl FetchResp {
@@ -463,16 +503,21 @@ impl FetchResp {
             .iter()
             .map(|(k, v)| (k.clone(), Value::String(v.clone())))
             .collect();
-        json!({
+        let mut out = json!({
             "ok": true,
             "status": self.status,
             "headers": Value::Object(headers),
             "body": self.body,
+            "bytes": self.bytes,
             "final_url": self.final_url,
             "elapsed_ms": self.elapsed_ms,
             "redirects": self.redirects,
             "truncated": self.truncated,
-        })
+        });
+        if let Some(b) = &self.body_b64 {
+            out["body_b64"] = Value::String(b.clone());
+        }
+        out
     }
 }
 
@@ -643,15 +688,18 @@ impl Browser {
                     let next = textx::resolve_url(&url, &loc);
                     if next.is_empty() {
                         // 落到 javascript: 之类，视为终点
-                        let body_text = self.read_body(resp).await?;
+                        let (body, body_b64, bytes, truncated) =
+                            self.read_body(resp, &req).await?;
                         return Ok(FetchResp {
                             status,
                             headers,
-                            body: body_text.0,
+                            body,
+                            body_b64,
+                            bytes,
                             final_url: url,
                             elapsed_ms: started.elapsed().as_millis() as u64,
                             redirects,
-                            truncated: body_text.1,
+                            truncated,
                         });
                     }
                     // 303 或 302/301 后浏览器会改 GET；307/308 保持方法与 body
@@ -673,12 +721,14 @@ impl Browser {
                 }
             }
 
-            let (text, truncated) = self.read_body(resp).await?;
+            let (body, body_b64, bytes, truncated) = self.read_body(resp, &req).await?;
             self.fetches.fetch_add(1, Ordering::Relaxed);
             return Ok(FetchResp {
                 status,
                 headers,
-                body: text,
+                body,
+                body_b64,
+                bytes,
                 final_url: url,
                 elapsed_ms: started.elapsed().as_millis() as u64,
                 redirects,
@@ -687,16 +737,38 @@ impl Browser {
         }
     }
 
-    async fn read_body(&self, resp: reqwest::Response) -> Result<(String, bool), String> {
+    /// 读取响应体。
+    ///
+    /// 文本走容错解码（不追求字符集还原）；`binary` 请求保留原始字节并以 base64 返回，
+    /// 因为 `from_utf8_lossy` 对二进制是不可逆破坏（图片/音视频会变成一片 U+FFFD）。
+    async fn read_body(
+        &self,
+        resp: reqwest::Response,
+        req: &FetchReq,
+    ) -> Result<(String, Option<String>, usize, bool), String> {
         let bytes = resp.bytes().await.map_err(|e| format!("读取响应失败：{e}"))?;
-        let truncated = bytes.len() > self.budget.max_body_bytes;
-        let slice = if truncated {
-            &bytes[..self.budget.max_body_bytes]
-        } else {
-            &bytes[..]
-        };
+        let limit = req
+            .max_bytes
+            .unwrap_or(self.budget.max_body_bytes)
+            .min(NetBudget::MAX_BODY_CEILING);
+        let truncated = bytes.len() > limit;
+        let slice = if truncated { &bytes[..limit] } else { &bytes[..] };
+        let total = bytes.len();
+        if req.binary {
+            return Ok((
+                String::new(),
+                Some(wpa_kit::codec::b64_encode(slice)),
+                total,
+                truncated,
+            ));
+        }
         // 不追求字符集还原：非 UTF-8 用容错解码（渗透场景多为 ASCII 协议）
-        Ok((String::from_utf8_lossy(slice).to_string(), truncated))
+        Ok((
+            String::from_utf8_lossy(slice).to_string(),
+            None,
+            total,
+            truncated,
+        ))
     }
 
     /// 批量抓取（并发 + 限流都在内部；插件只给"我要发这些"）。
@@ -891,6 +963,8 @@ mod tests {
             status: 200,
             headers: vec![("Server".into(), "nginx".into())],
             body: "hi".into(),
+            body_b64: None,
+            bytes: 2,
             final_url: "http://a/".into(),
             elapsed_ms: 12,
             redirects: 1,
@@ -900,5 +974,29 @@ mod tests {
         assert_eq!(v["ok"], true);
         assert_eq!(v["status"], 200);
         assert_eq!(v["headers"]["Server"], "nginx");
+        assert_eq!(v["bytes"], 2);
+        assert!(v.get("body_b64").is_none(), "文本响应不带 base64");
+    }
+
+    #[test]
+    fn fetch_req_binary_roundtrip() {
+        let req = FetchReq::get("http://a/x.png").as_binary().max_bytes(8 * 1024 * 1024);
+        assert!(req.binary);
+        assert_eq!(req.max_bytes, Some(8 * 1024 * 1024));
+        let back = FetchReq::from_json(&json!({
+            "url": "http://a/x.png",
+            "binary": true,
+            "max_bytes": 8 * 1024 * 1024,
+        }))
+        .unwrap();
+        assert!(back.binary);
+        assert_eq!(back.max_bytes, Some(8 * 1024 * 1024));
+        // 超过天花板的请求要被压到天花板，而不是原样接受
+        let huge = FetchReq::from_json(&json!({"url": "http://a/", "max_bytes": 1u64 << 40})).unwrap();
+        assert_eq!(huge.max_bytes, Some(NetBudget::MAX_BODY_CEILING));
+        // 老插件不带这些字段时仍是纯文本语义
+        let plain = FetchReq::from_json(&json!({"url": "http://a/"})).unwrap();
+        assert!(!plain.binary);
+        assert_eq!(plain.max_bytes, None);
     }
 }
