@@ -571,6 +571,7 @@ mod tests {
             target: "127.0.0.1".into(),
             risk: RiskLevel::Low,
             approved: true,
+            workspace: Default::default(),
         }
     }
 

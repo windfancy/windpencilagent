@@ -274,6 +274,10 @@ pub struct ChatSession {
     persist_profile: String,
     /// 工作区根（R5-4，AGENTS.md 两级发现的工作区级；None=仅全局级）
     workspace_root: Option<std::path::PathBuf>,
+    /// 逐轮读取当前空间根的解析器（桌面端注入）。
+    /// 有解析器 = 空间化会话：模型当轮 `ws.switch` 切换后，下一轮工具立刻拿到新根；
+    /// 无解析器 = CLI/单测，沿用装配期 root（Inherit）。
+    workspace_resolver: Option<Arc<dyn Fn() -> Option<std::path::PathBuf> + Send + Sync>>,
     /// 插件前置钩子链（R3-1，dsh guard 语义）：denylist 后、审批前裁决
     hooks: Vec<toolkit_core::hooks::DynHook>,
     /// 重复调用守卫（R2-3）：上次调用的规范化指纹 + 连续重复计数
@@ -329,6 +333,7 @@ impl ChatSession {
             persist_space: String::new(),
             persist_profile: String::new(),
             workspace_root: None,
+            workspace_resolver: None,
             hooks: Vec::new(),
             repeat_key: None,
             repeat_count: 0,
@@ -470,6 +475,15 @@ impl ChatSession {
     /// 注入工作区根（R5-4）：工作区级 AGENTS.md 发现位置；None=仅全局级生效。
     pub fn with_workspace_root(mut self, root: Option<std::path::PathBuf>) -> Self {
         self.workspace_root = root;
+        self
+    }
+
+    /// 注入逐轮工作区解析器：桌面端用它保证「模型切空间后本会话内立即生效」。
+    pub fn with_workspace_resolver(
+        mut self,
+        resolver: Arc<dyn Fn() -> Option<std::path::PathBuf> + Send + Sync>,
+    ) -> Self {
+        self.workspace_resolver = Some(resolver);
         self
     }
 
@@ -1498,6 +1512,17 @@ impl ChatSession {
             approved: true,
             // 完整授权范围随上下文下发：工具层（含插件）需要它做二次校验
             scope: self.cfg.authorized_scope.clone(),
+            // 工作区绑定：解析器优先（桌面端逐轮求值），其次静态注入，最后 Inherit。
+            // 空间化会话没有激活空间 ⇒ Unbound，写工具据此拒绝落到程序目录。
+            workspace: match (&self.workspace_resolver, &self.workspace_root) {
+                (Some(f), _) => f()
+                    .map(kern_core::model::WorkspaceBinding::Space)
+                    .unwrap_or(kern_core::model::WorkspaceBinding::Unbound),
+                (None, Some(root)) => {
+                    kern_core::model::WorkspaceBinding::Space(root.clone())
+                }
+                (None, None) => kern_core::model::WorkspaceBinding::Inherit,
+            },
         }
     }
 

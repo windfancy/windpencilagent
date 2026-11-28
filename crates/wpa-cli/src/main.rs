@@ -240,6 +240,8 @@ async fn repl(
             approval: approval_callback(auto),
             events: None,
             auto_approve: auto,
+            // CLI 无空间语义：沿用工具装配期 root（旧行为）。
+            bind_workspace: false,
         },
     );
 
@@ -314,6 +316,8 @@ async fn run_once(
             approval: approval_callback(auto),
             events: None,
             auto_approve: auto,
+            // CLI 无空间语义：沿用工具装配期 root（旧行为）。
+            bind_workspace: false,
         },
     );
     let turn = session.turn(&objective).await;
@@ -443,6 +447,7 @@ async fn direct_call(base: &Base, cfg: &AppConfig, scope: &[String], auto: bool,
         approved: true,
         // 直接把本会话的授权范围带下去，插件据此做 ScopeGuard 二次校验
         scope: scope.to_vec(),
+        workspace: Default::default(),
     };
     let started = std::time::Instant::now();
     let res = tool.call(&ctx, args).await;
@@ -735,6 +740,7 @@ async fn call_tool(base: &Base, cfg: &AppConfig, name: &str, raw: &str) -> anyho
         target: String::new(),
         risk: tool.risk(),
         approved: true,
+        workspace: Default::default(),
     };
     let out = tool.call(&ctx, args).await;
     println!("ok={} · {} ms", out.ok, out.duration_ms);

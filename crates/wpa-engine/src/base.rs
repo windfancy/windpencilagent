@@ -630,6 +630,9 @@ pub struct SessionOpts {
     pub events: Option<ChatEventCallback>,
     /// 自动批准（自动化场景）
     pub auto_approve: bool,
+    /// 桌面端空间化会话：逐轮解析当前空间根；无激活空间时写工具 fail-closed。
+    /// CLI 置 false（无空间语义，沿用工具装配期 root）。
+    pub bind_workspace: bool,
 }
 
 /// 会话装配结果摘要（UI 状态栏/审计）。
@@ -754,6 +757,14 @@ pub fn build_session(base: &Base, opts: SessionOpts) -> (ChatSession, SessionInf
             if crate::catalog::is_base_group(g) && !allow.contains(name) {
                 allow.push(name.clone());
             }
+        }
+    }
+    // 智能体层工具（plan.* / subagent.spawn / task.todo）与基础组同级，
+    // 不参与空间白名单：空间勾了几个插件组就把任务板/规划层关掉，
+    // 用户只会看到「任务板没作用」而没有任何提示。
+    for name in crate::catalog::AGENT_TOOLS {
+        if all_names.contains(&name.to_string()) && !allow.contains(&name.to_string()) {
+            allow.push(name.to_string());
         }
     }
     for name in &allow {
@@ -1114,6 +1125,17 @@ pub fn build_session(base: &Base, opts: SessionOpts) -> (ChatSession, SessionInf
         if !w.cwd.trim().is_empty() {
             session = session.with_workspace_root(Some(PathBuf::from(&w.cwd)));
         }
+    }
+    // 逐轮解析当前空间根：模型在同一会话内用 ws.switch 切换后，下一轮工具
+    // 立刻拿到新根，不必等 reload_tree。无激活空间 ⇒ ctx.workspace=Unbound，
+    // 写工具 fail-closed（不再静默回退程序同级目录）。
+    if opts.bind_workspace {
+        let ws_for_ctx = base.workspaces.clone();
+        session = session.with_workspace_resolver(Arc::new(move || {
+            ws_for_ctx
+                .active()
+                .map(|w| ws_for_ctx.workspace_root_of(&w.name))
+        }));
     }
     if !notes.is_empty() {
         session = session.with_skills(notes.clone());

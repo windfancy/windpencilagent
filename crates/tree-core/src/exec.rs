@@ -289,6 +289,12 @@ impl DeclarativeTool {
                     }
                 };
                 let mut cmd = tokio::process::Command::new(&resolved);
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt as _;
+                    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                    cmd.as_std_mut().creation_flags(CREATE_NO_WINDOW);
+                }
                 for a in argv {
                     match self.expand(a, args) {
                         Ok(v) => {
@@ -369,6 +375,12 @@ impl DeclarativeTool {
                     Err(e) => return ToolReply::err(e, ms()),
                 };
                 let mut cmd = tokio::process::Command::new(interp);
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt as _;
+                    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                    cmd.as_std_mut().creation_flags(CREATE_NO_WINDOW);
+                }
                 cmd.arg(&path);
                 for a in argv {
                     match self.expand(a, args) {

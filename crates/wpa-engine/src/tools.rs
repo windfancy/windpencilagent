@@ -307,6 +307,7 @@ impl PrimitiveInvoker for KernPrimitiveInvoker {
             // 外层已审批；内层按原语自身风险记录（不再触发二次审批）。
             risk: tool.risk(),
             approved: true,
+            workspace: Default::default(),
         };
         let out = tool.call(&ctx, args).await;
         Ok(ToolReply {
@@ -359,6 +360,7 @@ mod tests {
             target: String::new(),
             risk: RiskLevel::None,
             approved: true,
+            workspace: Default::default(),
         }
     }
 

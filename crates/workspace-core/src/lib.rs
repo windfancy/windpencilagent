@@ -679,7 +679,7 @@ pub struct WsSwitch(pub Arc<WorkspaceRegistry>);
 impl Tool for WsSwitch {
     fn name(&self) -> &str { "ws.switch" }
     fn description(&self) -> String {
-        "切换活跃工作空间：ScopeGuard、LLM profile、技能集与数据分库随空间生效（下一次会话装配）。".into()
+        "切换活跃工作空间：脚本/数据落点当轮即切到新空间；ScopeGuard、LLM profile 与技能集在下一次会话装配生效。".into()
     }
     fn input_schema(&self) -> Value {
         json!({"type":"object","required":["name"],"properties":{"name":{"type":"string"}}})
@@ -1210,6 +1210,7 @@ extra_deny = []
             target: String::new(),
             risk: RiskLevel::Low,
             approved: true,
+            workspace: Default::default(),
         }
     }
 }

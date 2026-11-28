@@ -9,7 +9,7 @@
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
-use kern_core::model::{ExecutionContext, RiskLevel};
+use kern_core::model::{ExecutionContext, RiskLevel, WorkspaceBinding};
 use serde_json::{json, Value};
 
 use crate::encoding::decode_best;
@@ -158,7 +158,7 @@ impl FileReadTool {
 
     /// 读路径解析：绝对路径默认允许（用户拍板：file.read 默认放开）；
     /// 相对路径按工作区根解析，仍禁 `..` 与 NUL。
-    fn resolve(&self, rel: &str) -> Result<PathBuf, String> {
+    fn resolve_with(&self, rel: &str, root: &Path) -> Result<PathBuf, String> {
         let s = rel.trim();
         if s.is_empty() {
             return Err("path 为空".into());
@@ -173,7 +173,7 @@ impl FileReadTool {
         if s.contains("..") {
             return Err(format!("path 禁止包含 `..`: {rel}"));
         }
-        join_under(&self.root, s)
+        join_under(root, s)
     }
 }
 
@@ -205,13 +205,17 @@ impl Tool for FileReadTool {
         true
     }
 
-    async fn call(&self, _ctx: &ExecutionContext, args: Value) -> ToolResult {
+    async fn call(&self, ctx: &ExecutionContext, args: Value) -> ToolResult {
         let start = std::time::Instant::now();
         let ms = || start.elapsed().as_millis() as u64;
         let Some(rel) = args.get("path").and_then(Value::as_str) else {
             return ToolResult::error("缺少参数 path", ms());
         };
-        let path = match self.resolve(rel) {
+        let root = match effective_root(ctx, &self.root) {
+            Some(r) => r,
+            None => self.root.clone(),
+        };
+        let path = match self.resolve_with(rel, &root) {
             Ok(p) => p,
             Err(e) => return ToolResult::error(e, ms()),
         };
@@ -264,7 +268,7 @@ impl FileWriteTool {
 
     /// 写路径解析：默认只允许工作区根下 scripts//output//data/；
     /// 绝对路径必须 allow_outside（完全访问），否则拒绝。
-    fn resolve(&self, rel: &str) -> Result<PathBuf, String> {
+    fn resolve_with(&self, rel: &str, root: &Path) -> Result<PathBuf, String> {
         let s = rel.trim();
         if looks_absolute(s) {
             if !self.allow_outside {
@@ -278,7 +282,7 @@ impl FileWriteTool {
             }
             return Ok(PathBuf::from(s));
         }
-        resolve_writable(&self.root, s)
+        resolve_writable(root, s)
     }
 }
 
@@ -309,9 +313,13 @@ impl Tool for FileWriteTool {
     }
     fn risk(&self) -> RiskLevel { RiskLevel::Medium }
 
-    async fn call(&self, _ctx: &ExecutionContext, args: Value) -> ToolResult {
+    async fn call(&self, ctx: &ExecutionContext, args: Value) -> ToolResult {
         let start = std::time::Instant::now();
         let ms = || start.elapsed().as_millis() as u64;
+        let root = match effective_root(ctx, &self.root) {
+            Some(r) => r,
+            None => return ToolResult::error(no_workspace_error(), ms()),
+        };
         let Some(rel) = args.get("path").and_then(Value::as_str) else {
             return ToolResult::error("缺少参数 path", ms());
         };
@@ -319,7 +327,7 @@ impl Tool for FileWriteTool {
             return ToolResult::error("缺少参数 content", ms());
         };
         let overwrite = args.get("overwrite").and_then(Value::as_bool).unwrap_or(true);
-        let path = match self.resolve(rel) {
+        let path = match self.resolve_with(rel, &root) {
             Ok(p) => p,
             Err(e) => return ToolResult::error(e, ms()),
         };
@@ -347,6 +355,21 @@ impl Tool for FileWriteTool {
     }
 }
 
+/// 本轮有效工作区根：`Space` 用上下文绑定的空间根；`Inherit` 用装配期 root；
+/// `Unbound`（桌面端无激活空间）返回 None，由调用方 fail-closed。
+fn effective_root(ctx: &ExecutionContext, fallback: &Path) -> Option<PathBuf> {
+    match &ctx.workspace {
+        WorkspaceBinding::Space(root) => Some(root.clone()),
+        WorkspaceBinding::Inherit => Some(fallback.to_path_buf()),
+        WorkspaceBinding::Unbound => None,
+    }
+}
+
+/// 未选择空间时写工具的统一提示（不回退程序目录）。
+fn no_workspace_error() -> String {
+    "尚未选择工作空间：请先创建/切换一个空间，再让模型写脚本或数据（不会写入程序目录）".into()
+}
+
 /// exe 同级根目录（与 pysandbox::app_root 同语义）。
 fn default_root() -> PathBuf {
     std::env::current_exe()
@@ -369,6 +392,7 @@ mod tests {
             target: "127.0.0.1".into(),
             risk: RiskLevel::Medium,
             approved: true,
+            workspace: Default::default(),
         }
     }
 
@@ -522,5 +546,47 @@ mod tests {
         assert_eq!(FileReadTool::new().risk(), RiskLevel::Low);
         assert_eq!(FileWriteTool::new().name(), "file.write");
         assert_eq!(FileWriteTool::new().risk(), RiskLevel::Medium);
+    }
+
+    /// 上下文绑定了空间时，落在该空间而不是构造期 root（路径逃逸修复）。
+    #[tokio::test]
+    async fn ctx_space_overrides_constructor_root() {
+        let ctor = tmp_root("ctor_root");
+        let space = tmp_root("space_root");
+        std::fs::create_dir_all(space.join("scripts")).unwrap();
+        std::fs::write(space.join("scripts/a.py"), "print(1)").unwrap();
+
+        let mut c = ctx();
+        c.workspace = WorkspaceBinding::Space(space.clone());
+        let r = FileReadTool::with_root(ctor.clone())
+            .call(&c, json!({"path": "scripts/a.py"}))
+            .await;
+        assert!(r.ok, "{}", r.summary);
+        assert_eq!(r.detail.unwrap()["content"].as_str().unwrap(), "print(1)");
+
+        let w = FileWriteTool::with_root(ctor.clone());
+        let r = w
+            .call(&c, json!({"path": "data/out.txt", "content": "space"}))
+            .await;
+        assert!(r.ok, "{}", r.summary);
+        assert!(space.join("data/out.txt").is_file(), "应写入空间根");
+        assert!(!ctor.join("data/out.txt").exists(), "不应写入构造期 root");
+        let _ = std::fs::remove_dir_all(&ctor);
+        let _ = std::fs::remove_dir_all(&space);
+    }
+
+    /// 桌面端无激活空间：写失败并给出明确提示，绝不回退程序目录。
+    #[tokio::test]
+    async fn unbound_workspace_rejects_write() {
+        let ctor = tmp_root("unbound_ctor");
+        let mut c = ctx();
+        c.workspace = WorkspaceBinding::Unbound;
+        let r = FileWriteTool::with_root(ctor.clone())
+            .call(&c, json!({"path": "data/x.txt", "content": "x"}))
+            .await;
+        assert!(!r.ok);
+        assert!(r.summary.contains("尚未选择工作空间"), "{}", r.summary);
+        assert!(!ctor.join("data/x.txt").exists());
+        let _ = std::fs::remove_dir_all(&ctor);
     }
 }

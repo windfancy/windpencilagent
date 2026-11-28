@@ -485,6 +485,7 @@ mod tests {
             risk: RiskLevel::Low,
             approved: false,
             scope: vec![],
+            workspace: Default::default(),
         }
     }
 

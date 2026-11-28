@@ -182,7 +182,15 @@ pub async fn run_command(
 ) -> Result<(u16, String, String), String> {
     let (program, args) = state.kind.spawn_args(command);
     let mut cmd = tokio::process::Command::new(&program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.as_std_mut().creation_flags(CREATE_NO_WINDOW);
+    }
     cmd.args(&args).current_dir(&state.cwd);
+    // 前台命令超时后 future 被丢弃时一并终止子进程（原缺 kill_on_drop）。
+    cmd.kill_on_drop(true);
     // R4-5 凭据洗涤：父进程环境剥离 KEY/PASSWORD/SECRET/TOKEN 形命名后回灌
     // （保留 PATH 等系统变量），再叠加 shell 会话显式 env（set_env 注入项）。
     cmd.env_clear();
@@ -254,7 +262,7 @@ background(可选,true=转后台执行,立即返回 job_id,用 shell.jobs 读取
     fn risk_for(&self, args: &serde_json::Value) -> kern_core::model::RiskLevel {
         toolkit_core::risk_policy::classify_shell_args(args)
     }
-    async fn call(&self, _ctx: &kern_core::model::ExecutionContext, args: Value) -> ToolResult {
+    async fn call(&self, ctx: &kern_core::model::ExecutionContext, args: Value) -> ToolResult {
         let start = Instant::now();
         let ms = || start.elapsed().as_millis() as u64;
         let Some(command) = args.get("command").and_then(Value::as_str).filter(|c| !c.trim().is_empty()) else {
@@ -269,7 +277,13 @@ background(可选,true=转后台执行,立即返回 job_id,用 shell.jobs 读取
                 .and_then(Value::as_str)
                 .and_then(ShellKind::parse)
                 .unwrap_or(ShellKind::Cmd);
-            let cwd = args.get("cwd").and_then(Value::as_str).unwrap_or("");
+            // 未显式给 cwd 时落在当前空间根；没有空间绑定则交给 ShellSessions 默认值。
+            let cwd_arg = args.get("cwd").and_then(Value::as_str).unwrap_or("");
+            let space = match &ctx.workspace {
+                kern_core::model::WorkspaceBinding::Space(root) => root.to_string_lossy().into_owned(),
+                _ => String::new(),
+            };
+            let cwd = if cwd_arg.is_empty() { space.as_str() } else { cwd_arg };
             if let Err(e) = self.0.create(&session, kind, cwd) {
                 return ToolResult::error(e, ms());
             }

@@ -503,6 +503,7 @@ mod tests {
             target: String::new(),
             risk: RiskLevel::None,
             approved: true,
+            workspace: Default::default(),
         }
     }
 

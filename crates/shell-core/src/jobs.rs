@@ -67,6 +67,12 @@ impl JobStore {
     pub fn spawn(&self, state: &crate::ShellState, command: &str) -> Result<u64, String> {
         let (program, args) = state.kind.spawn_args(command);
         let mut cmd = tokio::process::Command::new(&program);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.as_std_mut().creation_flags(CREATE_NO_WINDOW);
+        }
         cmd.args(&args)
             .current_dir(&state.cwd)
             .stdin(std::process::Stdio::null())

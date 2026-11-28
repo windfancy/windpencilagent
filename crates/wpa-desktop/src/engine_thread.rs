@@ -249,6 +249,7 @@ fn push_trace(
     buf: &Arc<Mutex<Vec<TraceRow>>>,
     icon: &str,
     title: impl Into<String>,
+    full: impl Into<String>,
     status: &str,
 ) {
     let (data, _) = {
@@ -259,6 +260,7 @@ fn push_trace(
         v.push(TraceRow {
             icon: icon.into(),
             title: title.into().into(),
+            full: full.into().into(),
             status: status.into(),
         });
         if v.len() > 240 {
@@ -1032,39 +1034,58 @@ impl Engine {
         let ev_window = window.clone();
         let ev_buf = self.ui.traces.clone();
         let events: agent_core::ChatEventCallback = Arc::new(move |ev: ChatEvent| {
-            let (icon, title, status): (&str, String, &str) = match ev {
-                ChatEvent::RoundStarted { round } => ("↻", format!("第 {round} 轮推理"), "run"),
-                ChatEvent::AssistantNote { text, .. } => {
-                    ("…", clip(&text, 120), "run")
+            // (icon, 摘要标题, 未截断原文, 状态)：标题短、详情全，
+            // 不再把工具输出硬截成 80 字符后当作全部内容。
+            let (icon, title, full, status): (&str, String, String, &str) = match ev {
+                ChatEvent::RoundStarted { round } => {
+                    let s = format!("第 {round} 轮推理");
+                    ("↻", s.clone(), s, "run")
                 }
+                ChatEvent::AssistantNote { text, .. } => ("…", clip(&text, 120), text, "run"),
                 ChatEvent::AssistantDelta { .. } => return,
-                ChatEvent::ToolStarted { tool, args_summary } => {
-                    ("→", format!("{tool} {}", clip(&args_summary, 90)), "run")
-                }
-                ChatEvent::ToolFinished { tool, ok, summary, duration_ms, .. } => (
-                    if ok { "✓" } else { "✗" },
-                    format!("{tool} {}ms · {}", duration_ms, clip(&summary, 80)),
-                    if ok { "ok" } else { "err" },
+                ChatEvent::ToolStarted { tool, args_summary } => (
+                    "→",
+                    format!("{tool} {}", clip(&args_summary, 90)),
+                    format!("{tool} {args_summary}"),
+                    "run",
                 ),
+                ChatEvent::ToolFinished { tool, ok, summary, duration_ms, detail } => {
+                    // detail 是工具结果的完整明细（summary 仅 512 字给模型回显）：
+                    // 详情面板要显示它，不能只显示摘要。
+                    let full = if detail.trim().is_empty() {
+                        format!("{tool} {}ms · {summary}", duration_ms)
+                    } else {
+                        format!("{tool} {}ms · {summary}\n\n{detail}", duration_ms)
+                    };
+                    (
+                        if ok { "✓" } else { "✗" },
+                        clip(&full, 80),
+                        full,
+                        if ok { "ok" } else { "err" },
+                    )
+                }
                 ChatEvent::ApprovalRequested { tool, risk, .. } => {
-                    ("!", format!("{tool} 需要审批（{risk}）"), "ask")
+                    let s = format!("{tool} 需要审批（{risk}）");
+                    ("!", s.clone(), s, "ask")
                 }
-                ChatEvent::ApprovalDenied { tool } => ("✗", format!("{tool} 审批被拒"), "err"),
-                ChatEvent::ApprovalDecision { tool, allowed, via } => (
-                    "·",
-                    format!("{tool} 裁决={} via={via}", if allowed { "放行" } else { "拒绝" }),
-                    "detail",
-                ),
-                ChatEvent::MemoryCompressed { compressed, kept } => (
-                    "↯",
-                    format!("上下文压缩：{compressed} → {kept} 条"),
-                    "detail",
-                ),
+                ChatEvent::ApprovalDenied { tool } => {
+                    let s = format!("{tool} 审批被拒");
+                    ("✗", s.clone(), s, "err")
+                }
+                ChatEvent::ApprovalDecision { tool, allowed, via } => {
+                    let s = format!("{tool} 裁决={} via={via}", if allowed { "放行" } else { "拒绝" });
+                    ("·", s.clone(), s, "detail")
+                }
+                ChatEvent::MemoryCompressed { compressed, kept } => {
+                    let s = format!("上下文压缩：{compressed} → {kept} 条");
+                    ("↯", s.clone(), s, "detail")
+                }
                 ChatEvent::ExperienceSaved { count } => {
-                    ("✦", format!("抽取经验 {count} 条"), "detail")
+                    let s = format!("抽取经验 {count} 条");
+                    ("✦", s.clone(), s, "detail")
                 }
             };
-            push_trace(&ev_window, &ev_buf, icon, title, status);
+            push_trace(&ev_window, &ev_buf, icon, title, full, status);
         });
 
         // 审批回调：同步阻塞等 UI 裁决
@@ -1121,6 +1142,8 @@ impl Engine {
                 .map(|w| w.auto_approve())
                 .unwrap_or(false)
                 || self.cfg.run.auto_approve,
+            // 桌面端空间化会话：脚本/数据落点逐轮跟随当前空间；无空间则写工具拒绝。
+            bind_workspace: true,
         };
         let (mut session, info) = build_session(&self.base, opts);
         // 会话归属：落盘时写入 SessionRecord，会话列表据此按空间分类
@@ -1459,6 +1482,7 @@ impl Engine {
                     target: String::new(),
                     risk: RiskLevel::Low,
                     approved: true,
+                    workspace: Default::default(),
                 };
                 // 走执行器而不是直接取组件：执行器负责解析工具名、套用风险表与
                 // 隔离区规则，UI 自检与模型调用因此共用同一条路径。
@@ -1477,6 +1501,7 @@ impl Engine {
                     &self.ui.traces,
                     if out.ok { "✓" } else { "✗" },
                     format!("{name} {summary} · {}", clip(&out.summary, 80)),
+                    format!("{name} {summary} · {}", out.summary),
                     if out.ok { "ok" } else { "err" },
                 );
             }
@@ -2217,8 +2242,9 @@ impl Engine {
                 if title.is_empty() {
                     return;
                 }
-                // owner=agent：与模型维护的清单共用同一张表，能被 task.todo 回注/整表覆盖
-                match self.base.tasks.create(&title, "", "", "agent", vec![]) {
+                // owner=user：与模型清单（owner=agent）分命名空间，
+                // 避免下一次 task.todo 整表替换把用户手建任务清空。
+                match self.base.tasks.create(&title, "", "", "user", vec![]) {
                     Ok(id) => {
                         toast(&self.window, format!("已添加任务 #{id}"));
                         apply_snapshot(&self.base, &self.window);
@@ -2229,12 +2255,10 @@ impl Engine {
             Cmd::TaskMove { id, col } => {
                 match id.parse::<u64>().ok().and_then(|n| self.base.tasks.get(n)) {
                     Some(mut rec) => {
-                        rec.status = match col {
-                            0 => 0,       // 待规划 = pending
-                            1 => 1,       // 待办
-                            2 => 2,       // 进行中
-                            _ => 3,       // 已完成（TaskStore 用 3 = done）
-                        };
+                        // 列→状态映射统一放在 base_store::TaskRecord::move_to_col：
+                        // 旧实现把「进行中」写成 completed、「已完成」写成软删(3)，
+                        // 点两下任务就凭空消失——这就是「任务板没作用」的根因。
+                        rec.move_to_col(col.clamp(0, 3) as u8);
                         match self.base.tasks.update(&mut rec) {
                             Ok(()) => apply_snapshot(&self.base, &self.window),
                             Err(e) => toast(&self.window, format!("移动失败：{e}")),
@@ -2645,7 +2669,14 @@ impl Engine {
 
         push_msg(&self.window, &self.ui.messages, "user", text.clone());
         set_busy(&self.window, true);
-        push_trace(&self.window, &self.ui.traces, "›", clip(&text, 100), "detail");
+        push_trace(
+            &self.window,
+            &self.ui.traces,
+            "›",
+            clip(&text, 100),
+            text.clone(),
+            "detail",
+        );
 
         let started = std::time::Instant::now();
         let turn = self.rt.block_on(session.turn(&text));

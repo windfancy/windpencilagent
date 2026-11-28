@@ -14,7 +14,7 @@ use std::time::Instant;
 
 use async_trait::async_trait;
 use kern_core::{Component, ComponentKind, ComponentStatus};
-use kern_core::model::ExecutionContext;
+use kern_core::model::{ExecutionContext, WorkspaceBinding};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use thiserror::Error;
@@ -188,6 +188,12 @@ pub async fn run_script_in(
     }
 
     let mut cmd = Command::new(&interp);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.as_std_mut().creation_flags(CREATE_NO_WINDOW);
+    }
     cmd.arg(&script_path)
         .args(args)
         .current_dir(&scripts)
@@ -344,8 +350,14 @@ impl PySandboxTool {
         self.workspace_root = root;
         self
     }
-    fn root(&self) -> PathBuf {
-        self.workspace_root.clone().unwrap_or_else(app_root)
+    /// 本轮落点：Space(root) 用当前空间根；Inherit 用装配期 root；
+    /// Unbound（桌面无激活空间）返回 None —— 调用方必须拒绝执行而不是写程序目录。
+    fn root_for(&self, ctx: &ExecutionContext) -> Option<PathBuf> {
+        match &ctx.workspace {
+            WorkspaceBinding::Space(root) => Some(root.clone()),
+            WorkspaceBinding::Inherit => Some(self.workspace_root.clone().unwrap_or_else(app_root)),
+            WorkspaceBinding::Unbound => None,
+        }
     }
 }
 
@@ -380,6 +392,12 @@ code 为内联源码（自动落盘 scripts/_inline_<hash>.py 后执行）。依
     async fn call(&self, ctx: &ExecutionContext, args: Value) -> ToolResult {
         let start = Instant::now();
         let ms = || start.elapsed().as_millis() as u64;
+        let Some(root) = self.root_for(ctx) else {
+            return ToolResult::error(
+                "尚未选择工作空间：请先创建/切换一个空间，再执行 Python（脚本不会写入程序目录）".to_string(),
+                ms(),
+            );
+        };
         // script 与 code 二选一：code 优先级仅在其显式给出且 script 缺省时生效
         let script = match args.get("script").and_then(Value::as_str).map(str::trim) {
             Some(s) if !s.is_empty() => s.to_string(),
@@ -387,7 +405,6 @@ code 为内联源码（自动落盘 scripts/_inline_<hash>.py 后执行）。依
                 // inline code：内容 hash 前 8 位命名，覆盖写，防落盘路径注入（文件名纯 hash）
                 match args.get("code").and_then(Value::as_str) {
                     Some(c) if !c.trim().is_empty() => {
-                        let root = self.root();
                         let mut hasher = DefaultHasher::new();
                         c.hash(&mut hasher);
                         let name = format!("_inline_{:08x}.py", (hasher.finish() >> 32) as u32);
@@ -415,10 +432,8 @@ code 为内联源码（自动落盘 scripts/_inline_<hash>.py 后执行）。依
         let run = if crate::sandbox::effective_restricted(self.restricted)
             && crate::sandbox::app_container_enabled()
         {
-            let root = self.root();
             run_script_restricted_in(ctx, &root, &script, &argv, timeout_ms).await
         } else {
-            let root = self.root();
             run_script_in(ctx, &root, &script, &argv, stdin, timeout_ms).await
         };
         match run {
@@ -719,6 +734,7 @@ mod tests {
             target: "127.0.0.1".into(),
             risk: kern_core::model::RiskLevel::Medium,
             approved: true,
+            workspace: Default::default(),
         };
         let r = PySandboxTool::default().call(&ctx, json!({})).await;
         assert!(!r.ok);

@@ -118,6 +118,27 @@ impl TaskRecord {
             _ => None,
         }
     }
+
+    /// 看板拖列/点箭头：把记录落到目标列的规范状态。
+    ///
+    /// 列 0（待规划）= pending 且未认领；列 1（待办）= pending 且有 owner；
+    /// 列 2 = in_progress；列 3 = completed。**绝不写 3**（那是软删）。
+    pub fn move_to_col(&mut self, col: u8) {
+        match col {
+            0 => {
+                self.status = TASK_PENDING;
+                self.owner.clear();
+            }
+            1 => {
+                self.status = TASK_PENDING;
+                if self.owner.is_empty() {
+                    self.owner = "user".into();
+                }
+            }
+            2 => self.status = TASK_IN_PROGRESS,
+            _ => self.status = TASK_COMPLETED,
+        }
+    }
 }
 
 /// 任务库句柄。
@@ -395,6 +416,41 @@ mod tests {
         assert_eq!(store.get(b).unwrap().board_col(
             &store.all().iter().map(|r| (r.id, r.status)).collect::<Vec<_>>()
         ), Some(1));
+    }
+
+    /// 看板移动只能落到 pending/in_progress/completed，绝不能写软删(3)。
+    #[test]
+    fn move_to_col_never_soft_deletes() {
+        let store = TaskStore::open_tmp().unwrap();
+        let id = store.create("任务", "", "", "", vec![]).unwrap();
+        let all = |s: &TaskStore| s.all().iter().map(|r| (r.id, r.status)).collect::<Vec<_>>();
+
+        // 列 0：待规划（未认领）
+        let mut r = store.get(id).unwrap();
+        r.owner = "user".into();
+        r.move_to_col(0);
+        assert_eq!(r.status, TASK_PENDING);
+        assert!(r.owner.is_empty());
+        assert_eq!(r.board_col(&all(&store)), Some(0));
+
+        // 列 1：待办（有 owner）
+        r.move_to_col(1);
+        assert_eq!(r.status, TASK_PENDING);
+        assert!(!r.owner.is_empty());
+        assert_eq!(r.board_col(&all(&store)), Some(1));
+
+        // 列 2：进行中
+        r.move_to_col(2);
+        assert_eq!(r.status, TASK_IN_PROGRESS);
+        assert_eq!(r.board_col(&all(&store)), Some(2));
+
+        // 列 3：已完成（旧实现写 3 = 软删，任务会从看板消失）
+        r.move_to_col(3);
+        assert_eq!(r.status, TASK_COMPLETED);
+        assert_eq!(r.board_col(&all(&store)), Some(3));
+
+        let _ = store.update(&mut r);
+        assert!(store.visible().iter().any(|x| x.id == id), "移动后任务必须仍在看板");
     }
 
     #[test]

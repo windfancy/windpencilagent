@@ -197,6 +197,7 @@ mod tests {
             target: String::new(),
             risk: RiskLevel::Low,
             approved: true,
+            workspace: Default::default(),
         }
     }
 

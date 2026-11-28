@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use kern_core::model::{ExecutionContext, RiskLevel};
+use kern_core::model::{ExecutionContext, RiskLevel, WorkspaceBinding};
 use serde_json::{json, Map, Value};
 
 use crate::resolve_under;
@@ -23,6 +23,19 @@ use toolkit_core::tools::{DynTool, Tool, ToolResult};
 const NO_EMBEDDER: &str =
     "向量库依赖 embedding 模型：当前没有可用的模型档案（或该档案驱动不支持 embedding），无法进行向量写入/检索。\
      请先在「配置 · 模型」启用一个 OpenAI 兼容或 Gemini 档案后重试。";
+
+
+/// 本轮知识库数据根：空间绑定时落到 `<space>/data`，否则沿用装配期根；
+/// 桌面端无激活空间（Unbound）时拒绝写入，不回退程序目录。
+fn effective_data_root(ctx: &ExecutionContext, fallback: &Path) -> Result<PathBuf, String> {
+    match &ctx.workspace {
+        WorkspaceBinding::Space(root) => Ok(root.join("data")),
+        WorkspaceBinding::Inherit => Ok(fallback.to_path_buf()),
+        WorkspaceBinding::Unbound => Err(
+            "尚未选择工作空间：请先创建/切换一个空间，再让模型存取分析数据（不会写入程序目录）".into(),
+        ),
+    }
+}
 
 /// 构造本组全部工具。
 pub fn all(root: PathBuf, embedder: Option<Arc<dyn Embedder>>) -> Vec<DynTool> {
@@ -137,9 +150,13 @@ impl Tool for KbSqliteCreate {
     fn risk(&self) -> RiskLevel {
         RiskLevel::Medium
     }
-    async fn call(&self, _ctx: &ExecutionContext, args: Value) -> ToolResult {
+    async fn call(&self, ctx: &ExecutionContext, args: Value) -> ToolResult {
         let start = Instant::now();
-        let path = match db_path(&self.root, &args) {
+        let root = match effective_data_root(ctx, &self.root) {
+            Ok(r) => r,
+            Err(e) => return ToolResult::error(e, ms(start)),
+        };
+        let path = match db_path(&root, &args) {
             Ok(p) => p,
             Err(e) => return ToolResult::error(e, ms(start)),
         };
@@ -230,9 +247,13 @@ impl Tool for KbSqliteQuery {
     fn is_concurrency_safe(&self, _args: &Value) -> bool {
         true
     }
-    async fn call(&self, _ctx: &ExecutionContext, args: Value) -> ToolResult {
+    async fn call(&self, ctx: &ExecutionContext, args: Value) -> ToolResult {
         let start = Instant::now();
-        let path = match db_path(&self.root, &args) {
+        let root = match effective_data_root(ctx, &self.root) {
+            Ok(r) => r,
+            Err(e) => return ToolResult::error(e, ms(start)),
+        };
+        let path = match db_path(&root, &args) {
             Ok(p) => p,
             Err(e) => return ToolResult::error(e, ms(start)),
         };
@@ -294,9 +315,13 @@ impl Tool for KbSqliteInsert {
     fn risk(&self) -> RiskLevel {
         RiskLevel::Medium
     }
-    async fn call(&self, _ctx: &ExecutionContext, args: Value) -> ToolResult {
+    async fn call(&self, ctx: &ExecutionContext, args: Value) -> ToolResult {
         let start = Instant::now();
-        let path = match db_path(&self.root, &args) {
+        let root = match effective_data_root(ctx, &self.root) {
+            Ok(r) => r,
+            Err(e) => return ToolResult::error(e, ms(start)),
+        };
+        let path = match db_path(&root, &args) {
             Ok(p) => p,
             Err(e) => return ToolResult::error(e, ms(start)),
         };
@@ -350,9 +375,13 @@ impl Tool for KbSqliteUpdate {
     fn risk(&self) -> RiskLevel {
         RiskLevel::Medium
     }
-    async fn call(&self, _ctx: &ExecutionContext, args: Value) -> ToolResult {
+    async fn call(&self, ctx: &ExecutionContext, args: Value) -> ToolResult {
         let start = Instant::now();
-        let path = match db_path(&self.root, &args) {
+        let root = match effective_data_root(ctx, &self.root) {
+            Ok(r) => r,
+            Err(e) => return ToolResult::error(e, ms(start)),
+        };
+        let path = match db_path(&root, &args) {
             Ok(p) => p,
             Err(e) => return ToolResult::error(e, ms(start)),
         };
@@ -409,9 +438,13 @@ impl Tool for KbSqliteDelete {
     fn risk(&self) -> RiskLevel {
         RiskLevel::Medium
     }
-    async fn call(&self, _ctx: &ExecutionContext, args: Value) -> ToolResult {
+    async fn call(&self, ctx: &ExecutionContext, args: Value) -> ToolResult {
         let start = Instant::now();
-        let path = match db_path(&self.root, &args) {
+        let root = match effective_data_root(ctx, &self.root) {
+            Ok(r) => r,
+            Err(e) => return ToolResult::error(e, ms(start)),
+        };
+        let path = match db_path(&root, &args) {
             Ok(p) => p,
             Err(e) => return ToolResult::error(e, ms(start)),
         };
@@ -467,9 +500,13 @@ impl Tool for KbVecCreate {
     fn risk(&self) -> RiskLevel {
         RiskLevel::Medium
     }
-    async fn call(&self, _ctx: &ExecutionContext, args: Value) -> ToolResult {
+    async fn call(&self, ctx: &ExecutionContext, args: Value) -> ToolResult {
         let start = Instant::now();
-        let path = match store_path(&self.root, &args) {
+        let root = match effective_data_root(ctx, &self.root) {
+            Ok(r) => r,
+            Err(e) => return ToolResult::error(e, ms(start)),
+        };
+        let path = match store_path(&root, &args) {
             Ok(p) => p,
             Err(e) => return ToolResult::error(e, ms(start)),
         };
@@ -523,9 +560,13 @@ impl Tool for KbVecInsert {
     fn risk(&self) -> RiskLevel {
         RiskLevel::Medium
     }
-    async fn call(&self, _ctx: &ExecutionContext, args: Value) -> ToolResult {
+    async fn call(&self, ctx: &ExecutionContext, args: Value) -> ToolResult {
         let start = Instant::now();
-        let path = match store_path(&self.root, &args) {
+        let root = match effective_data_root(ctx, &self.root) {
+            Ok(r) => r,
+            Err(e) => return ToolResult::error(e, ms(start)),
+        };
+        let path = match store_path(&root, &args) {
             Ok(p) => p,
             Err(e) => return ToolResult::error(e, ms(start)),
         };
@@ -643,9 +684,13 @@ impl Tool for KbVecUpdate {
     fn risk(&self) -> RiskLevel {
         RiskLevel::Medium
     }
-    async fn call(&self, _ctx: &ExecutionContext, args: Value) -> ToolResult {
+    async fn call(&self, ctx: &ExecutionContext, args: Value) -> ToolResult {
         let start = Instant::now();
-        let path = match store_path(&self.root, &args) {
+        let root = match effective_data_root(ctx, &self.root) {
+            Ok(r) => r,
+            Err(e) => return ToolResult::error(e, ms(start)),
+        };
+        let path = match store_path(&root, &args) {
             Ok(p) => p,
             Err(e) => return ToolResult::error(e, ms(start)),
         };
@@ -723,9 +768,13 @@ impl Tool for KbVecDelete {
     fn risk(&self) -> RiskLevel {
         RiskLevel::Medium
     }
-    async fn call(&self, _ctx: &ExecutionContext, args: Value) -> ToolResult {
+    async fn call(&self, ctx: &ExecutionContext, args: Value) -> ToolResult {
         let start = Instant::now();
-        let path = match store_path(&self.root, &args) {
+        let root = match effective_data_root(ctx, &self.root) {
+            Ok(r) => r,
+            Err(e) => return ToolResult::error(e, ms(start)),
+        };
+        let path = match store_path(&root, &args) {
             Ok(p) => p,
             Err(e) => return ToolResult::error(e, ms(start)),
         };
@@ -787,9 +836,13 @@ impl Tool for KbVecQuery {
     fn is_concurrency_safe(&self, _args: &Value) -> bool {
         true
     }
-    async fn call(&self, _ctx: &ExecutionContext, args: Value) -> ToolResult {
+    async fn call(&self, ctx: &ExecutionContext, args: Value) -> ToolResult {
         let start = Instant::now();
-        let path = match store_path(&self.root, &args) {
+        let root = match effective_data_root(ctx, &self.root) {
+            Ok(r) => r,
+            Err(e) => return ToolResult::error(e, ms(start)),
+        };
+        let path = match store_path(&root, &args) {
             Ok(p) => p,
             Err(e) => return ToolResult::error(e, ms(start)),
         };

@@ -1,5 +1,7 @@
 //! 通用数据模型：会话 / 身份 / 事实 / 执行上下文。
 
+use std::path::PathBuf;
+
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -90,6 +92,19 @@ impl RiskLevel {
     }
 }
 
+/// 工作区绑定：工具据此决定相对路径落在哪里。
+///
+/// - `Space(root)`：本轮绑定了空间，脚本/数据必须落在该根下；
+/// - `Unbound`：桌面端没有激活空间，**写操作必须拒绝**（不回退程序目录）；
+/// - `Inherit`：工具沿用装配期注入的 root（CLI / 单测的无空间语义）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub enum WorkspaceBinding {
+    Unbound,
+    Space(PathBuf),
+    #[default]
+    Inherit,
+}
+
 /// 执行上下文：传递给工具与沙箱的运行时信息。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExecutionContext {
@@ -106,6 +121,9 @@ pub struct ExecutionContext {
     /// "这个内网地址是否在授权清单里"的场景都靠它。空 = 未声明（fail-closed）。
     #[serde(default)]
     pub scope: Vec<String>,
+    /// 本轮工作区绑定（缺省 Inherit = 沿用装配期 root；桌面无空间时为 Unbound）。
+    #[serde(default)]
+    pub workspace: WorkspaceBinding,
 }
 
 /// 黑板事实条目：键控读写的最小单元。

@@ -97,6 +97,7 @@ mod tests {
             target: "127.0.0.1".into(),
             risk: RiskLevel::None,
             approved: true,
+            workspace: Default::default(),
         };
         let r = t.call(&ctx, json!({"text": "hello"})).await;
         assert!(r.ok);

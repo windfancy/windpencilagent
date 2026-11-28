@@ -137,7 +137,14 @@ pub fn probe_raw(dll: &Path, timeout: Duration) -> Result<String, String> {
         "找不到 pnc-probe（应与主程序同目录）；请重新构建，或在配置里关掉 plugins.auto_probe"
             .to_string()
     })?;
-    let mut child = Command::new(&exe)
+    let mut cmd = Command::new(&exe);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = cmd
         .arg(dll)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

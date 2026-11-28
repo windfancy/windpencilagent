@@ -115,6 +115,7 @@ mod tests {
             risk: RiskLevel::Low,
             approved: true,
             scope: Vec::new(),
+            workspace: Default::default(),
         }
     }
 

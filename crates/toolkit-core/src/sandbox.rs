@@ -144,6 +144,18 @@ impl Sandbox {
 
         let mut cmd = Command::new(program);
         cmd.args(args);
+        // 后台无窗口：主程序是 GUI 子系统，console 子进程默认会新建黑色命令框。
+        // CREATE_NO_WINDOW 只隐藏窗口，不改管道与超时 kill 语义。
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.as_std_mut().creation_flags(CREATE_NO_WINDOW);
+        }
+        // 本轮空间绑定：os.exec 继承当前空间目录，而不是进程 cwd。
+        if let kern_core::model::WorkspaceBinding::Space(root) = &ctx.workspace {
+            cmd.current_dir(root);
+        }
         cmd.kill_on_drop(true);
         cmd.stdin(std::process::Stdio::null());
         cmd.stdout(std::process::Stdio::piped());
@@ -160,9 +172,12 @@ impl Sandbox {
         // `[sandbox] app_container=false` 时不套 AppContainer（避免容器创建失败导致
         // 整条执行链不可用），退化为仅限时 + 配额 + 环境洗涤的普通执行。
         if self.cfg.restricted && app_container_enabled() {
-            let cwd = std::env::current_dir()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default();
+            let cwd = match &ctx.workspace {
+                kern_core::model::WorkspaceBinding::Space(root) => root.to_string_lossy().into_owned(),
+                _ => std::env::current_dir()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+            };
             let spec = crate::restricted::RestrictedSpec {
                 program: program.to_string(),
                 args: args.iter().map(|s| s.to_string()).collect(),
