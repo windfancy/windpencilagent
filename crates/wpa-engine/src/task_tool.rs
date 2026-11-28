@@ -27,6 +27,8 @@ impl Tool for TaskTodoTool {
     fn description(&self) -> String {
         "维护本次会话的任务清单（整表覆盖）：传入完整条目数组，未列出的旧条目会被移除。\
 清单会在每轮对话回注给你，作为计划与进度的唯一依据。\
+何时用：任务需要 ≥3 个动作或涉及 ≥2 个工具时，第一轮先写完整清单，之后每次状态变化都整表更新；\
+单步任务（读一个文件、跑一条命令）不要调用——写了只会让看板变成噪音。\
 参数：items=[{subject, status}]，status ∈ todo / doing / done。"
             .into()
     }

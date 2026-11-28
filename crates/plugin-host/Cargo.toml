@@ -13,6 +13,8 @@ libloading = "0.8"
 serde = { workspace = true }
 serde_json = { workspace = true }
 toml = "0.8"
+# 技能包安装：只解 deflate（不引 bzip2/zstd，减小体积）
+zip = { workspace = true }
 tracing = { workspace = true }
 async-trait = { workspace = true }
 tokio = { workspace = true }

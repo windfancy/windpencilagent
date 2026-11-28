@@ -1,4 +1,8 @@
 fn main() {
+    // 界面改动必须触发重编：`slint_build::compile` 在不同版本里对输入文件的
+    // 依赖声明不一致，实测会出现"改了 .slint 但 cargo 认为无事发生"——
+    // 跑起来的还是旧界面。监听整个 ui 目录（含 kit/ 下的组件）。
+    println!("cargo:rerun-if-changed=ui");
     slint_build::compile("ui/app.slint").expect("Slint 界面编译失败");
 
     // 把机器人图标编进 exe 的 RT_ICON 资源：资源管理器 / 任务栏显示的就是它。

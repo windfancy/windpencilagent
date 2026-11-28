@@ -117,13 +117,33 @@ pub struct ModelRow {
     pub fallback: bool,
 }
 
-/// 单个技能行（技能页：名字 + 触发场景 + 所属领域包）。
+/// 单个技能行（技能页：名字 + 触发场景 + 安装状态 + 所属组）。
+///
+/// 字段刻意与「能力页条目」对齐：技能就是 `skills` 组里的声明式条目，
+/// 安装/启用的语义完全一样，UI 也照同一套操作来做。
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct SkillRow {
+    /// 条目 id（`skills.<name>`）
+    pub id: String,
     pub name: String,
+    /// 触发场景（进 system prompt 目录的那句话）
     pub trigger: String,
-    /// 所属包 id（`domain`；空 = 未知）
+    /// 所属组 id（固定 `skills`；保留字段是为了与工具条目同一口径）
     pub domain: String,
+    pub version: String,
+    /// 技能目录（绝对路径）
+    pub dir: String,
+    /// SKILL.md 正文长度（字符）
+    pub chars: usize,
+    /// 目录里除 SKILL.md / PnC.toml 外还有资源文件
+    pub has_assets: bool,
+    pub installed: bool,
+    pub enabled: bool,
+    pub group_enabled: bool,
+    pub broken: bool,
+    /// ok / broken / discovered
+    pub status: String,
+    pub note: String,
 }
 
 /// 单个领域行（领域页：列表 + 组引用 + 工具面预览）。
@@ -138,6 +158,8 @@ pub struct DomainCardRow {
     pub summary: String,
     /// 该领域声明的组 id（领域页的组引用 chip）
     pub groups: Vec<String>,
+    /// 该领域声明的技能（领域页的「引用的技能」chip）
+    pub skills: Vec<String>,
     /// 该领域最终装配出来的工具数（0 且 groups 非空 = 组名写错了）
     pub tools: usize,
     pub knowledge_entries: usize,

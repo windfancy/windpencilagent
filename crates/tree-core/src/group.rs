@@ -147,6 +147,7 @@ impl DeclarativeGroup {
                     domain: Some(self.pnc.id.clone()),
                     keywords: s.keywords.clone(),
                     requires: s.requires.clone(),
+                    dir: self.dir.display().to_string(),
                 }
             })
             .collect()

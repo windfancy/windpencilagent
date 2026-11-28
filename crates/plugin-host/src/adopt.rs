@@ -130,6 +130,38 @@ pub fn ensure_unassigned(root: &Path) -> Result<PathBuf, String> {
     ensure_group_dir(root, UNASSIGNED_DIR, "未分配", "从 plugins 根目录收编的插件落在这里")
 }
 
+/// 技能组目录名（基座固定，不参与用户自建组）。
+pub const SKILLS_DIR: &str = "skills";
+
+/// 确保 `plugins/skills/` 存在（Claude 式 `SKILL.md` 技能包的落点）。
+///
+/// 组清单的 `kind` 必须是 `skills`：声明式群组按它分发，写成 `tools` 会把
+/// 技能条目当成"没声明 `[[tool]]` 的空包"拒掉。
+pub fn ensure_skill_group(root: &Path) -> Result<PathBuf, String> {
+    let dir = root.join(SKILLS_DIR);
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("创建技能组目录失败 {}：{e}", dir.display()))?;
+    let pnc = dir.join("PnC.toml");
+    if !pnc.is_file() {
+        std::fs::write(&pnc, skill_group_pnc())
+            .map_err(|e| format!("写入技能组清单失败 {}：{e}", pnc.display()))?;
+    }
+    Ok(dir)
+}
+
+fn skill_group_pnc() -> String {
+    "# 由宿主自动生成；技能包由「能力 → 技能 → 导入」落进本目录。\n\
+     [group]\n\
+     id = \"skills\"\n\
+     name = \"技能\"\n\
+     version = \"0.1.0\"\n\
+     kind = \"skills\"\n\
+     priority = 40\n\
+     description = \"Claude 式 SKILL.md 技能包：正文按需由 skill.load 取用\"\n\
+     plugins = []\n"
+        .to_string()
+}
+
 /// 收编 `plugins/` 根目录下的松散内容。
 ///
 /// 认两种：

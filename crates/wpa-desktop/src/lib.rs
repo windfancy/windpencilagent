@@ -296,6 +296,44 @@ fn run_inner(config_path: PathBuf) -> anyhow::Result<()> {
             let _ = h.send(Cmd::DomainToggleGroup(g.to_string()));
         });
     }
+    // 领域页：技能引用（点 chip 即写 domain.toml）
+    {
+        let h = handle.tx.clone();
+        app.on_domain_toggle_skill(move |n| {
+            let _ = h.send(Cmd::DomainToggleSkill(n.to_string()));
+        });
+    }
+    // 能力页：技能包导入 / 删除 / 打开目录
+    {
+        let h = handle.tx.clone();
+        app.on_skill_import(move || {
+            let picked = crate::native_dialog::pick_file(
+                "选择技能包（zip，内含 SKILL.md）",
+                Some("技能包\0*.zip\0所有文件\0*.*\0\0"),
+            );
+            if let Some(path) = picked {
+                let _ = h.send(Cmd::SkillImport { path });
+            }
+        });
+    }
+    {
+        let h = handle.tx.clone();
+        app.on_skill_remove(move |name| {
+            let _ = h.send(Cmd::SkillRemove { name: name.to_string() });
+        });
+    }
+    {
+        let h = handle.tx.clone();
+        app.on_skill_open_dir(move || {
+            let _ = h.send(Cmd::OpenSkillsDir);
+        });
+    }
+    {
+        let h = handle.tx.clone();
+        app.on_open_gen_spec(move || {
+            let _ = h.send(Cmd::OpenGenSpec);
+        });
+    }
     {
         let h = handle.tx.clone();
         app.on_domain_save_groups(move || {

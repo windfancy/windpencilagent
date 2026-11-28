@@ -133,6 +133,30 @@ path = "./upper"                     # 工具名 = ext.upper
 
 这些工具**不进 `plugins/`、不进全局注册表、不出现在能力页**，由领域独立管理，换领域就消失。相对路径按领域目录解析，`..` 一律拒绝。
 
+### 技能（Claude 式 `SKILL.md`）
+
+工具给能力，技能给"怎么组合能力"——它是一段方法论文本，按需加载而不是常驻上下文。支持直接导入 Claude 格式的技能包：
+
+```
+skill.zip
+   ├── SKILL.md            ← front matter：name / description / version
+   └── assets/...
+   │  「能力 → 技能 → 导入技能包…」
+   ▼
+plugins/skills/<name>/
+   ├── SKILL.md            ← 原样保留
+   ├── PnC.toml            ← 自动生成（kind="skills"，按 front matter 倒推）
+   └── assets/...
+   │  点「安装」（组与条目一次到位）
+   ▼
+领域页「引用技能」勾选 → 该领域的技能目录生效
+```
+
+- **渐进披露**：system prompt 只注入「名称 + 何时用」，正文由模型调 `skill.load` 拉取；超 8000 字截断并给出绝对路径，同目录资源用 `file.read` 读。
+- **领域只做引用**：`domain.toml` 的 `skills = ["..."]`，不写 = 不引用；与 `groups` 同语义，只能收窄不能放大。
+- **安全边界**：解压拒绝绝对路径、`..` 与符号链接；条目数 2000 / 总 64 MB / 单文件 16 MB 上限；先解到 `.tmp-*` 再整体落位；删除走 `.trash/`。
+- 技能包内**不执行任何脚本**：`scripts/` 只是资源，模型要用得自己走 `shell.run` 并受审批。
+
 ---
 
 ## 快速开始
@@ -215,8 +239,8 @@ windpencilagent-cli [--config <path>] [--yes] [<command>]
 
 | 文件 | 作用 | 注入方式 |
 |---|---|---|
-| `domain.toml` | 角色、引用哪些组、领域参数、私有外部工具 | 装配期读取 |
-| `workflow.md` | 工作范式（怎么写、按什么顺序） | front matter 控制注入时机与字数预算 |
+| `domain.toml` | 角色、引用哪些组与技能、领域参数、私有外部工具 | 装配期读取 |
+| `workflow.md` | 工作范式（怎么写、按什么顺序） | front matter 的 `budget_chars` 控制注入字数预算（`inject` 字段目前只被解析，尚未参与时机判定） |
 | `knowledge.md` | 常识条目，按 `## 标题` 切分 | 命中才进上下文 |
 | `constraints.toml` | 红线（强度 + 条件 + 工具/目标匹配） | 编译成可执行 guard，不是"靠自觉"的 prompt |
 | `toolkit.toml` | 工具清单 | 生成物，`registry export` 产出，不参与装配 |

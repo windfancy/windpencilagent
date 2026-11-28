@@ -299,6 +299,12 @@ pub struct SkillPack {
     /// 依赖的工具组 id（缺依赖时目录里标灰并提示，不隐藏）。
     #[serde(default)]
     pub requires: Vec<String>,
+    /// 技能所在目录（绝对路径；空 = 未知）。
+    ///
+    /// `skill.load` 要把它回给模型，模型才能用 `file.read` 读同目录下的资源文件
+    /// —— 只给正文不给路径，附带脚本/模板等于拿不到。
+    #[serde(default)]
+    pub dir: String,
 }
 
 impl SkillPack {

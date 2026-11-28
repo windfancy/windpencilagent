@@ -255,7 +255,10 @@ pub fn load_plugin(dir: &Path, group_dir_name: &str) -> Result<PluginManifest, M
 pub fn load_declarative(dir: &Path, group_dir_name: &str) -> Result<PluginManifest, ManifestError> {
     let pnc = tree_core::pnc::PnCManifest::load(dir)
         .map_err(|e| ManifestError::Declarative(dir.join("PnC.toml"), e))?;
-    if pnc.tool.is_empty() {
+    // 声明式条目有两类实现：工具（[[tool]]）与技能（[[skill]]，正文在 SKILL.md）。
+    // 只认 tool 会把技能包判成 UnknownKind —— 它确实不是 dll 插件，但有清单和正文，
+    // 是可装载的声明式条目。
+    if pnc.tool.is_empty() && pnc.skill.is_empty() {
         return Err(ManifestError::UnknownKind(dir.join("PnC.toml")));
     }
     Ok(PluginManifest {

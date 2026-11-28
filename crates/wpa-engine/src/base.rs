@@ -39,6 +39,8 @@ pub struct Base {
     pub shells: Arc<ShellSessions>,
     pub jobs: Arc<JobStore>,
     pub tasks: Arc<base_store::TaskStore>,
+    /// 技能正文表（`skill.load` 的数据源；会话构建时按领域收窄后整表替换）。
+    pub skills: crate::skill_tool::SkillTable,
     pub experience: Arc<base_store::ExperienceStore>,
     /// 拒绝清单（配置级；空间级在会话构建时合并）。
     pub denylist: Arc<Vec<String>>,
@@ -323,6 +325,11 @@ pub async fn assemble(cfg: &AppConfig, _cli_tree: Option<PathBuf>) -> anyhow::Re
 
     // 存储（L3 经验库 / 任务库）
     let _ = std::fs::create_dir_all(&data_root);
+    // AI 生成领域配置的规范：首次启动物化到 `data/domain_gen/SPEC.md`
+    // （已存在不覆盖——用户可能按自己的行业改过写法）
+    if let Err(e) = crate::domain::ensure_gen_spec(&data_root) {
+        warnings.push(format!("生成规范物化失败：{e}"));
+    }
     let tasks = Arc::new(
         base_store::TaskStore::open(data_root.join("tasks"))
             .map_err(|e| anyhow::anyhow!("打开任务库失败：{e}"))?,
@@ -331,6 +338,15 @@ pub async fn assemble(cfg: &AppConfig, _cli_tree: Option<PathBuf>) -> anyhow::Re
     // 直接注册到内核（与 plan.* / subagent.spawn 同层，不经过注册表账本）。
     if let Err(e) = kern.register_tool(Arc::new(crate::task_tool::TaskTodoTool(tasks.clone()))) {
         warnings.push(format!("注册 task.todo 失败：{e}"));
+    }
+    // 智能体层：技能正文加载。system prompt 只注入技能目录，正文靠这个工具按需取。
+    // 表在这里建、会话构建时按「领域声明 → 空间白名单」收窄后整表替换；
+    // 工具只注册一次（内核按 (kind, name) 去重，重复注册会报已存在）。
+    let skills_table = crate::skill_tool::new_table();
+    if let Err(e) = kern.register_tool(Arc::new(crate::skill_tool::SkillLoadTool::new(
+        skills_table.clone(),
+    ))) {
+        warnings.push(format!("注册 skill.load 失败：{e}"));
     }
     let experience = Arc::new(
         base_store::ExperienceStore::open(data_root.join("experience"))
@@ -600,6 +616,7 @@ pub async fn assemble(cfg: &AppConfig, _cli_tree: Option<PathBuf>) -> anyhow::Re
         shells,
         jobs,
         tasks,
+        skills: skills_table.clone(),
         experience,
         denylist,
         cfg: cfg.clone(),
@@ -927,10 +944,27 @@ pub fn build_session(base: &Base, opts: SessionOpts) -> (ChatSession, SessionInf
     // 已装配成功的群组 id（含知识/逻辑群组——它们不一定带工具）
     let installed_groups: Vec<String> =
         base.api.groups().iter().map(|g| g.id.clone()).collect();
+    // 领域声明的技能：不写 = 不引用（与 `groups` 同语义，领域只做收窄）
+    let declared_skills: Vec<String> = base
+        .domain
+        .as_ref()
+        .map(|d| d.manifest.skills.clone())
+        .unwrap_or_default();
+    if !declared_skills.is_empty() {
+        let have: Vec<String> = base.api.skills().iter().map(|s| s.name.clone()).collect();
+        for want in &declared_skills {
+            if !have.iter().any(|n| n == want) {
+                warnings.push(format!(
+                    "领域引用了技能 `{want}`，但它未安装或未启用（能力 → 技能）"
+                ));
+            }
+        }
+    }
     let mut notes: Vec<SkillNote> = base
         .api
         .skills()
         .into_iter()
+        .filter(|s| declared_skills.iter().any(|x| x == &s.name))
         .filter(|s| {
             active
                 .as_ref()
@@ -954,8 +988,23 @@ pub fn build_session(base: &Base, opts: SessionOpts) -> (ChatSession, SessionInf
             body: s.body,
             keywords: s.keywords,
             available: true,
+            dir: std::path::PathBuf::from(s.dir),
         })
         .collect();
+    // `skill.load` 的数据源必须与目录是同一批：目录里列了但表里没有，
+    // 模型一调就是"技能不存在"，比不列更糟。
+    crate::skill_tool::replace_table(
+        &base.skills,
+        notes
+            .iter()
+            .map(|n| crate::skill_tool::SkillEntry {
+                name: n.name.clone(),
+                trigger: n.trigger.clone(),
+                body: n.body.clone(),
+                dir: n.dir.clone(),
+            })
+            .collect(),
+    );
     if notes.is_empty() {
         notes = Vec::new();
     }
@@ -1217,16 +1266,62 @@ impl Base {
             .collect();
 
 
-        let skills: Vec<SkillRow> = self
-            .api
-            .skills()
-            .into_iter()
-            .map(|s| SkillRow {
-                name: s.name,
-                trigger: s.trigger,
-                domain: s.domain.unwrap_or_default(),
-            })
-            .collect();
+        // 技能页：从宿主扫描的 `skills` 组出发（**含未安装候选**），再叠注册表的
+        // 安装/启用状态。只用 `api.skills()` 的话，刚导入还没安装的技能在界面上
+        // 根本不出现——而"导入 → 安装 → 启用"正是用户要走的三步。
+        let skills: Vec<SkillRow> = {
+            let reg = self.registry.read().unwrap_or_else(|e| e.into_inner());
+            let mut rows: Vec<SkillRow> = Vec::new();
+            if let Some(h) = self.plugins.as_ref() {
+                for sg in h.groups() {
+                    if sg.manifest.kind != "skills" && sg.manifest.id != "skills" {
+                        continue;
+                    }
+                    let group_enabled = reg
+                        .groups
+                        .iter()
+                        .find(|g| g.id == sg.manifest.id)
+                        .map(|g| g.enabled)
+                        .unwrap_or(false);
+                    for m in &sg.members {
+                        let decl = m.declarative.as_ref();
+                        let skill = decl.and_then(|p| p.skill.first());
+                        let md = std::fs::read_to_string(m.dir.join("SKILL.md")).unwrap_or_default();
+                        let has_assets = std::fs::read_dir(&m.dir)
+                            .map(|rd| {
+                                rd.flatten().any(|e| {
+                                    let n = e.file_name().to_string_lossy().to_string();
+                                    n != "SKILL.md" && n != "PnC.toml" && !n.starts_with('.')
+                                })
+                            })
+                            .unwrap_or(false);
+                        let entry = reg.entry(&m.id).map(|(_, e)| e);
+                        rows.push(SkillRow {
+                            id: m.id.clone(),
+                            name: skill
+                                .map(|s| s.name.clone())
+                                .unwrap_or_else(|| m.name.clone()),
+                            trigger: skill.map(|s| s.trigger.clone()).unwrap_or_default(),
+                            domain: sg.manifest.id.clone(),
+                            version: m.version.clone(),
+                            dir: m.dir.display().to_string(),
+                            chars: md.chars().count(),
+                            has_assets,
+                            installed: entry.map(|e| e.installed).unwrap_or(false),
+                            enabled: entry.map(|e| e.enabled).unwrap_or(false),
+                            group_enabled,
+                            broken: entry.map(|e| e.status == "broken").unwrap_or(false),
+                            status: entry
+                                .map(|e| e.status.clone())
+                                .unwrap_or_else(|| "discovered".to_string()),
+                            note: entry.map(|e| e.note.clone()).unwrap_or_default(),
+                        });
+                    }
+                }
+            }
+            rows.sort_by(|a, b| a.name.cmp(&b.name));
+            rows
+        };
 
         let active = self.workspaces.active_name().unwrap_or_default();
         let global_sandbox = self.cfg.sandbox.restricted_token;
@@ -1275,6 +1370,7 @@ impl Base {
                         kind: d.kind,
                         summary: d.summary,
                         groups: d.group_ids,
+                        skills: d.skills,
                         tools,
                         knowledge_entries: d.knowledge_entries,
                         kb: d.kb,

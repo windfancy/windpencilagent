@@ -23,6 +23,7 @@ use wpa_engine::{assemble, build_session, Base, SessionInfo, SessionOpts};
 
 use crate::{
     AppWindow, CapGroupRow, CfgCard, CfgItem, ChatMsg, DayRow, DomainCardRow, DomainGroupChip,
+    DomainSkillChip, SkillItem,
     KbStoreRow, RegEntryRow, RegGroupRow, KnowledgeRow, SessionRow, DomainExtRow,
     ModelRow, SpaceRow, TaskRow, ToolRow, TraceRow, FileRow,
 };
@@ -79,6 +80,10 @@ pub enum Cmd {
     DomainPick(usize),
     /// 领域页勾选/取消一个组（只改内存集合）
     DomainToggleGroup(String),
+    /// 领域页：切换一个技能的引用（写 domain.toml → 重新装配）
+    DomainToggleSkill(String),
+    /// 在资源管理器里打开 `plugins/skills/`
+    OpenSkillsDir,
     /// 领域页保存组引用（写 domain.toml + 重新装配）
     DomainSaveGroups,
     /// 领域页：加一个私有外部工具（写 domain.toml 的 `[[external]]`）
@@ -114,6 +119,12 @@ pub enum Cmd {
     TaskAdd(String),
     TaskMove { id: String, col: i32 },
     TaskDelete(String),
+    /// 导入技能包（zip 路径）：解到 `plugins/skills/<name>/` 并重新扫描
+    SkillImport { path: String },
+    /// 删除技能（目录移入 `plugins/skills/.trash/`）
+    SkillRemove { name: String },
+    /// 打开 AI 生成规范所在目录（data/domain_gen/）
+    OpenGenSpec,
     /// #9 空间编辑保存（name, cwd, whitelist 多行, permission: global/unrestricted, sandbox: on/off）
     SpaceSave {
         name: String,
@@ -449,9 +460,18 @@ impl Engine {
             .map(|(_, g)| g.clone())
             .unwrap_or_default();
         let chips = build_group_chips(snap, &declared);
+        // 技能 chips：只列全局存在的技能（含未安装的，标状态），选中态来自该领域的 skills
+        let picked: Vec<String> = self
+            .domain_edit
+            .as_ref()
+            .and_then(|(id, _)| snap.domains.iter().find(|d| &d.id == id))
+            .map(|d| d.skills.clone())
+            .unwrap_or_default();
+        let schips = build_skill_chips(snap, &picked);
         ui_set(&self.window, move |app| {
             app.set_domain_chips(ModelRc::new(VecModel::from(chips)));
             app.set_domain_dirty(dirty);
+            app.set_domain_skill_chips(ModelRc::new(VecModel::from(schips)));
         });
     }
 }
@@ -480,6 +500,35 @@ fn build_group_chips(
             enabled: g.enabled,
         })
         .collect()
+}
+
+/// 领域页的技能 chips：全局技能全列（含未安装），标状态。
+///
+/// 未启用的也列出来：用户需要看到"我导进来了但没启用"，藏起来只会让人以为导入失败。
+fn build_skill_chips(snap: &wpa_engine::Snapshot, picked: &[String]) -> Vec<DomainSkillChip> {
+    snap.skills
+        .iter()
+        .map(|s| DomainSkillChip {
+            name: s.name.clone().into(),
+            state: skill_state(s).into(),
+            picked: picked.iter().any(|x| x == &s.name),
+        })
+        .collect()
+}
+
+/// 技能可用性的一句话状态（UI 文案与提示语共用同一判定）。
+fn skill_state(s: &wpa_engine::SkillRow) -> String {
+    if s.broken {
+        "损坏".to_string()
+    } else if !s.installed {
+        "未安装".to_string()
+    } else if !s.enabled {
+        "已安装未启用".to_string()
+    } else if !s.group_enabled {
+        "技能组已禁用".to_string()
+    } else {
+        "已启用".to_string()
+    }
 }
 
 /// 把绝对路径写成相对领域目录的形式（在领域目录内时）。
@@ -550,6 +599,28 @@ fn apply_snapshot(base: &Base, window: &slint::Weak<AppWindow>) {
             }
         })
         .collect();
+    // 技能页：条目化的技能行（含未安装候选），状态由 skill_state 统一判定
+    let skill_items: Vec<SkillItem> = snap
+        .skills
+        .iter()
+        .map(|s| SkillItem {
+            id: s.id.clone().into(),
+            name: s.name.clone().into(),
+            trigger: s.trigger.clone().into(),
+            version: s.version.clone().into(),
+            chars: s.chars as i32,
+            state: skill_state(s).into(),
+            installed: s.installed,
+            enabled: s.enabled,
+            broken: s.broken,
+            dir: s.dir.clone().into(),
+        })
+        .collect();
+    let skill_active = snap
+        .skills
+        .iter()
+        .filter(|s| s.installed && s.enabled && s.group_enabled && !s.broken)
+        .count() as i32;
 
     let models: Vec<ModelRow> = base
         .models()
@@ -794,6 +865,8 @@ fn apply_snapshot(base: &Base, window: &slint::Weak<AppWindow>) {
                 .collect::<Vec<_>>(),
         )));
         app.set_skill_names(ModelRc::new(VecModel::from(skills)));
+        app.set_skills(ModelRc::new(VecModel::from(skill_items)));
+        app.set_skill_active(skill_active);
         app.set_tool_count(tool_count);
         app.set_c0(counts.planned as i32);
         app.set_c1(counts.todo as i32);
@@ -820,6 +893,52 @@ fn apply_snapshot(base: &Base, window: &slint::Weak<AppWindow>) {
 // ---------------------------------------------------------------------------
 // 引擎状态
 // ---------------------------------------------------------------------------
+
+/// 只刷新任务看板（四列 + 四计数），不整页下发快照。
+///
+/// 为什么单独抠出来：`task.todo` 一轮里可能被调多次，每次都 `apply_snapshot`
+/// 会重建全部模型（闪一下，还会把别的页面的临时状态冲掉）。看板只需要这 8 个属性。
+fn refresh_tasks(window: &slint::Weak<AppWindow>, store: &base_store::TaskStore) {
+    let all = store.visible();
+    let pairs: Vec<(u64, i32)> = all.iter().map(|r| (r.id, r.status)).collect();
+    let rows: Vec<TaskRow> = all
+        .iter()
+        .filter_map(|r| {
+            let col = r.board_col(&pairs)?;
+            Some(TaskRow {
+                id: r.id.to_string().into(),
+                title: r.subject.clone().into(),
+                status: match col {
+                    0 => "待规划",
+                    1 => "待办",
+                    2 => "进行中",
+                    _ => "已完成",
+                }
+                .into(),
+                col: col as i32,
+            })
+        })
+        .collect();
+    let counts = store.board();
+    let (c0, c1, c2, c3) = (
+        counts.planned as i32,
+        counts.todo as i32,
+        counts.doing as i32,
+        counts.done as i32,
+    );
+    ui_set(window, move |app| {
+        let pick = |n: i32| -> Vec<TaskRow> { rows.iter().filter(|t| t.col == n).cloned().collect() };
+        app.set_col0(ModelRc::new(VecModel::from(pick(0))));
+        app.set_col1(ModelRc::new(VecModel::from(pick(1))));
+        app.set_col2(ModelRc::new(VecModel::from(pick(2))));
+        app.set_col3(ModelRc::new(VecModel::from(pick(3))));
+        app.set_tasks(ModelRc::new(VecModel::from(rows.clone())));
+        app.set_c0(c0);
+        app.set_c1(c1);
+        app.set_c2(c2);
+        app.set_c3(c3);
+    });
+}
 
 struct Engine {
     rt: tokio::runtime::Runtime,
@@ -1033,6 +1152,8 @@ impl Engine {
         let window = self.window.clone();
         let ev_window = window.clone();
         let ev_buf = self.ui.traces.clone();
+        // 任务库句柄：事件回调里按 `task.todo` 完成事件刷新看板（见下方 ToolFinished）
+        let ev_tasks = self.base.tasks.clone();
         let events: agent_core::ChatEventCallback = Arc::new(move |ev: ChatEvent| {
             // (icon, 摘要标题, 未截断原文, 状态)：标题短、详情全，
             // 不再把工具输出硬截成 80 字符后当作全部内容。
@@ -1050,6 +1171,11 @@ impl Engine {
                     "run",
                 ),
                 ChatEvent::ToolFinished { tool, ok, summary, duration_ms, detail } => {
+                    // 模型改了任务清单 → 立刻刷看板；只在整轮结束时刷的话，
+                    // 多轮任务跑到一半用户看到的永远是空板（旧行为）。
+                    if tool == "task.todo" {
+                        refresh_tasks(&ev_window, &ev_tasks);
+                    }
                     // detail 是工具结果的完整明细（summary 仅 512 字给模型回显）：
                     // 详情面板要显示它，不能只显示摘要。
                     let full = if detail.trim().is_empty() {
@@ -2146,6 +2272,84 @@ impl Engine {
                 }
                 self.push_domain_chips(&snap, true);
             }
+            // 技能引用：点即落盘（技能是全局资产，领域只决定"用不用"，没有半保存态）
+            Cmd::DomainToggleSkill(name) => {
+                let Some((id, _)) = self.domain_edit.clone() else {
+                    toast(&self.window, "先在左侧选中一个领域");
+                    return;
+                };
+                let snap = self.base.snapshot();
+                let Some(sk) = snap.skills.iter().find(|s| s.name == name) else {
+                    toast(&self.window, format!("没有名为 {name} 的技能（先去「能力 → 技能」导入）"));
+                    return;
+                };
+                let mut picked: Vec<String> = snap
+                    .domains
+                    .iter()
+                    .find(|d| d.id == id)
+                    .map(|d| d.skills.clone())
+                    .unwrap_or_default();
+                let already = picked.iter().any(|x| x == &name);
+                if !already && !(sk.installed && sk.enabled && sk.group_enabled) {
+                    toast(
+                        &self.window,
+                        format!(
+                            "技能 {name} 当前不可用（{}）：先在「能力 → 技能」安装并启用",
+                            skill_state(sk)
+                        ),
+                    );
+                    return;
+                }
+                if let Some(i) = picked.iter().position(|x| x == &name) {
+                    picked.remove(i);
+                } else {
+                    picked.push(name.clone());
+                }
+                let file = self.base.cfg.domains_root().join(&id).join("domain.toml");
+                match wpa_engine::domain::set_skills(&file, &picked) {
+                    Ok(()) => {
+                        // 技能集合影响会话装配（目录 + skill.load 的数据源），必须重新装配
+                        if self.reload_tree() {
+                            let snap2 = self.base.snapshot();
+                            if let Some(d) = snap2.domains.iter().find(|d| d.id == id) {
+                                self.domain_edit = Some((id.clone(), d.groups.clone()));
+                            }
+                            self.push_domain_chips(&snap2, false);
+                        }
+                        toast(
+                            &self.window,
+                            format!(
+                                "领域 {} 的技能引用已更新（{} 个）",
+                                id,
+                                picked.len()
+                            ),
+                        );
+                    }
+                    Err(e) => toast(&self.window, format!("写入 domain.toml 失败：{e}")),
+                }
+            }
+            Cmd::OpenSkillsDir => {
+                let dir = self.base.cfg.plugins_root().join(plugin_host::adopt::SKILLS_DIR);
+                if let Err(e) = std::fs::create_dir_all(&dir) {
+                    toast(&self.window, format!("创建技能目录失败：{e}"));
+                    return;
+                }
+                open_in_explorer(&dir, &self.window);
+            }
+            // 生成规范：先确保文件在（首次可能还没物化），再打开所在目录
+            Cmd::OpenGenSpec => {
+                let data_root = self.base.cfg.data_root();
+                if let Err(e) = wpa_engine::domain::ensure_gen_spec(&data_root) {
+                    toast(&self.window, format!("生成规范物化失败：{e}"));
+                    return;
+                }
+                let dir = data_root.join("domain_gen");
+                open_in_explorer(&dir, &self.window);
+                toast(
+                    &self.window,
+                    format!("生成规范：{}（改这个文件即可调整 AI 怎么写领域配置）", dir.join("SPEC.md").display()),
+                );
+            }
             Cmd::DomainExtAdd { kind, path, usage } => {
                 let Some((id, _)) = self.domain_edit.clone() else {
                     toast(&self.window, "先在左侧选中一个领域");
@@ -2242,9 +2446,11 @@ impl Engine {
                 if title.is_empty() {
                     return;
                 }
-                // owner=user：与模型清单（owner=agent）分命名空间，
+                // owner 留空 = 「待规划」：用户刚写下来的想法还没排期。
+                // 点 → 进「待办」时 TaskRecord::move_to_col(1) 会自动写 owner="user"。
+                // 与模型清单（owner="agent"）仍分属两个命名空间，
                 // 避免下一次 task.todo 整表替换把用户手建任务清空。
-                match self.base.tasks.create(&title, "", "", "user", vec![]) {
+                match self.base.tasks.create(&title, "", "", "", vec![]) {
                     Ok(id) => {
                         toast(&self.window, format!("已添加任务 #{id}"));
                         apply_snapshot(&self.base, &self.window);
@@ -2273,6 +2479,39 @@ impl Engine {
                     Ok(Ok(false)) => toast(&self.window, "任务不存在"),
                     Ok(Err(e)) => toast(&self.window, format!("删除失败：{e}")),
                     Err(_) => toast(&self.window, format!("非法任务 id：{id}")),
+                }
+            }
+
+            // 技能包导入 / 删除：落盘后立刻扫描对账，否则"装好了但能力页看不见"
+            Cmd::SkillImport { path } => {
+                let plugins_root = self.base.cfg.plugins_root();
+                // 组目录与组清单按需就位：首次导入时才建，避免平时凭空多一个空组
+                if let Err(e) = plugin_host::ensure_skill_group(&plugins_root) {
+                    toast(&self.window, format!("准备技能目录失败：{e}"));
+                    return;
+                }
+                let skills_root = plugins_root.join(plugin_host::adopt::SKILLS_DIR);
+                match plugin_host::install_zip(std::path::Path::new(&path), &skills_root) {
+                    Ok(rep) => {
+                        let msg = rep.describe();
+                        tracing::info!("{msg}");
+                        self.handle(Cmd::ScanPlugins);
+                        toast(&self.window, msg);
+                    }
+                    Err(e) => toast(&self.window, format!("导入失败：{e}")),
+                }
+            }
+            Cmd::SkillRemove { name } => {
+                let skills_root = self.base.cfg.plugins_root().join(plugin_host::adopt::SKILLS_DIR);
+                match plugin_host::remove_skill(&skills_root, &name) {
+                    Ok(dst) => {
+                        self.handle(Cmd::ScanPlugins);
+                        toast(
+                            &self.window,
+                            format!("技能 {name} 已删除（移入 {}）", dst.display()),
+                        );
+                    }
+                    Err(e) => toast(&self.window, format!("删除失败：{e}")),
                 }
             }
 
@@ -2591,10 +2830,17 @@ impl Engine {
                     );
                     return;
                 };
-                let (system, user) = wpa_engine::domain::gen_prompt(&pack, &summary);
+                // 生成规范以磁盘为准（`data/domain_gen/SPEC.md`，首次启动已物化）：
+                // 用户改了规范就只改文件，不用等发版。
+                let data_root = self.cfg.data_root();
+                if let Err(e) = wpa_engine::domain::ensure_gen_spec(&data_root) {
+                    tracing::warn!("生成规范物化失败：{e}");
+                }
+                let spec = wpa_engine::domain::gen_spec_text(&data_root);
+                let (system, user) = wpa_engine::domain::gen_prompt(&pack, &summary, &spec);
                 ui_set(&self.window, |app| app.set_ai_busy(true));
                 let provider_cfg = profile.to_provider_config();
-                let outcome = (|| -> Result<Vec<String>, String> {
+                let outcome = (|| -> Result<wpa_engine::domain::GenReport, String> {
                     let provider = base_llm::build_provider(provider_cfg)
                         .map_err(|e| format!("构造模型调用失败：{e}"))?;
                     let msgs = vec![base_llm::system_message(system), base_llm::user_message(user)];
@@ -2608,12 +2854,9 @@ impl Engine {
                 })();
                 ui_set(&self.window, |app| app.set_ai_busy(false));
                 match outcome {
-                    Ok(files) => {
+                    Ok(rep) => {
                         self.reload_tree();
-                        toast(
-                            &self.window,
-                            format!("已生成并替换：{}（原文件备份为 .bak）", files.join("、")),
-                        );
+                        toast(&self.window, rep.describe());
                     }
                     Err(e) => toast(&self.window, format!("生成失败：{e}")),
                 }

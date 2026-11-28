@@ -145,6 +145,28 @@ export struct TaskRow {
     col: int,          // 0 待规划 / 1 待办 / 2 进行中 / 3 已完成
 }
 
+/// 技能行（能力页技能列表）：一个 Claude 式 SKILL.md 技能包。
+/// `state` 由 Rust 拼好（已启用 / 已安装未启用 / 未安装 / 损坏），界面不做状态推导。
+export struct SkillItem {
+    id: string,
+    name: string,
+    trigger: string,
+    version: string,
+    chars: int,
+    state: string,
+    installed: bool,
+    enabled: bool,
+    broken: bool,
+    dir: string,
+}
+
+/// 领域页的技能 chip：亮 = 该领域已引用。
+export struct DomainSkillChip {
+    name: string,
+    state: string,
+    picked: bool,
+}
+
 /// 会话行（空间页会话管理）
 export struct SessionRow {
     id: string,
@@ -2385,6 +2407,10 @@ component DomainPage inherits Rectangle {
     callback pick-domain(int);
     callback toggle-group(string);
     callback save-groups();
+    /// 技能引用（全局技能 → 本领域是否引用）。点 chip 即落盘：
+    /// 技能是全局资产，领域只做收窄，没有"半保存"的中间态可言。
+    in property <[DomainSkillChip]> skill-chips: [];
+    callback toggle-skill(string);
     // 领域 CRUD + 文件编辑 + 知识管理（#7.1/#7.2）
     in-out property <string> new-domain-id;
     in-out property <string> new-domain-name;
@@ -2410,6 +2436,7 @@ component DomainPage inherits Rectangle {
     in-out property <bool> ai-busy: false;
     callback save-summary(string, string);
     callback ai-generate(string);
+    callback open-gen-spec();
     callback summary-edited();
     // 领域列表一到位就自动选中第一个，让 Rust 下发组 chips（不依赖启动时序）。
     // 之后刷新列表（保存概要/AI 生成/增删知识）不再把选中项弹回第一个——
@@ -2671,12 +2698,19 @@ component DomainPage inherits Rectangle {
                                     }
                                 }
                                 Text {
-                                    text: "按概要生成 domain.toml / workflow.md / knowledge.md / constraints.toml（原文件先备份 .bak）";
+                                    text: "按概要生成 domain.toml / workflow.md / constraints.toml；知识条目请手工添加（原文件先备份 .bak）";
                                     color: Theme.palette.text_disabled;
                                     font-size: 10px;
                                     vertical-alignment: center;
                                     horizontal-stretch: 1;
                                     overflow: elide;
+                                }
+                                Button {
+                                    text: "生成规范";
+                                    width: 72px;
+                                    height: 24px;
+                                    outlined: true;
+                                    clicked => { root.open-gen-spec(); }
                                 }
                             }
                         }
@@ -2759,6 +2793,67 @@ component DomainPage inherits Rectangle {
                         color: Theme.palette.warning;
                         font-size: 11px;
                         wrap: word-wrap;
+                    }
+
+                    // 引用的技能（点 chip 即落盘）：技能是全局资产，领域只决定"用不用"。
+                    // 未启用/未安装的技能也列出来并标状态——勾了不生效比看不到更糟。
+                    Text {
+                        text: "引用技能（技能包的导入/安装/启用去「能力 → 技能」，全局生效）";
+                        color: Theme.palette.text_disabled;
+                        font-size: 11px;
+                    }
+                    if root.skill-chips.length == 0 : Text {
+                        text: "没有可用技能：先去「能力 → 技能」导入一个含 SKILL.md 的 zip，安装并启用后再回来选。";
+                        color: Theme.palette.warning;
+                        font-size: 11px;
+                        wrap: word-wrap;
+                    }
+                    Rectangle {
+                        visible: root.skill-chips.length > 0;
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: Theme.palette.border;
+                        background: Theme.palette.surface_raised;
+                        schips := FlexboxLayout {
+                            x: 8px;
+                            y: 8px;
+                            width: parent.width - 16px;
+                            spacing: 6px;
+                            spacing-vertical: 6px;
+                            flex-wrap: wrap;
+                            alignment: start;
+                            for c in root.skill-chips : Rectangle {
+                                width: 148px;
+                                height: 24px;
+                                border-radius: 12px;
+                                border-width: c.picked ? 0px : 1px;
+                                border-color: Theme.palette.border;
+                                background: c.picked ? Theme.palette.primary : Theme.palette.surface;
+                                HorizontalLayout {
+                                    padding-left: 10px;
+                                    padding-right: 10px;
+                                    Text {
+                                        // 状态后缀比颜色更可靠：小字 + 弱对比色在浅色主题下容易看不出差别
+                                        text: c.name + (c.state == "" ? "" : "（" + c.state + "）");
+                                        color: c.picked
+                                            ? Theme.palette.on_primary
+                                            : (c.state == "已启用" ? Theme.palette.text_secondary : Theme.palette.text_disabled);
+                                        font-size: 11px;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                }
+                                TouchArea {
+                                    x: 0;
+                                    y: 0;
+                                    width: 100%;
+                                    height: 100%;
+                                    mouse-cursor: pointer;
+                                    clicked => { root.toggle-skill(c.name); }
+                                }
+                            }
+                        }
+                        height: schips.preferred-height + 16px;
                     }
 
                     // 工具面预览
@@ -3038,6 +3133,14 @@ component AbilityPage inherits Rectangle {
     /// 在资源管理器里打开插件目录
     callback open-plugins-dir();
 
+    /// 技能（`skills` 组的声明式条目，Claude 式 SKILL.md）
+    in property <[SkillItem]> skills: [];
+    /// 已启用技能数（Rust 算好：Slint 侧不做数组过滤统计）
+    in property <int> skill-active: 0;
+    callback skill-import();
+    callback skill-remove(string);
+    callback skill-open-dir();
+
     in-out property <string> cur-group: "";
     in-out property <string> cur-entry: "";
     // 组管理（#5/#6）
@@ -3202,6 +3305,84 @@ component AbilityPage inherits Rectangle {
                             height: 30px;
                             wrap: word-wrap;
                             overflow: clip;
+                        }
+                    }
+                }
+
+                // 技能（Claude 式 SKILL.md 技能包）：与组管理同一层级的操作入口。
+                // 导入 = 解包到 plugins/skills/<name>/ 并自动生成 PnC.toml，随后走
+                // 「安装 → 启用」两步（与插件完全一致，未安装的不会进工具/技能目录）。
+                Rectangle {
+                    // 高度压在 150px：左栏一共两张固定高卡片，小窗口下要留给上方
+                    // 组列表的 ScrollView，不能让新卡片把「组管理」挤出可视区。
+                    height: 150px;
+                    border-radius: 6px;
+                    background: Theme.palette.surface_raised;
+                    VerticalLayout {
+                        padding: 8px;
+                        spacing: 4px;
+                        Text {
+                            text: "技能（" + root.skills.length + "，已启用 " + root.skill-active + "）";
+                            color: Theme.palette.text_primary;
+                            font-size: 12px;
+                            font-weight: 600;
+                            height: 16px;
+                        }
+                        ScrollView {
+                            vertical-stretch: 1;
+                            content-width: self.width;
+                            VerticalLayout {
+                                spacing: 2px;
+                                for s in root.skills : Rectangle {
+                                    height: 22px;
+                                    HorizontalLayout {
+                                        spacing: 4px;
+                                        Text {
+                                            text: s.name + " · " + s.state;
+                                            color: s.enabled ? Theme.palette.text_primary : Theme.palette.text_secondary;
+                                            font-size: 11px;
+                                            horizontal-stretch: 1;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                        Button {
+                                            text: "删";
+                                            width: 26px;
+                                            height: 18px;
+                                            outlined: true;
+                                            clicked => { root.skill-remove(s.name); }
+                                        }
+                                    }
+                                }
+                                if root.skills.length == 0 : Text {
+                                    text: "还没有技能：点「导入技能包…」选一个含 SKILL.md 的 zip";
+                                    color: Theme.palette.text_disabled;
+                                    font-size: 10px;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+                        HorizontalLayout { spacing: 4px;
+                            Button {
+                                text: "导入技能包…";
+                                height: 26px;
+                                horizontal-stretch: 1;
+                                clicked => { root.skill-import(); }
+                            }
+                            Button {
+                                text: "技能目录";
+                                height: 26px;
+                                width: 70px;
+                                outlined: true;
+                                clicked => { root.skill-open-dir(); }
+                            }
+                        }
+                        Text {
+                            text: "装好后还要在这里（或条目表）点「安装」→「启用」才生效";
+                            color: Theme.palette.text_disabled;
+                            font-size: 9px;
+                            height: 12px;
+                            overflow: elide;
                         }
                     }
                 }
@@ -3618,6 +3799,16 @@ export component AppWindow inherits Window {
     in-out property <int> c2: 0;
     in-out property <int> c3: 0;
 
+    // 技能（能力页列表 + 领域页引用 chips）
+    in-out property <[SkillItem]> skills: [];
+    in-out property <int> skill-active: 0;
+    in-out property <[DomainSkillChip]> domain-skill-chips: [];
+    callback skill-import();
+    callback skill-remove(string);
+    callback skill-open-dir();
+    callback domain-toggle-skill(string);
+    callback open-gen-spec();
+
     // 对话页选择器（#8）
     in-out property <[string]> space-options: [];
     in-out property <[string]> domain-options: [];
@@ -3963,6 +4154,7 @@ export component AppWindow inherits Window {
                         note: root.cfg-note;
                         group-chips: root.domain-chips;
                         groups-dirty: root.domain-dirty;
+                        skill-chips: root.domain-skill-chips;
                         new-domain-id <=> root.new-domain-id;
                         new-domain-name <=> root.new-domain-name;
                         knowledge: root.knowledge;
@@ -3979,6 +4171,7 @@ export component AppWindow inherits Window {
                         pick-domain(i) => { root.domain-pick(i); }
                         toggle-group(g) => { root.domain-toggle-group(g); }
                         save-groups() => { root.domain-save-groups(); }
+                        toggle-skill(n) => { root.domain-toggle-skill(n); }
                         domain-create(id, n) => { root.domain-create(id, n); }
                         domain-remove(id) => { root.domain-remove(id); }
                         domain-file-read(id, f) => { root.domain-file-read(id, f); }
@@ -3990,6 +4183,7 @@ export component AppWindow inherits Window {
                         ext-remove(i) => { root.ext-remove(i); }
                         save-summary(id, s) => { root.save-summary(id, s); }
                         ai-generate(id) => { root.ai-generate(id); }
+                        open-gen-spec() => { root.open-gen-spec(); }
                         summary-edited => { root.summary-edited(); }
                     }
                     // 能力：组树 / 条目表 / 详情与装配报告（§8.5）
@@ -4015,10 +4209,15 @@ export component AppWindow inherits Window {
                         plugins-root: root.plugins-root;
                         scan-note: root.ab-scan-note;
                         scan-detail: root.ab-scan-detail;
+                        skills: root.skills;
+                        skill-active: root.skill-active;
                         pick-entry(n) => { root.ability-pick(n); }
                         op(id, what) => { root.reg-op(id, what); }
                         scan-plugins => { root.scan-plugins(); }
                         open-plugins-dir => { root.open-plugins-dir(); }
+                        skill-import => { root.skill-import(); }
+                        skill-remove(n) => { root.skill-remove(n); }
+                        skill-open-dir => { root.skill-open-dir(); }
                     }
                     MemoryPage {
                         visible: root.page == 4;

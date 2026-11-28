@@ -751,11 +751,18 @@ impl ToolRegistry {
         let gi = match self.groups.iter().position(|g| g.id == group) {
             Some(i) => i,
             None => {
+                // 技能组要记成 skills：装技能的组和装工具 dll 的组在 UI 上是两类资产，
+                // 一律记 tools 会让用户在组列表里看不出这个组是干什么的
+                let kind = if group == plugin_host::adopt::SKILLS_DIR {
+                    "skills"
+                } else {
+                    "tools"
+                };
                 self.groups.push(GroupRecord {
                     id: group.to_string(),
                     name: group.to_string(),
                     description: String::new(),
-                    kind: "tools".to_string(),
+                    kind: kind.to_string(),
                     source: src.clone(),
                     enabled: true,
                     entries: Vec::new(),

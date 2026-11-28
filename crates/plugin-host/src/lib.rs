@@ -17,6 +17,7 @@ pub mod manifest;
 pub mod probe;
 pub mod relocate;
 pub mod scan;
+pub mod skillpack;
 pub mod tool;
 
 /// 工具 + 其所属组 id（组用于 UI 分组与卸载定位）。
@@ -29,13 +30,14 @@ use std::sync::Arc;
 use plugin_abi::HostApi;
 use wpa_api::ApiTool;
 
-pub use adopt::{adopt_loose, ensure_group_dir, ensure_unassigned, AdoptReport};
+pub use adopt::{adopt_loose, ensure_group_dir, ensure_skill_group, ensure_unassigned, AdoptReport};
 pub use ctx::CallContext;
 pub use load::{CacheConfig, LoadedPlugin, Loader};
 pub use manifest::{DllManifest, GroupManifest, PluginManifest};
 pub use probe::ProbeCache;
 pub use relocate::{relocate, retry_pending, Relocate};
 pub use scan::{GroupEntry, ScanReport};
+pub use skillpack::{install_zip, remove_skill, InstallReport};
 pub use tool::{max_risk, parse_risk, PluginTool};
 
 /// 启动前自举：收编 `plugins/` 根目录的裸 dll，刷新探测缓存。
@@ -61,6 +63,9 @@ pub fn bootstrap(root: &std::path::Path, auto_probe: bool) -> AdoptReport {
         }
         r
     };
+    // 技能组目录**不在这里建**：`bootstrap` 每次启动都跑，凭空生成一个空组会让
+    // 注册表里永远多一个"新组"（先有组目录、后有成员，账本对不上）。
+    // 组目录在用户点「导入技能包」时按需创建（见 `ensure_skill_group` 的调用方）。
     if auto_probe && !cache.is_empty() {
         cache.save(root);
     }

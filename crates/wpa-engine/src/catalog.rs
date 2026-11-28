@@ -112,6 +112,8 @@ pub const AGENT_TOOLS: &[&str] = &[
     "plan.exit",
     "subagent.spawn",
     "task.todo",
+    // 技能正文取数端：目录进 prompt，正文靠它按需加载（渐进披露）
+    "skill.load",
 ];
 
 /// 查询工具所属能力组（未知 ⇒ `None`，调用方应按"保留"处理）。

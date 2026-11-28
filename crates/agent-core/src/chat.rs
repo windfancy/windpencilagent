@@ -32,6 +32,8 @@ pub struct SkillNote {
     pub keywords: Vec<String>,
     /// 依赖是否满足（工具组没装上 → 不进目录：教模型用不存在的工具只会浪费轮次）。
     pub available: bool,
+    /// 技能所在目录（`skill.load` 回给模型，便于 `file.read` 读同目录资源）。
+    pub dir: std::path::PathBuf,
 }
 
 impl SkillNote {
@@ -42,6 +44,7 @@ impl SkillNote {
             body: body.into(),
             keywords: vec![],
             available: true,
+            dir: std::path::PathBuf::new(),
         }
     }
 
@@ -1684,6 +1687,42 @@ impl ChatSession {
                 )));
             }
         }
+        // 用户手建任务（看板「添加任务」）：让模型看得见，但不许改。
+        // 与 agent 清单分属两个命名空间（replace_agent_todos 只软删 owner=="agent"），
+        // 所以可以安全回注——用户的任务不会因为模型整表覆盖而消失。
+        if let Some(ts) = &self.tasks {
+            let mut mine: Vec<String> = ts
+                .visible()
+                .into_iter()
+                .filter(|r| r.owner != "agent")
+                .map(|r| {
+                    let mark = match r.status {
+                        base_store::tasks::TASK_COMPLETED => "x",
+                        base_store::tasks::TASK_IN_PROGRESS => "~",
+                        _ => " ",
+                    };
+                    format!("- [{mark}] {}", r.subject)
+                })
+                .collect();
+            if !mine.is_empty() {
+                let mut budget = 300usize;
+                let mut lines: Vec<String> = Vec::new();
+                let total = mine.len();
+                for line in mine.drain(..) {
+                    let cost = line.chars().count();
+                    if cost > budget {
+                        lines.push(format!("- …（另有 {} 条未列出）", total - lines.len()));
+                        break;
+                    }
+                    budget -= cost;
+                    lines.push(line);
+                }
+                msgs.push(system_message(format!(
+                    "[用户手建任务（看板；状态由用户维护，不要修改或删除这些条目）]\n{}",
+                    lines.join("\n")
+                )));
+            }
+        }
         // 目标状态机（R2-2，dsh goal 语义）：每轮回注，完成需用户背书
         if let Some(gs) = &self.goals {
             let g = gs.get();
@@ -1720,7 +1759,8 @@ impl ChatSession {
         let mut block = String::from("\n\n## 可用技能目录\n");
         for s in shown {
             let star = if s.matches(query) { "★ " } else { "- " };
-            block.push_str(&format!("{star}{}（触发：{}）\n", s.name, s.trigger));
+            // 只给「什么场景下用」，不给正文：正文走 skill.load 按需拉取
+            block.push_str(&format!("{star}{}（何时用：{}）\n", s.name, s.trigger));
         }
         if total > shown.len() {
             block.push_str(&format!(
@@ -1787,7 +1827,8 @@ impl ChatSession {
 ## 工作范式（ReAct：思考 → 行动 → 观察 → 反思）\n\
 1. 每轮动作前先用一两句话思考：当前目标是什么、已获得什么信息、还缺什么、下一步为什么选这个动作。\n\
 2. 复杂任务（多目标/多阶段）在第一轮先输出主干计划：任务目标、编号分解步骤、停止条件；\
-若 task.todo 可用则整表写入任务清单（含状态），此后每次状态变化都整表更新；\
+**多步骤任务（≥3 个动作或涉及 ≥2 个工具）必须在第一轮就把清单整表写入 `task.todo`**（含状态），\
+此后每次状态变化都立即整表更新；单步任务不必写清单。\
 之后逐步执行，计划可随观察动态调整。\n\
 3. 动作选择遵循三级决策树：\n\
    ① 优先使用已注册工具；\n\
@@ -3108,6 +3149,7 @@ mod tests {
             body: "## 通用分析链规划\n检索 → 归纳 → 验证".into(),
             keywords: vec!["分析链".into()],
             available: true,
+            dir: std::path::PathBuf::new(),
         }]);
         let mut s = s;
         s.turn("用分析链思路评估示例对象").await;
@@ -3239,6 +3281,7 @@ mod tests {
             body: format!("{name} 正文"),
             keywords: kw.iter().map(|s| s.to_string()).collect(),
             available,
+            dir: std::path::PathBuf::new(),
         }
     }
 
