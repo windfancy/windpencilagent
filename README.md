@@ -141,7 +141,7 @@ path = "./upper"                     # 工具名 = ext.upper
 skill.zip
    ├── SKILL.md            ← front matter：name / description / version
    └── assets/...
-   │  「能力 → 技能 → 导入技能包…」
+   │  左侧「技能」页 → 导入技能包…（与「能力」平级的一级入口）
    ▼
 plugins/skills/<name>/
    ├── SKILL.md            ← 原样保留

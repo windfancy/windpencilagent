@@ -123,6 +123,10 @@ pub enum Cmd {
     SkillImport { path: String },
     /// 删除技能（目录移入 `plugins/skills/.trash/`）
     SkillRemove { name: String },
+    /// 技能页：选中一个技能（下发详情）
+    SkillPick(String),
+    /// 技能页：安装 / 卸载 / 启用 / 停用（复用注册表条目状态机）
+    SkillOp { name: String, op: String },
     /// 打开 AI 生成规范所在目录（data/domain_gen/）
     OpenGenSpec,
     /// #9 空间编辑保存（name, cwd, whitelist 多行, permission: global/unrestricted, sandbox: on/off）
@@ -474,6 +478,54 @@ impl Engine {
             app.set_domain_skill_chips(ModelRc::new(VecModel::from(schips)));
         });
     }
+
+    /// 技能页详情：按名字从最新快照查；查不到就清空选中（刚删掉目录时走这条路）。
+    fn push_skill_detail(&self, name: &str) {
+        let snap = self.base.snapshot();
+        let hit = snap.skills.iter().find(|s| s.name == name);
+        let has = hit.is_some();
+        let (nm, ver, state, trig, dir, chars, inst, en, br, assets) = match hit {
+            Some(s) => (
+                s.name.clone(),
+                s.version.clone(),
+                skill_state(s),
+                s.trigger.clone(),
+                s.dir.clone(),
+                s.chars as i32,
+                s.installed,
+                s.enabled,
+                s.broken,
+                s.has_assets,
+            ),
+            None => (
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                0,
+                false,
+                false,
+                false,
+                false,
+            ),
+        };
+        let cur = if has { name.to_string() } else { String::new() };
+        ui_set(&self.window, move |app| {
+            app.set_sk_has(has);
+            app.set_sk_cur(cur.into());
+            app.set_sk_name(nm.into());
+            app.set_sk_version(ver.into());
+            app.set_sk_state(state.into());
+            app.set_sk_trigger(trig.into());
+            app.set_sk_dir(dir.into());
+            app.set_sk_chars(chars);
+            app.set_sk_installed(inst);
+            app.set_sk_enabled(en);
+            app.set_sk_broken(br);
+            app.set_sk_has_assets(assets);
+        });
+    }
 }
 
 
@@ -492,6 +544,8 @@ fn build_group_chips(
         .iter()
         .filter(|g| !wpa_engine::catalog::is_base_group(&g.id))
         .filter(|g| g.id != wpa_engine::registry::UNASSIGNED_GROUP)
+        // 技能不通过组引用：领域用 `skills` 数组按名字引用，技能组不该出现在这里
+        .filter(|g| g.id != plugin_host::adopt::SKILLS_DIR)
         .filter(|g| g.enabled || g.total > 0)
         .map(|g| DomainGroupChip {
             id: g.id.clone().into(),
@@ -530,7 +584,6 @@ fn skill_state(s: &wpa_engine::SkillRow) -> String {
         "已启用".to_string()
     }
 }
-
 /// 把绝对路径写成相对领域目录的形式（在领域目录内时）。
 ///
 /// 为什么坚持相对路径：领域目录整体搬走/改名后，绝对路径就全废了；而
@@ -621,6 +674,13 @@ fn apply_snapshot(base: &Base, window: &slint::Weak<AppWindow>) {
         .iter()
         .filter(|s| s.installed && s.enabled && s.group_enabled && !s.broken)
         .count() as i32;
+    // 技能组目录：技能页底部显示"往哪放"，导入按钮也用它
+    let skills_root = base
+        .cfg
+        .plugins_root()
+        .join(plugin_host::adopt::SKILLS_DIR)
+        .display()
+        .to_string();
 
     let models: Vec<ModelRow> = base
         .models()
@@ -867,6 +927,7 @@ fn apply_snapshot(base: &Base, window: &slint::Weak<AppWindow>) {
         app.set_skill_names(ModelRc::new(VecModel::from(skills)));
         app.set_skills(ModelRc::new(VecModel::from(skill_items)));
         app.set_skill_active(skill_active);
+        app.set_skills_root(skills_root.into());
         app.set_tool_count(tool_count);
         app.set_c0(counts.planned as i32);
         app.set_c1(counts.todo as i32);
@@ -2495,7 +2556,10 @@ impl Engine {
                     Ok(rep) => {
                         let msg = rep.describe();
                         tracing::info!("{msg}");
+                        let name = rep.name.clone();
                         self.handle(Cmd::ScanPlugins);
+                        // 装完自动选中：用户下一步就是安装/启用，省一次点击
+                        self.push_skill_detail(&name);
                         toast(&self.window, msg);
                     }
                     Err(e) => toast(&self.window, format!("导入失败：{e}")),
@@ -2506,6 +2570,8 @@ impl Engine {
                 match plugin_host::remove_skill(&skills_root, &name) {
                     Ok(dst) => {
                         self.handle(Cmd::ScanPlugins);
+                        // 目录没了 → 详情查不到 → 自动清空选中
+                        self.push_skill_detail(&name);
                         toast(
                             &self.window,
                             format!("技能 {name} 已删除（移入 {}）", dst.display()),
@@ -2513,6 +2579,14 @@ impl Engine {
                     }
                     Err(e) => toast(&self.window, format!("删除失败：{e}")),
                 }
+            }
+            // 技能页：选中 + 安装/卸载/启停（复用注册表条目状态机，id = skills.<name>）
+            Cmd::SkillPick(name) => self.push_skill_detail(&name),
+            Cmd::SkillOp { name, op } => {
+                let id = format!("skills.{name}");
+                self.handle(Cmd::RegOp { id, op });
+                // RegOp 内部已重新装配；这里按新快照重发详情，按钮状态才跟着变
+                self.push_skill_detail(&name);
             }
 
             // #9 空间编辑保存

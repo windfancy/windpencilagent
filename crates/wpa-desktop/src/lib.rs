@@ -328,6 +328,22 @@ fn run_inner(config_path: PathBuf) -> anyhow::Result<()> {
             let _ = h.send(Cmd::OpenSkillsDir);
         });
     }
+    // 技能页：选中 + 安装/卸载/启停
+    {
+        let h = handle.tx.clone();
+        app.on_skill_pick(move |name| {
+            let _ = h.send(Cmd::SkillPick(name.to_string()));
+        });
+    }
+    {
+        let h = handle.tx.clone();
+        app.on_skill_op(move |name, op| {
+            let _ = h.send(Cmd::SkillOp {
+                name: name.to_string(),
+                op: op.to_string(),
+            });
+        });
+    }
     {
         let h = handle.tx.clone();
         app.on_open_gen_spec(move || {

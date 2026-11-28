@@ -228,6 +228,12 @@ pub struct RegGroupRow {
 /// `core` / `sandbox` / `shell` / `space` / `memory` 这 5 组是基座内置基础能力，
 /// 由基座自己管理，不进插件工具管理界面；其余组（含「未分配」）都归 UI 管理。
 pub fn is_managed_group(id: &str) -> bool {
+    // 技能不进能力页：它有自己的一级页（与「能力」平级）。
+    // 把 skills 组混在工具组里，用户会以为技能是某个组的附属物——
+    // 这正是"技能只能看不能管"那版的问题。
+    if id == plugin_host::adopt::SKILLS_DIR {
+        return false;
+    }
     !matches!(id, "core" | "sandbox" | "shell" | "space" | "memory" | "kb")
 }
 
@@ -322,6 +328,10 @@ mod tests {
         assert!(is_managed_group("text"));
         assert!(is_managed_group("my_plugin"));
         assert!(is_managed_group(crate::registry::UNASSIGNED_GROUP), "未分配组也归管理 UI 使用");
+        assert!(
+            !is_managed_group(plugin_host::adopt::SKILLS_DIR),
+            "技能组归「技能」页，不进能力页的组树"
+        );
     }
 
     #[test]

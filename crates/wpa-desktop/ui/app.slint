@@ -2798,12 +2798,12 @@ component DomainPage inherits Rectangle {
                     // 引用的技能（点 chip 即落盘）：技能是全局资产，领域只决定"用不用"。
                     // 未启用/未安装的技能也列出来并标状态——勾了不生效比看不到更糟。
                     Text {
-                        text: "引用技能（技能包的导入/安装/启用去「能力 → 技能」，全局生效）";
+                        text: "引用技能（技能包的导入/安装/启用去左侧「技能」页，全局生效）";
                         color: Theme.palette.text_disabled;
                         font-size: 11px;
                     }
                     if root.skill-chips.length == 0 : Text {
-                        text: "没有可用技能：先去「能力 → 技能」导入一个含 SKILL.md 的 zip，安装并启用后再回来选。";
+                        text: "没有可用技能：先去左侧「技能」页导入一个含 SKILL.md 的 zip，安装并启用后再回来选。";
                         color: Theme.palette.warning;
                         font-size: 11px;
                         wrap: word-wrap;
@@ -3133,14 +3133,6 @@ component AbilityPage inherits Rectangle {
     /// 在资源管理器里打开插件目录
     callback open-plugins-dir();
 
-    /// 技能（`skills` 组的声明式条目，Claude 式 SKILL.md）
-    in property <[SkillItem]> skills: [];
-    /// 已启用技能数（Rust 算好：Slint 侧不做数组过滤统计）
-    in property <int> skill-active: 0;
-    callback skill-import();
-    callback skill-remove(string);
-    callback skill-open-dir();
-
     in-out property <string> cur-group: "";
     in-out property <string> cur-entry: "";
     // 组管理（#5/#6）
@@ -3309,83 +3301,6 @@ component AbilityPage inherits Rectangle {
                     }
                 }
 
-                // 技能（Claude 式 SKILL.md 技能包）：与组管理同一层级的操作入口。
-                // 导入 = 解包到 plugins/skills/<name>/ 并自动生成 PnC.toml，随后走
-                // 「安装 → 启用」两步（与插件完全一致，未安装的不会进工具/技能目录）。
-                Rectangle {
-                    // 高度压在 150px：左栏一共两张固定高卡片，小窗口下要留给上方
-                    // 组列表的 ScrollView，不能让新卡片把「组管理」挤出可视区。
-                    height: 150px;
-                    border-radius: 6px;
-                    background: Theme.palette.surface_raised;
-                    VerticalLayout {
-                        padding: 8px;
-                        spacing: 4px;
-                        Text {
-                            text: "技能（" + root.skills.length + "，已启用 " + root.skill-active + "）";
-                            color: Theme.palette.text_primary;
-                            font-size: 12px;
-                            font-weight: 600;
-                            height: 16px;
-                        }
-                        ScrollView {
-                            vertical-stretch: 1;
-                            content-width: self.width;
-                            VerticalLayout {
-                                spacing: 2px;
-                                for s in root.skills : Rectangle {
-                                    height: 22px;
-                                    HorizontalLayout {
-                                        spacing: 4px;
-                                        Text {
-                                            text: s.name + " · " + s.state;
-                                            color: s.enabled ? Theme.palette.text_primary : Theme.palette.text_secondary;
-                                            font-size: 11px;
-                                            horizontal-stretch: 1;
-                                            vertical-alignment: center;
-                                            overflow: elide;
-                                        }
-                                        Button {
-                                            text: "删";
-                                            width: 26px;
-                                            height: 18px;
-                                            outlined: true;
-                                            clicked => { root.skill-remove(s.name); }
-                                        }
-                                    }
-                                }
-                                if root.skills.length == 0 : Text {
-                                    text: "还没有技能：点「导入技能包…」选一个含 SKILL.md 的 zip";
-                                    color: Theme.palette.text_disabled;
-                                    font-size: 10px;
-                                    wrap: word-wrap;
-                                }
-                            }
-                        }
-                        HorizontalLayout { spacing: 4px;
-                            Button {
-                                text: "导入技能包…";
-                                height: 26px;
-                                horizontal-stretch: 1;
-                                clicked => { root.skill-import(); }
-                            }
-                            Button {
-                                text: "技能目录";
-                                height: 26px;
-                                width: 70px;
-                                outlined: true;
-                                clicked => { root.skill-open-dir(); }
-                            }
-                        }
-                        Text {
-                            text: "装好后还要在这里（或条目表）点「安装」→「启用」才生效";
-                            color: Theme.palette.text_disabled;
-                            font-size: 9px;
-                            height: 12px;
-                            overflow: elide;
-                        }
-                    }
-                }
             }
         }
 
@@ -3680,6 +3595,258 @@ component AbilityPage inherits Rectangle {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 页面：技能（Claude 式 SKILL.md）
+//
+// 与「能力」平级而不是塞进能力页：能力页管"组的启停与工具条目"，技能是
+// 另一种资产（没有 dll、正文按需加载、按名字被领域引用），混在一起会让
+// 用户以为技能是某个组的附属物。
+// ---------------------------------------------------------------------------
+component SkillPage inherits Rectangle {
+    in property <[SkillItem]> skills;
+    in property <int> skill-active: 0;
+    /// 技能根目录（plugins/skills）
+    in property <string> skills-root: "";
+
+    /// 选中技能（Rust 按名字查快照后下发，界面不做过滤）
+    in property <bool> has-sel: false;
+    in property <string> sel-name: "";
+    in property <string> sel-version: "";
+    in property <string> sel-state: "";
+    in property <string> sel-trigger: "";
+    in property <string> sel-dir: "";
+    in property <int> sel-chars: 0;
+    in property <bool> sel-installed: false;
+    in property <bool> sel-enabled: false;
+    in property <bool> sel-broken: false;
+    in property <bool> sel-has-assets: false;
+
+    callback pick(string);
+    /// (技能名, install | uninstall | enable | disable)
+    callback op(string, string);
+    callback remove(string);
+    callback import();
+    callback open-dir();
+
+    in-out property <string> cur: "";
+
+    HorizontalLayout {
+        x: 0;
+        y: 0;
+        width: 100%;
+        height: 100%;
+        spacing: 1px;
+
+        // ---- 左：技能列表 ----
+        Rectangle {
+            width: 280px;
+            background: Theme.palette.surface;
+            VerticalLayout {
+                padding: 10px;
+                spacing: 6px;
+                Text {
+                    text: "技能（" + root.skills.length + "，已启用 " + root.skill-active + "）";
+                    color: Theme.palette.text_primary;
+                    font-size: 12px;
+                    font-weight: 600;
+                    height: 20px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                ScrollView {
+                    vertical-stretch: 1;
+                    content-width: self.width;
+                    VerticalLayout {
+                        width: parent.width;
+                        spacing: 2px;
+                        for s in root.skills : TouchArea {
+                            height: 46px;
+                            mouse-cursor: pointer;
+                            clicked => { root.cur = s.name; root.pick(s.name); }
+                            Rectangle {
+                                width: 100%;
+                                height: 100%;
+                                border-radius: 6px;
+                                background: root.cur == s.name ? Theme.palette.surface_raised : Colors.transparent;
+                                VerticalLayout {
+                                    padding-left: 10px;
+                                    padding-right: 8px;
+                                    padding-top: 6px;
+                                    spacing: 2px;
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        Rectangle {
+                                            width: 6px;
+                                            height: 6px;
+                                            border-radius: 3px;
+                                            background: s.broken ? Theme.palette.warning
+                                                      : (s.enabled ? Theme.palette.success
+                                                         : (s.installed ? Theme.palette.primary : Theme.palette.text_disabled));
+                                        }
+                                        Text {
+                                            text: s.name;
+                                            color: s.enabled ? Theme.palette.text_primary : Theme.palette.text_secondary;
+                                            font-size: 12px;
+                                            horizontal-stretch: 1;
+                                            overflow: elide;
+                                        }
+                                        Text {
+                                            text: "v" + s.version;
+                                            color: Theme.palette.text_disabled;
+                                            font-size: 9px;
+                                        }
+                                    }
+                                    Text {
+                                        text: s.state + (s.chars > 0 ? " · " + s.chars + " 字" : "");
+                                        color: Theme.palette.text_disabled;
+                                        font-size: 10px;
+                                        overflow: elide;
+                                    }
+                                }
+                            }
+                        }
+                        if root.skills.length == 0 : Text {
+                            text: "还没有技能包：点下面「导入技能包…」选一个含 SKILL.md 的 zip。";
+                            color: Theme.palette.text_disabled;
+                            font-size: 11px;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+                HorizontalLayout { spacing: 4px;
+                    Button {
+                        text: "导入技能包…";
+                        height: 28px;
+                        horizontal-stretch: 1;
+                        clicked => { root.import(); }
+                    }
+                    Button {
+                        text: "目录";
+                        height: 28px;
+                        width: 56px;
+                        outlined: true;
+                        clicked => { root.open-dir(); }
+                    }
+                }
+            }
+        }
+
+        // ---- 右：详情与操作 ----
+        Rectangle {
+            horizontal-stretch: 1;
+            background: Theme.palette.background;
+            VerticalLayout {
+                padding: 16px;
+                spacing: 8px;
+                if !root.has-sel : Text {
+                    text: "左侧选一个技能查看详情与操作。";
+                    color: Theme.palette.text_disabled;
+                    font-size: 12px;
+                }
+                if root.has-sel : Text {
+                    text: root.sel-name;
+                    color: Theme.palette.text_primary;
+                    font-size: 18px;
+                    font-weight: 700;
+                    overflow: elide;
+                }
+                if root.has-sel : Text {
+                    text: "版本 " + root.sel-version + " · " + root.sel-state
+                          + (root.sel-chars > 0 ? " · 正文 " + root.sel-chars + " 字" : "")
+                          + (root.sel-has-assets ? " · 带资源文件" : "");
+                    color: Theme.palette.text_secondary;
+                    font-size: 11px;
+                    overflow: elide;
+                }
+                if root.has-sel : Text {
+                    text: "何时用：" + root.sel-trigger;
+                    color: Theme.palette.text_primary;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+                if root.has-sel : Text {
+                    text: root.sel-dir;
+                    color: Theme.palette.text_disabled;
+                    font-size: 10px;
+                    overflow: elide;
+                }
+                if root.has-sel : Rectangle { height: 1px; background: Theme.palette.border; }
+
+                if root.has-sel : HorizontalLayout {
+                    spacing: 8px;
+                    if !root.sel-installed : Button {
+                        text: "安装";
+                        width: 80px;
+                        height: 30px;
+                        clicked => { root.op(root.sel-name, "install"); }
+                    }
+                    if root.sel-installed && !root.sel-enabled : Button {
+                        text: "启用";
+                        width: 80px;
+                        height: 30px;
+                        clicked => { root.op(root.sel-name, "enable"); }
+                    }
+                    if root.sel-installed && root.sel-enabled : Button {
+                        text: "停用";
+                        width: 80px;
+                        height: 30px;
+                        outlined: true;
+                        clicked => { root.op(root.sel-name, "disable"); }
+                    }
+                    if root.sel-installed : Button {
+                        text: "卸载";
+                        width: 80px;
+                        height: 30px;
+                        outlined: true;
+                        clicked => { root.op(root.sel-name, "uninstall"); }
+                    }
+                    Button {
+                        text: "删除目录";
+                        width: 88px;
+                        height: 30px;
+                        outlined: true;
+                        clicked => { root.remove(root.sel-name); }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+
+                if root.has-sel && !root.sel-installed : Text {
+                    text: "未安装：装进注册表后才会参与装配（安装后还要启用）。";
+                    color: Theme.palette.text_disabled;
+                    font-size: 10px;
+                    wrap: word-wrap;
+                }
+                if root.has-sel && root.sel-installed && !root.sel-enabled : Text {
+                    text: "已安装但未启用：启用后才会出现在领域页的「引用技能」区块里。";
+                    color: Theme.palette.warning;
+                    font-size: 10px;
+                    wrap: word-wrap;
+                }
+                if root.has-sel && root.sel-broken : Text {
+                    text: "目录或清单缺失（broken）：检查下面这个目录里是否还有 SKILL.md 与 PnC.toml。";
+                    color: Theme.palette.warning;
+                    font-size: 10px;
+                    wrap: word-wrap;
+                }
+                if root.has-sel : Text {
+                    text: "正文按需加载：system prompt 只注入名称与「何时用」，模型需要时调用 skill.load 取全文。";
+                    color: Theme.palette.text_disabled;
+                    font-size: 10px;
+                    wrap: word-wrap;
+                }
+
+                Rectangle { vertical-stretch: 1; }
+                Text {
+                    text: root.skills-root;
+                    color: Theme.palette.text_disabled;
+                    font-size: 10px;
+                    overflow: elide;
+                }
+            }
+        }
+    }
+}
+
 export component AppWindow inherits Window {
     title: "windpencilagent";
     icon: @image-url("../icons/app.png");
@@ -3799,13 +3966,30 @@ export component AppWindow inherits Window {
     in-out property <int> c2: 0;
     in-out property <int> c3: 0;
 
-    // 技能（能力页列表 + 领域页引用 chips）
+    // 技能（技能页列表 + 领域页引用 chips）
     in-out property <[SkillItem]> skills: [];
     in-out property <int> skill-active: 0;
     in-out property <[DomainSkillChip]> domain-skill-chips: [];
+    // 技能页：技能根目录 + 选中技能详情（Rust 查好后下发）
+    in-out property <string> skills-root: "";
+    in-out property <string> sk-cur: "";
+    in-out property <bool> sk-has: false;
+    in-out property <string> sk-name: "";
+    in-out property <string> sk-version: "";
+    in-out property <string> sk-state: "";
+    in-out property <string> sk-trigger: "";
+    in-out property <string> sk-dir: "";
+    in-out property <int> sk-chars: 0;
+    in-out property <bool> sk-installed: false;
+    in-out property <bool> sk-enabled: false;
+    in-out property <bool> sk-broken: false;
+    in-out property <bool> sk-has-assets: false;
     callback skill-import();
     callback skill-remove(string);
     callback skill-open-dir();
+    callback skill-pick(string);
+    /// (技能名, install | uninstall | enable | disable)
+    callback skill-op(string, string);
     callback domain-toggle-skill(string);
     callback open-gen-spec();
 
@@ -4003,6 +4187,8 @@ export component AppWindow inherits Window {
                         title: "领域与能力";
                         NavItem { label: "领域"; icon: Icons.domain; index: 2; current: root.page; picked(p) => { root.page = p; } }
                         NavItem { label: "能力"; icon: Icons.ability; index: 3; current: root.page; has-badge: true; badge-text: root.tool-count; picked(p) => { root.page = p; } }
+                        // 技能与能力平级：能力管工具与组，技能管方法论文本，两者都是全局资产
+                        NavItem { label: "技能"; icon: Icons.skill; index: 12; current: root.page; picked(p) => { root.page = p; } }
                     }
                     NavGroup {
                         title: "数据";
@@ -4065,6 +4251,7 @@ export component AppWindow inherits Window {
                                     : root.page == 1 ? "任务板"
                                     : root.page == 2 ? "领域"
                                     : root.page == 3 ? "能力"
+                                    : root.page == 12 ? "技能"
                                     : root.page == 4 ? "记忆"
                                     : root.page == 5 ? "空间"
                                     : root.page == 6 ? "配置 · 模型"
@@ -4209,15 +4396,38 @@ export component AppWindow inherits Window {
                         plugins-root: root.plugins-root;
                         scan-note: root.ab-scan-note;
                         scan-detail: root.ab-scan-detail;
-                        skills: root.skills;
-                        skill-active: root.skill-active;
                         pick-entry(n) => { root.ability-pick(n); }
                         op(id, what) => { root.reg-op(id, what); }
                         scan-plugins => { root.scan-plugins(); }
                         open-plugins-dir => { root.open-plugins-dir(); }
-                        skill-import => { root.skill-import(); }
-                        skill-remove(n) => { root.skill-remove(n); }
-                        skill-open-dir => { root.skill-open-dir(); }
+                    }
+                    // 技能：与能力平级的独立页
+                    SkillPage {
+                        visible: root.page == 12;
+                        x: 0;
+                        y: 0;
+                        width: view-area.width;
+                        height: view-area.height;
+                        skills: root.skills;
+                        skill-active: root.skill-active;
+                        skills-root: root.skills-root;
+                        has-sel: root.sk-has;
+                        sel-name: root.sk-name;
+                        sel-version: root.sk-version;
+                        sel-state: root.sk-state;
+                        sel-trigger: root.sk-trigger;
+                        sel-dir: root.sk-dir;
+                        sel-chars: root.sk-chars;
+                        sel-installed: root.sk-installed;
+                        sel-enabled: root.sk-enabled;
+                        sel-broken: root.sk-broken;
+                        sel-has-assets: root.sk-has-assets;
+                        cur: root.sk-cur;
+                        pick(n) => { root.skill-pick(n); }
+                        op(n, what) => { root.skill-op(n, what); }
+                        remove(n) => { root.skill-remove(n); }
+                        import() => { root.skill-import(); }
+                        open-dir() => { root.skill-open-dir(); }
                     }
                     MemoryPage {
                         visible: root.page == 4;
