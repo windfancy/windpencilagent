@@ -174,11 +174,11 @@ cargo build --release --workspace
 
 ### 加插件
 
-仓库**不含插件源码**，`plugins/` 是运行时目录，从空开始。
+仓库**不含业务插件源码**，`plugins/` 是运行时目录；随仓库带一份 `plugin-sdk` 与 workspace 骨架，示例插件不随仓库分发。
 
 **用现成的 dll**：把 dll 丢进 `plugins/` 根目录，回到「能力」页左栏点 **扫描插件**（不用重启），它会被收编进「未分配」组，再在「能力」页安装、分配、启用。
 
-**自己写一个**：需要 `plugin-sdk`（插件与宿主共用的 HostApi 封装）与 `plugins/Cargo.toml` 这个 workspace 骨架。二者不随本仓库发布，需向作者索取；拿到后放进 `plugins/`，再用 `windpencilagent-cli new-plugin --id <命名空间.名字> --group <组>` 生成可编译的插件工程。
+**自己写一个**：`plugins/plugin-sdk`（插件与宿主共用的 HostApi 封装）与 `plugins/Cargo.toml` 这个 workspace 骨架都在仓库里，直接 `cargo build` 即可编译 SDK；再用 `windpencilagent-cli new-plugin --id <命名空间.名字> --group <组>` 生成插件工程（独立 workspace 按 path 依赖 `../plugins/plugin-sdk` 也行，`ext_spider` 就是这么做的）。
 
 ### 配模型
 
@@ -302,7 +302,7 @@ cargo build --release         # 发布构建
 
 ## 已知边界
 
-- **不含插件源码与 SDK**：`plugins/` 由你自建，仓库只提供运行时、ABI 与收编链路；示例插件与 `plugin-sdk` 不随仓库分发。
+- **不含业务插件源码**：仓库只提供运行时、ABI、`plugin-sdk` 与收编链路；`ext_spider` 这类插件工程另有仓库，示例插件不随仓库分发。
 - **只支持 Windows**：受限令牌、AppContainer、插件 ABI 均按 Windows 实现。部分沙箱测试在受限环境里跑不起来，标了 `#[ignore]`。
 - **界面未签名**：首次运行可能弹 SmartScreen「未知发布者」，需点「更多信息 → 仍要运行」。
 - **`web.*`（无头浏览器）暂未暴露成工具**，只供插件通过 HostApi 使用。
