@@ -772,16 +772,31 @@ impl Browser {
     }
 
     /// 批量抓取（并发 + 限流都在内部；插件只给"我要发这些"）。
+    ///
+    /// **返回值与入参严格同序**：`results[i]` 一定对应 `reqs[i]`。
+    ///
+    /// 这一点必须有保证，不是"顺手"。`buffer_unordered` 按**完成顺序**产出，
+    /// 直接 `collect` 会让结果数组与请求数组错位；调用方一旦按位置使用响应
+    /// （典型是分片下载：把第 i 个响应写进第 i 个偏移），就会把 A 段的字节写进
+    /// B 段的位置——文件长度对、内容坏，属于最难发现的一类错误。
+    /// 所以这里带上下标收集，再按索引回填。
     pub async fn fetch_batch(
         &self,
         reqs: Vec<FetchReq>,
         concurrency: usize,
     ) -> Vec<Result<FetchResp, String>> {
         let n = concurrency.clamp(1, self.budget.max_global_concurrency.max(1));
-        stream::iter(reqs.into_iter().map(|r| async move { self.fetch(r).await }))
-            .buffer_unordered(n)
-            .collect()
-            .await
+        let mut indexed: Vec<(usize, Result<FetchResp, String>)> = stream::iter(
+            reqs.into_iter()
+                .enumerate()
+                .map(|(i, r)| async move { (i, self.fetch(r).await) }),
+        )
+        .buffer_unordered(n)
+        .collect()
+        .await;
+        // 完成顺序 → 请求顺序
+        indexed.sort_unstable_by_key(|(i, _)| *i);
+        indexed.into_iter().map(|(_, r)| r).collect()
     }
 
     // ---- 会话 ----
@@ -944,6 +959,71 @@ mod tests {
         }
         // 第 2、3 次各等 ~50ms
         assert!(t0.elapsed() >= Duration::from_millis(80), "{:?}", t0.elapsed());
+    }
+
+    #[tokio::test]
+    async fn fetch_batch_keeps_request_order() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 本地桩服务器：路径 `/slow-<ms>/<tag>` 决定延迟，响应体回显路径。
+        // 三条请求延迟不同 → 完成顺序必然与请求顺序不同，正好用来抓"结果错位"。
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = match listener.accept().await {
+                    Ok(v) => v,
+                    Err(_) => break,
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let path = head
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("/")
+                        .to_string();
+                    let delay = path
+                        .split('/')
+                        .nth(1)
+                        .and_then(|s| s.strip_prefix("slow-"))
+                        .and_then(|d| d.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        path.len(),
+                        path
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.flush().await;
+                });
+            }
+        });
+
+        let b = Browser::new(NetBudget::default());
+        // 第一条最慢：若按完成顺序返回，结果会变成 [b, c, a]
+        let paths = ["/slow-150/a", "/slow-0/b", "/slow-60/c"];
+        let reqs: Vec<FetchReq> = paths
+            .iter()
+            .map(|p| FetchReq::get(format!("http://{addr}{p}")))
+            .collect();
+        let out = b.fetch_batch(reqs, 3).await;
+
+        assert_eq!(out.len(), paths.len(), "结果条数必须与请求一致");
+        for (i, r) in out.iter().enumerate() {
+            let resp = r
+                .as_ref()
+                .unwrap_or_else(|e| panic!("reqs[{i}]（{}）失败：{e}", paths[i]));
+            assert!(
+                resp.body.contains(paths[i]),
+                "results[{i}] 拿到 `{}`，与 reqs[{i}] 的 `{}` 错位（返回顺序被完成顺序污染）",
+                resp.body,
+                paths[i]
+            );
+        }
     }
 
     #[test]

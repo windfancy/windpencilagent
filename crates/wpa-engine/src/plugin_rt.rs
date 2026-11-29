@@ -517,20 +517,32 @@ extern "C" fn h_tcp_batch(req: *const c_char) -> *mut c_char {
 
         let results: Vec<Value> = block(async {
             use futures_util::stream::{self, StreamExt};
-            let out: Vec<Value> = stream::iter(targets.iter().cloned().map(|(h, p)| async move {
-                match tcp_probe(&h, p, &[], read_ms, 0).await {
-                    Ok(mut v) => {
-                        v["host"] = json!(h);
-                        v["port"] = json!(p);
-                        v
-                    }
-                    Err(e) => json!({"host": h, "port": p, "open": false, "error": e}),
-                }
-            }))
+            // 带上下标收集再按索引回填：`buffer_unordered` 按完成顺序产出，
+            // 直接 collect 会让 results[i] 与 targets[i] 错位（与 browser-core
+            // 的 fetch_batch 是同一个坑）。这里每条结果自带 host/port 不至于写错数据，
+            // 但"第 i 条对应第 i 个目标"是调用方会依赖的默认语义，必须保住。
+            let mut indexed: Vec<(usize, Value)> = stream::iter(
+                targets
+                    .iter()
+                    .cloned()
+                    .enumerate()
+                    .map(|(i, (h, p))| async move {
+                        let v = match tcp_probe(&h, p, &[], read_ms, 0).await {
+                            Ok(mut v) => {
+                                v["host"] = json!(h);
+                                v["port"] = json!(p);
+                                v
+                            }
+                            Err(e) => json!({"host": h, "port": p, "open": false, "error": e}),
+                        };
+                        (i, v)
+                    }),
+            )
             .buffer_unordered(conc.clamp(1, 500))
             .collect()
             .await;
-            out
+            indexed.sort_unstable_by_key(|(i, _)| *i);
+            indexed.into_iter().map(|(_, v)| v).collect()
         })?;
         audit_event(&plugin_id(), "tcp_batch", json!({"count": results.len()}));
         Ok(json!({"results": results, "count": results.len()}))
