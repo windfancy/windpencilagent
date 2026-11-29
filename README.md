@@ -198,11 +198,11 @@ cargo build --release --workspace
 
 ### 加插件
 
-仓库**不含业务插件源码**，`plugins/` 是运行时目录；随仓库带一份 `plugin-sdk` 与 workspace 骨架，示例插件不随仓库分发。
+仓库**不含业务插件源码**，`plugins/` 是运行时目录；随仓库带一份 `plugin-sdk`、workspace 骨架，以及**独立可编译的插件 SDK 包** `sdk/windpencilagent-plugin-sdk-1.0.zip`（解压即用的规范、示例、脚本与校验和），示例插件不随仓库分发。
 
 **用现成的 dll**：把 dll 丢进 `plugins/` 根目录，回到「能力」页左栏点 **扫描插件**（不用重启），它会被收编进「未分配」组，再在「能力」页安装、分配、启用。
 
-**自己写一个**：`plugins/plugin-sdk`（插件与宿主共用的 HostApi 封装）与 `plugins/Cargo.toml` 这个 workspace 骨架都在仓库里，直接 `cargo build` 即可编译 SDK；再用 `windpencilagent-cli new-plugin --id <命名空间.名字> --group <组>` 生成插件工程（独立 workspace 按 path 依赖 `../plugins/plugin-sdk` 也行，`ext_spider` 就是这么做的）。
+**自己写一个**：推荐先解压 `sdk/windpencilagent-plugin-sdk-1.0.zip`，它是独立 workspace，按包内 `README.md` 与 `插件开发规范.md` 三步跑通；也可直接用仓库里的 `crates/plugin-sdk`（HostApi 封装）与 workspace 骨架编译，再用 `windpencilagent-cli new-plugin --id <命名空间.名字> --group <组>` 生成插件工程（独立 workspace 按 path 依赖 `../crates/plugin-sdk` 也行，`ext_spider` 就是这么做的）。
 
 ### 配模型
 
@@ -380,9 +380,9 @@ cargo build --release         # 发布构建
 - **权限只做减法**：全局 → 领域 → 空间 → 阶段，每一级只能收窄。
 - **失败要可见**：缺文件记 `broken` 而不是让条目消失；探测失败报原因而不是静默跳过。
 
-插件开发规范：用 `new-plugin` 生成骨架，写 `run()`，编译成 cdylib，把 dll 放进 `plugins/<组>/<条目>/`。
+插件开发规范：完整版见 `docs/插件开发规范.md`（与 SDK 包内同一份，含 ABI 表、PnC.toml 字段表、调用契约与验证清单）；用 `new-plugin` 生成骨架，写 `run()`，编译成 cdylib，把 dll 放进 `plugins/<组>/<条目>/`。
 
-> **本仓库只发布源代码**：设计文档、内部记录与编译产物（`docs/`、`*.dll`）不随仓库分发，在 `.git/info/exclude` 里做了本地排除。真相优先级：源码 > README > 自动生成的 `toolkit.toml`。
+> **本仓库只发布源代码**：设计文档、内部记录与编译产物（旧 `docs/` 文档、`*.dll`）不随仓库分发，在 `.git/info/exclude` 里做了本地排除；例外是 `docs/插件开发规范.md`（随 SDK 包同步发布）与 `sdk/` 下的 SDK 包。真相优先级：源码 > 插件开发规范 > README > 自动生成的 `toolkit.toml`。
 
 ---
 
