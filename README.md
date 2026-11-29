@@ -21,7 +21,7 @@
 |---|---|---|
 | 模型层 | OpenAI 兼容 / Anthropic / Gemini 三条原生协议 | 换厂商不用改代码路径 |
 | 工具层 | 以「组」为单位的插件管理树 | 装卸能力不用重编译主程序 |
-| 领域层 | 四份描述文件：角色 / 范式 / 常识 / 红线 | 改文件即改行为 |
+| 领域层 | 一份 `domain.toml`：角色 / 工作流程 / 业务红线三段自然语言 | 改文件即改行为 |
 | 权限层 | 全局组 → 领域引用 → 空间白名单 → 本轮阶段 | 只能逐级收窄，不能反向放大 |
 
 基座与业务的边界是硬的：**任何 crate 不得依赖业务 crate**，专业能力只能以插件、声明式清单或领域私有外部工具的形式装进来。
@@ -221,7 +221,8 @@ windpencilagent-cli [--config <path>] [--yes] [<command>]
   run --objective <s>            单次任务（退出码 = 成功与否）
   tools                          列出当前工具面（按组）
   call <tool> [json]             直接调工具，不经过 LLM（冒烟 / 调试；授权范围取 [scope] authorized）
-  domain list | show | set-groups 领域列表 / 详情 / 改写组引用
+  domain list | show | set-groups   领域列表 / 详情 / 改写组引用
+  domain kb-list | kb-set <json>    知识库声明（用途/路径/类型/格式）
   registry list | install | uninstall | enable | disable | move
   registry export [--check]      生成或校验领域的工具清单
   new-plugin --id <id> --group <g>   生成插件骨架
@@ -235,17 +236,78 @@ windpencilagent-cli [--config <path>] [--yes] [<command>]
 
 ## 领域
 
-`domains/<id>/` 由四份文件定义，格式刻意不同：意图用自然语言，判定用结构化。
+一个领域 = **一份 `domains/<id>/domain.toml`**（`toolkit.toml` 是生成物，不参与装配）。
 
-| 文件 | 作用 | 注入方式 |
+领域是一份**说明书**，读者是大模型而不是程序。人工只编辑三段自然语言，其余由系统生成：
+
+| 段 | 回答什么 | 注入方式 |
 |---|---|---|
-| `domain.toml` | 角色、引用哪些组与技能、领域参数、私有外部工具 | 装配期读取 |
-| `workflow.md` | 工作范式（怎么写、按什么顺序） | front matter 的 `budget_chars` 控制注入字数预算（`inject` 字段目前只被解析，尚未参与时机判定） |
-| `knowledge.md` | 常识条目，按 `## 标题` 切分 | 命中才进上下文 |
-| `constraints.toml` | 红线（强度 + 条件 + 工具/目标匹配） | 编译成可执行 guard，不是"靠自觉"的 prompt |
-| `toolkit.toml` | 工具清单 | 生成物，`registry export` 产出，不参与装配 |
+| `persona` | 这个领域是「谁」：身份与判断立场 | 替换基座默认人格 |
+| `workflow` | 怎么干活：目标 / 工序 / 验收标准 / 交付物 / 工具使用次序 | 注入 system prompt（超预算从尾部截断） |
+| `constraints` | 不许干什么：一条一句的业务红线 | 注入 system prompt，靠模型遵守 |
+| `groups` / `skills` | 引用哪些组与技能 | 领域页勾选后自动写回，只做收窄 |
+| `[[kb]]` | 业务知识去哪找（数据源索引） | 注入 prompt 作为「领域数据源」，数据不进上下文 |
+
+```toml
+[domain]
+id = "sec"
+name = "安全分析"
+kind = "pack"
+
+persona = '''
+你负责漏洞分析与验证，先确认对象与版本，再给结论。
+'''
+
+workflow = '''
+## 1. 目标
+把「疑似漏洞」变成「可复现、有证据的结论」。
+## 2. 工序
+1) 收集指纹 2) 查库 3) 构造最小验证 4) 留存证据
+## 3. 验收
+每一条结论都能追到原始请求/响应或库记录。
+'''
+
+constraints = '''
+- 不对外发送任何目标数据；确需外发先说明发给谁、发什么、能否撤回。
+- 涉及生产环境的写操作，先写出连接串/库名/主机名，只读验证通过再执行。
+'''
+
+groups = ["file", "net", "text"]      # 由领域页勾选生成
+skills = []
+
+[[kb]]                                # 由「知识管理」整表维护
+purpose  = "CVE 漏洞库"
+location = "db/cve.db"
+kind     = "sqlite"                   # sqlite | vector | csv | file
+format   = "id,title,cve_id,context"  # 给模型看"查回来长什么样"
+```
 
 切换领域 = 换一份工具面 + 换一段 prompt，不卸载任何 dll。插件是否加载只看**组是否被引用且启用**。
+
+### 红线三层
+
+| 层 | 内容 | 谁维护 | 生效方式 |
+|---|---|---|---|
+| **L0 基座内置** | 破坏性命令、凭据外传、系统配置静默修改、个人文件批量操作 | 不归领域作者，基座常量 | **程序拦截**（违反直接拒绝） |
+| **L1 领域红线** | 各领域特有的禁止项 | 人工写 `constraints` 段 | 注入 prompt，靠模型遵守 |
+| **L2 可选硬规则** | 领域要求"必须硬拦"时，把 L1 编译成结构化规则 | 生成物，人工审核 | 编译成 guard（尚未实现） |
+
+通用安全底线放在 L0，领域不必重复写，也不会因为某个领域漏写而失守。
+
+### 知识：索引而不是内容
+
+`[[kb]]` 一行 = 一条数据用途，四个字段：**用途 / 存储路径 / 数据类型 / 格式样例**。
+
+- 数据本身放外部文件（sqlite 库、向量集、csv、文本），**不进领域包**；
+- prompt 里只有这份索引（"有哪些库、在哪、长什么样"），模型需要时用 `kb` 组工具查；
+- 领域页「知识管理」整表编辑，一次「保存全部」写回 `[[kb]]`；
+- 命令行：`domain kb-list` / `domain kb-set '<json>'`。
+
+### AI 生成领域配置
+
+领域页填一段「领域概要」，点「AI 生成」：模型产出 persona / workflow / constraints 三段，**填入三个并列编辑框，不直接改文件**；人工检查修改后点「保存三段」才落盘。
+
+生成规范在 `data/domain_gen/SPEC.md`（首行带 `spec-version`）。版本不符时自动备份为 `.md.bak` 并升级——旧规范描述的是历史三文件格式，照它生成会把 `workflow` 写成文件路径，系统会直接拒绝。
 
 ---
 
@@ -297,7 +359,7 @@ crates/
 
 ```
 data/          registry.toml（全局注册表）、会话库、经验库、迁移归档
-domains/       领域描述包
+domains/       领域说明书（每个领域一份 domain.toml）
 plugins/       插件目录，<组>/<条目>/ 结构
 workspaces/    工作空间
 ```
