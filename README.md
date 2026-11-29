@@ -307,7 +307,7 @@ format   = "id,title,cve_id,context"  # 给模型看"查回来长什么样"
 
 领域页填一段「领域概要」，点「AI 生成」：模型产出 persona / workflow / constraints 三段，**填入三个并列编辑框，不直接改文件**；人工检查修改后点「保存三段」才落盘。
 
-生成规范在 `data/domain_gen/SPEC.md`（首行带 `spec-version`）。版本不符时自动备份为 `.md.bak` 并升级——旧规范描述的是历史三文件格式，照它生成会把 `workflow` 写成文件路径，系统会直接拒绝。
+生成规范在 `data/domain_gen/SPEC.md`（首行带 `spec-version`）。
 
 ---
 
