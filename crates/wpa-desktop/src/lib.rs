@@ -531,6 +531,21 @@ fn run_inner(config_path: PathBuf) -> anyhow::Result<()> {
             });
         });
     }
+    // 知识库整表编辑：加一行 / 删一行 / 保存全部。
+    // Slint 侧有这三个 callback 并已转发到主窗口，但这里必须再接一次 on_* 绑定，
+    // 否则按钮点了只是调一个空回调——消息永远发不到引擎线程。
+    {
+        let h = handle.tx.clone();
+        app.on_kb_add_row(move || { let _ = h.send(Cmd::DomainKbAddRow); });
+    }
+    {
+        let h = handle.tx.clone();
+        app.on_kb_remove_row(move |i| { let _ = h.send(Cmd::DomainKbRemoveRow(i as usize)); });
+    }
+    {
+        let h = handle.tx.clone();
+        app.on_kb_save(move |id| { let _ = h.send(Cmd::DomainKbSave(id.to_string())); });
+    }
     // 领域私有外部工具：加 exe / 加声明式目录 / 移除
     //
     // 「加」要弹文件/目录选择器。选择器必须在 UI 线程弹（模态对话框属于窗口系统），

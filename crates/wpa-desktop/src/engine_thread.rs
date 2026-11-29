@@ -2573,6 +2573,12 @@ impl Engine {
                 match wpa_engine::domain::set_kb(&file, &decls) {
                     Ok(()) => {
                         self.reload_tree();
+                        // 回填磁盘真实内容：空行被过滤、非法字段被规范化，
+                        // 表格必须跟着变，否则用户以为保存没生效（或下次保存又写回空行）
+                        let snap = self.base.snapshot();
+                        if let Some(i) = snap.domains.iter().position(|d| d.id == id) {
+                            self.push_kb_edit(&snap, i);
+                        }
                         toast(&self.window, format!("领域 {id} 的知识库已保存（{} 座）", decls.len()));
                     }
                     Err(e) => toast(&self.window, format!("保存知识库失败：{e}")),
