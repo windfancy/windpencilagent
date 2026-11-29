@@ -252,6 +252,9 @@ pub fn load_plugin(dir: &Path, group_dir_name: &str) -> Result<PluginManifest, M
 /// 与 dll 插件走同一条扫描/注册表/工具面链路，只是"实现"不是二进制，
 /// 而是 `tree_core::exec` 的四路执行（http / command / python / primitive）。
 /// 风险缺省 high（与 `ToolDecl::risk` 的 fail-closed 缺省一致）。
+// ManifestError 含 toml 解析错误（约 128 字节），错误路径是冷路径；
+// 为保持对外签名不变，这里允许大 Err（clippy::result_large_err）。
+#[allow(clippy::result_large_err)]
 pub fn load_declarative(dir: &Path, group_dir_name: &str) -> Result<PluginManifest, ManifestError> {
     let pnc = tree_core::pnc::PnCManifest::load(dir)
         .map_err(|e| ManifestError::Declarative(dir.join("PnC.toml"), e))?;

@@ -519,30 +519,17 @@ fn run_inner(config_path: PathBuf) -> anyhow::Result<()> {
         let h = handle.tx.clone();
         app.on_domain_remove(move |id| { let _ = h.send(Cmd::DomainRemove(id.to_string())); });
     }
+    // 领域说明书三段一起保存
     {
         let h = handle.tx.clone();
-        app.on_domain_file_read(move |id, file| { let _ = h.send(Cmd::DomainFileRead { id: id.to_string(), file: file.to_string() }); });
-    }
-    {
-        let h = handle.tx.clone();
-        let weak = app.as_weak();
-        app.on_domain_file_save(move |id, file, text| {
-            let text = weak.upgrade().map(|a| a.get_dom_file_text().to_string()).unwrap_or_else(|| text.to_string());
-            let _ = h.send(Cmd::DomainFileSave { id: id.to_string(), file: file.to_string(), text });
+        app.on_dom_save_all(move |id, persona, workflow, constraints| {
+            let _ = h.send(Cmd::DomainSaveAll {
+                id: id.to_string(),
+                persona: persona.to_string(),
+                workflow: workflow.to_string(),
+                constraints: constraints.to_string(),
+            });
         });
-    }
-    // 知识管理
-    {
-        let h = handle.tx.clone();
-        let weak = app.as_weak();
-        app.on_knowledge_add(move |name, text| {
-            let text = weak.upgrade().map(|a| a.get_knowledge_text().to_string()).unwrap_or_else(|| text.to_string());
-            let _ = h.send(Cmd::KnowledgeAdd { name: name.to_string(), text });
-        });
-    }
-    {
-        let h = handle.tx.clone();
-        app.on_knowledge_remove(move |name| { let _ = h.send(Cmd::KnowledgeRemove(name.to_string())); });
     }
     // 领域私有外部工具：加 exe / 加声明式目录 / 移除
     //

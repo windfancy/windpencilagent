@@ -41,7 +41,7 @@ pub fn decode(scheme: &str, data: &str) -> Result<String, String> {
         }
         "hex" => {
             let cleaned: String = data.chars().filter(|c| !c.is_whitespace()).collect();
-            if cleaned.len() % 2 != 0 {
+            if !cleaned.len().is_multiple_of(2) {
                 return Err("hex 长度必须为偶数".into());
             }
             let mut bytes = Vec::with_capacity(cleaned.len() / 2);

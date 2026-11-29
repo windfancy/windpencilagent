@@ -484,19 +484,21 @@ pub async fn assemble(cfg: &AppConfig, _cli_tree: Option<PathBuf>) -> anyhow::Re
                 .as_deref()
                 .map(|s| !s.trim().is_empty())
                 .unwrap_or(false);
-            let has_rules = p
+            // constraints 现在可能是**内嵌自然语言**（L1）：它不是文件，不能交给
+            // FileKnowledgeProvider 当路径读。只有旧格式（值形如 `constraints.toml`）
+            // 才继续走"结构化红线 → guard"的老路，保证存量领域行为不变。
+            let old_constraints_path = p
                 .manifest
                 .constraints
                 .as_deref()
-                .map(|s| !s.trim().is_empty())
-                .unwrap_or(false);
-            if has_kb || has_rules {
+                .filter(|s| crate::domain::is_doc_path(s));
+            if has_kb || old_constraints_path.is_some() {
                 let entries: Vec<String> = p.manifest.knowledge.clone().into_iter().collect();
                 let provider = knowledge_core::FileKnowledgeProvider::from_dir(
                     format!("domain:{}", p.manifest.id),
                     &p.dir,
                     &entries,
-                    p.manifest.constraints.clone().as_deref(),
+                    old_constraints_path,
                 );
                 for w in provider.warnings() {
                     warnings.push(format!("领域知识：{w}"));
@@ -556,6 +558,8 @@ pub async fn assemble(cfg: &AppConfig, _cli_tree: Option<PathBuf>) -> anyhow::Re
 
     // 知识约束：从所有 provider 收集并编译为可执行 guard
     let mut raw_constraints = Vec::new();
+    // L0：基座内置硬红线。不依赖任何领域文件——纯基座模式也生效。
+    raw_constraints.extend(crate::domain::base_rules());
     if !api.knowledge().is_empty() {
         let q = wpa_api::ConstraintQuery {
             task: String::new(),
@@ -1024,7 +1028,10 @@ pub fn build_session(base: &Base, opts: SessionOpts) -> (ChatSession, SessionInf
                 .to_string(),
         );
     }
-    // 领域工作范式紧跟在红线之后：先知道"不许做什么"，再知道"该怎么做"
+    // 领域业务红线（L1，自然语言）先于工作范式：先知道"不许做什么"，再知道"该怎么做"
+    if let Some(sec) = base.domain.as_ref().and_then(|d| d.constraints_section()) {
+        prompt_sections.push(sec);
+    }
     if let Some(sec) = base.domain.as_ref().and_then(|d| d.workflow_section()) {
         prompt_sections.push(sec);
     }
@@ -1038,6 +1045,26 @@ pub fn build_session(base: &Base, opts: SessionOpts) -> (ChatSession, SessionInf
             "## 领域知识库\n已装入知识库：{}。**涉及具体技术事实前先调用 `kb.search` 查证**，查不到再说不知道。",
             names.join("、")
         ));
+    }
+    // `[[kb]]` 声明 = 领域数据源索引：告诉模型"有哪些库、在哪、长什么样"。
+    // 数据内容不进 prompt（那是 kb 组工具的事），这里只给指针，避免上下文膨胀。
+    if let Some(d) = base.domain.as_ref() {
+        if !d.kb.is_empty() {
+            let mut s = String::from(
+                "## 领域数据源（按需用 kb 组工具查询，不要凭记忆回答库内数据）\n",
+            );
+            for k in &d.kb {
+                let purpose = if k.purpose.trim().is_empty() { "未命名" } else { k.purpose.trim() };
+                let location = if k.location.trim().is_empty() { "未指定" } else { k.location.trim() };
+                let kind = if k.kind.trim().is_empty() { "file" } else { k.kind.trim() };
+                s.push_str(&format!("- {}｜路径 {}｜类型 {}", purpose, location, kind));
+                if !k.format.trim().is_empty() {
+                    s.push_str(&format!("｜字段/格式：{}", k.format.trim()));
+                }
+                s.push('\n');
+            }
+            prompt_sections.push(s);
+        }
     }
     if cfg.memory.inject_curated && !space_name.is_empty() {
         let curated = base.workspaces.read_memory_curated(&space_name);
@@ -1135,7 +1162,6 @@ pub fn build_session(base: &Base, opts: SessionOpts) -> (ChatSession, SessionInf
         reflect_min_failures: cfg.agent.reflect_min_failures,
         persona: base.persona().map(|s| s.to_string()),
         prompt_sections,
-        ..Default::default()
     };
 
     // 对外报告的是**本阶段真正下发的**工具数（不是注册总数）
@@ -1373,6 +1399,9 @@ impl Base {
                         skills: d.skills,
                         tools,
                         knowledge_entries: d.knowledge_entries,
+                        persona: d.persona,
+                        workflow_text: d.workflow_text,
+                        constraints_text: d.constraints_text,
                         kb: d.kb,
                         external: d.external,
                         has_workflow: d.has_workflow,

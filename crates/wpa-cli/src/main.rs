@@ -124,6 +124,20 @@ enum DomainCmd {
         #[arg(long)]
         id: Option<String>,
     },
+    /// 列出领域的知识库声明（用途 / 路径 / 类型 / 格式）
+    KbList {
+        /// 领域 id；省略则用配置里的 domain.active
+        #[arg(long)]
+        id: Option<String>,
+    },
+    /// 整表覆盖知识库声明（JSON 数组：purpose/location/kind/format）
+    KbSet {
+        /// JSON 数组，如 `[{"purpose":"漏洞","location":"v.db","kind":"sqlite","format":"id,title"}]`
+        json: String,
+        /// 领域 id；省略则用配置里的 domain.active
+        #[arg(long)]
+        id: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -521,6 +535,50 @@ fn domain_set_groups(cfg: &AppConfig, raw: &str, id: Option<&str>) -> anyhow::Re
     Ok(())
 }
 
+/// 列出领域的 `[[kb]]` 声明。
+fn domain_kb_list(cfg: &AppConfig, id: Option<&str>) -> anyhow::Result<()> {
+    let id = id.map(|s| s.to_string()).unwrap_or_else(|| cfg.domain.active.clone());
+    let file = cfg.domains_root().join(&id).join("domain.toml");
+    if !file.is_file() {
+        anyhow::bail!("领域 {id} 不存在：{}", file.display());
+    }
+    let dir = cfg.domains_root().join(&id);
+    let pack = wpa_engine::domain::load(&dir).map_err(|e| anyhow::anyhow!("{e}"))?;
+    if pack.kb.is_empty() {
+        println!("领域 {id} 没有登记知识库。");
+        return Ok(());
+    }
+    println!("领域 {id} 的知识库（{} 座）：", pack.kb.len());
+    for (i, k) in pack.kb.iter().enumerate() {
+        println!(
+            "  [{}] {}｜{}｜{}｜格式：{}",
+            i,
+            k.purpose.trim(),
+            k.location.trim(),
+            k.kind.trim(),
+            if k.format.trim().is_empty() { "—" } else { k.format.trim() }
+        );
+    }
+    Ok(())
+}
+
+/// 整表覆盖领域的 `[[kb]]` 声明（JSON 数组）。
+fn domain_kb_set(cfg: &AppConfig, json: &str, id: Option<&str>) -> anyhow::Result<()> {
+    let id = id.map(|s| s.to_string()).unwrap_or_else(|| cfg.domain.active.clone());
+    let file = cfg.domains_root().join(&id).join("domain.toml");
+    if !file.is_file() {
+        anyhow::bail!("领域 {id} 不存在：{}", file.display());
+    }
+    // 直接复用 engine 的 KbDecl（已 derive Deserialize + #[serde(default)]），
+    // 避免 CLI 侧再维护一份同构结构。
+    let decls: Vec<wpa_engine::domain::KbDecl> =
+        serde_json::from_str(json).map_err(|e| anyhow::anyhow!("JSON 解析失败：{e}"))?;
+    wpa_engine::domain::set_kb(&file, &decls).map_err(|e| anyhow::anyhow!("{e}"))?;
+    println!("领域 {id} 的知识库已更新（{} 座）", decls.len());
+    println!("文件：{}", file.display());
+    Ok(())
+}
+
 fn domain_show(cfg: &AppConfig, id: Option<&str>) -> anyhow::Result<()> {
     let id = id.unwrap_or(&cfg.domain.active);
     let dir = cfg.domains_root().join(id);
@@ -543,11 +601,14 @@ fn domain_show(cfg: &AppConfig, id: Option<&str>) -> anyhow::Result<()> {
     println!("\n引用组（{} 个）：{}", pack.manifest.groups.len(), pack.manifest.groups.join("、"));
     println!("工具面：禁止高风险的组外工具一律不可见；本领域 allow_high_risk = {}", pack.params.allow_high_risk);
     println!("轮数上限：{}", if pack.params.max_tool_rounds == 0 { "沿用全局".to_string() } else { pack.params.max_tool_rounds.to_string() });
+    // 单文件后 workflow / constraints 是内嵌长文本：这里只报字数，不把全文糊到终端
     println!(
-        "\n描述文件：工作范式 {}｜知识 {} 条｜红线文件 {}",
-        pack.manifest.workflow.as_deref().unwrap_or("—"),
+        "\n描述段：角色 {} 字｜工作范式 {} 字｜业务红线 {} 字｜知识条目 {} 条｜知识库 {} 座",
+        pack.persona().map(|s| s.chars().count()).unwrap_or(0),
+        pack.workflow.as_ref().map(|w| w.text.chars().count()).unwrap_or(0),
+        pack.constraints_text.as_deref().map(|t| t.chars().count()).unwrap_or(0),
         pack.knowledge_entries,
-        pack.manifest.constraints.as_deref().unwrap_or("—")
+        pack.kb.len()
     );
     if let Some(w) = &pack.workflow {
         println!("范式注入策略：{}（预算 {} 字）", w.inject, w.budget_chars);
@@ -1110,6 +1171,8 @@ async fn main() -> anyhow::Result<()> {
             DomainCmd::List => domain_list(&cfg),
             DomainCmd::Show { id } => domain_show(&cfg, id.as_deref()),
             DomainCmd::SetGroups { ids, id } => domain_set_groups(&cfg, &ids, id.as_deref()),
+            DomainCmd::KbList { id } => domain_kb_list(&cfg, id.as_deref()),
+            DomainCmd::KbSet { json, id } => domain_kb_set(&cfg, &json, id.as_deref()),
         },
         Some(Cmd::Registry { cmd }) => match cmd {
             RegistryCmd::Export { domain, out, check } => {

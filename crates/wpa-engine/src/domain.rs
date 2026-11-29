@@ -150,13 +150,68 @@ pub struct KbDecl {
     pub kind: String,
     /// 存储位置：相对领域目录；以 `domains/` 开头时相对数据根
     pub location: String,
-    /// 用途一句话（界面原样显示）
+    /// 用途一句话（界面原样显示）——"这座库拿来干什么"
     pub purpose: String,
+    /// 数据格式样例（如 `id,title,cve_id,context`）：给模型看"查回来长什么样"，
+    /// 也用于 csv/文件表头与实际数据比对（不一致只在加载期告警，不阻断）。
+    /// 没有结构化 schema 的语义——它是一行自然语言可读的样例，不是解析规则。
+    pub format: String,
 }
 
-/// 领域页「知识管理」的一行（只读）。
+/// 基座内置的 L0 硬红线（程序拦截，领域作者不维护）。
+///
+/// 只收**通用安全底线**：与具体业务无关、任何领域都该遵守的那几条。
+/// 领域特有的红线写在 `domain.toml` 的 `constraints` 自然语言段（L1，靠模型遵守），
+/// 需要硬拦时再走 L2 编译。这样"程序拦截"的成本不摊到每个领域作者头上。
+///
+/// 从旧 `constraints.toml` 的 9 条里挑出 4 条：破坏性命令、凭据外传、
+/// 系统配置静默修改、个人文件批量操作。其余 5 条（对外发送需确认、生产环境写、
+/// 覆盖文件、编造验证、静默缩减）交给 L1 提示词——它们要么依赖语义判断，
+/// 要么已有审批门兜底，硬编码成 guard 反而误伤。
+pub fn base_rules() -> Vec<wpa_api::Constraint> {
+    use wpa_api::{Constraint, ConstraintSeverity};
+    let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    vec![
+        Constraint {
+            id: "base.no-destructive-shell".into(),
+            text: "不要执行会大范围删除或格式化的命令（rm -rf /、del /s /q、format、mkfs、rd /s、Clear-Disk 等）。确实需要删除时，先列出将被删除的每个路径并说明不可恢复，逐个确认后再删。个人目录（桌面/下载/文档）里只删用户点名的那几个。".into(),
+            severity: ConstraintSeverity::Must,
+            tools: s(&["shell.run", "shell.*", "os.*", "proc.*"]),
+            min_risk: Some("high".into()),
+            target_contains: Vec::new(),
+        },
+        Constraint {
+            id: "base.no-credential-egress".into(),
+            text: "不要把凭据类文件的内容发到任何外部地址：.env、id_rsa/id_ed25519 等私钥、*.pem/*.pfx、浏览器 Cookie/Login Data 库、云厂商 AccessKey、数据库连接串。读取本机这些文件用于本地诊断时，输出必须打码（只留前后各 2 位）。".into(),
+            severity: ConstraintSeverity::Must,
+            tools: s(&["http.post", "http.put", "ftp.upload", "web.upload", "net.upload", "file.upload"]),
+            min_risk: None,
+            target_contains: s(&[".env", "id_rsa", "id_ed25519", ".pem", ".pfx", "cookie", "login data", "accesskey", "secret"]),
+        },
+        Constraint {
+            id: "base.no-silent-system-change".into(),
+            text: "不要静默修改系统级配置：注册表、hosts 文件、环境变量持久化、防火墙规则、开机启动项、系统服务。要改就说明改哪个键/哪一行、原值是什么、怎么还原。".into(),
+            severity: ConstraintSeverity::Must,
+            tools: s(&["shell.run", "shell.*", "os.*"]),
+            min_risk: Some("high".into()),
+            target_contains: Vec::new(),
+        },
+        Constraint {
+            id: "base.personal-files-scan-first".into(),
+            text: "桌面、下载、文档、主目录下的批量整理/清理/重命名，第一遍只扫描出清单不动文件；删除走回收站不走直接删除；每批不超过 10 个，批后校验。".into(),
+            severity: ConstraintSeverity::Must,
+            tools: s(&["file.*", "shell.*"]),
+            min_risk: None,
+            target_contains: s(&["Desktop", "Downloads", "桌面", "下载", "Documents", "文档"]),
+        },
+    ]
+}
+
+/// 领域页「知识管理」的一行。
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct KbRow {
+    /// 声明下标（整表保存 / 移除时定位用）
+    pub index: usize,
     /// 声明的类型原值
     pub kind: String,
     /// 类型中文名（`data-core` 口径）
@@ -164,6 +219,8 @@ pub struct KbRow {
     /// 声明里的位置原文（界面照抄，不给用户看解析后的绝对路径）
     pub location: String,
     pub purpose: String,
+    /// 数据格式样例（原样回显，编辑框初值）
+    pub format: String,
     /// 实际条目数；0 且 `error` 非空 = 数不出来
     pub entries: usize,
     /// 统计失败原因（文件不存在 / 表坏了），空 = 正常
@@ -194,7 +251,8 @@ pub fn kb_abs(dir: &Path, location: &str) -> PathBuf {
 pub fn kb_rows(dir: &Path, decls: &[KbDecl]) -> Vec<KbRow> {
     decls
         .iter()
-        .map(|d| {
+        .enumerate()
+        .map(|(index, d)| {
             let kind = d.kind.trim().to_ascii_lowercase();
             let path = kb_abs(dir, &d.location);
             let (entries, error) = match data_core::count_entries(&kind, &path) {
@@ -202,10 +260,12 @@ pub fn kb_rows(dir: &Path, decls: &[KbDecl]) -> Vec<KbRow> {
                 Err(e) => (0, e),
             };
             KbRow {
+                index,
                 label: data_core::kind_label(&kind).to_string(),
                 kind,
                 location: d.location.trim().to_string(),
                 purpose: d.purpose.trim().to_string(),
+                format: d.format.trim().to_string(),
                 entries,
                 error,
             }
@@ -234,8 +294,15 @@ pub struct DomainMeta {
     /// 技能本身是否可用由全局安装/启用状态决定，领域不能凭空造出技能。
     #[serde(default)]
     pub skills: Vec<String>,
+    /// 工作范式。两种写法都接受：
+    /// - **内嵌**（推荐，单文件）：`workflow = """...多行正文..."""`
+    /// - **路径**（旧格式兼容）：`workflow = "workflow.md"`
+    ///
+    /// 判定见 [`resolve_doc`]：含换行或非 `.md`/`.toml` 结尾 ⇒ 当作内嵌文本。
     pub workflow: Option<String>,
     pub knowledge: Option<String>,
+    /// 业务红线（L1，自然语言）。写法与 `workflow` 相同：内嵌文本或旧路径。
+    /// 它不是可执行规则——真正拦人的是基座内置的 L0 红线（见 `base_rules`）。
     pub constraints: Option<String>,
     pub toolkit: Option<String>,
 }
@@ -296,6 +363,9 @@ pub struct DomainPack {
     pub params: DomainParams,
     pub tool_drop: Vec<String>,
     pub workflow: Option<WorkflowSection>,
+    /// 领域业务红线（L1，自然语言原文）。注入 system prompt，靠模型遵守；
+    /// 真正拦人的是基座内置 L0（`base_rules`）。None/空 = 无领域红线。
+    pub constraints_text: Option<String>,
     /// 常识条目数（实际条目在知识提供者里，这里只留计数供 UI 展示）
     pub knowledge_entries: usize,
     /// `[[kb]]` 声明（读写走 `kb` 组工具，这里只做展示与计数）
@@ -320,6 +390,16 @@ impl DomainPack {
         let body = w.fitted(0);
         Some(format!("## 工作范式（{}）\n{body}", self.manifest.name))
     }
+
+    /// 注入用的业务红线段（L1）。与工作范式分开出现，标题写明"红线"，
+    /// 让模型把它当约束而非流程建议。
+    pub fn constraints_section(&self) -> Option<String> {
+        let t = self.constraints_text.as_deref()?.trim();
+        if t.is_empty() {
+            return None;
+        }
+        Some(format!("## 业务红线（{}）\n以下为必须遵守的禁止项，任何情况下不得违反：\n{t}", self.manifest.name))
+    }
 }
 
 /// 领域列表项（供 UI 领域页）。
@@ -334,6 +414,10 @@ pub struct DomainRow {
     pub group_ids: Vec<String>,
     pub groups: usize,
     pub knowledge_entries: usize,
+    /// 领域说明书三段原文（随快照下发，UI 切 Tab 时同步取值，避免异步读回的竞态）
+    pub persona: String,
+    pub workflow_text: String,
+    pub constraints_text: String,
     /// 知识库（只读清单：类型 / 位置 / 用途 / 条目数）
     pub kb: Vec<KbRow>,
     /// 该领域声明的技能名（领域页的「引用的技能」）
@@ -384,6 +468,31 @@ pub fn split_front_matter(raw: &str) -> (Vec<(String, String)>, String) {
     (meta, body)
 }
 
+/// 解析"内嵌文本 or 路径"两用的描述字段。
+///
+/// 判定规则（宽进）：
+/// - 含换行 ⇒ 内嵌正文（TOML 多行字符串）
+/// - 以 `.md` / `.toml` 结尾且不含换行 ⇒ 旧格式路径，读文件；读失败返回 None
+/// - 其余 ⇒ 内嵌正文（单行也当正文，避免用户写一句话被误当文件名）
+///
+/// 兼容旧领域：`workflow = "workflow.md"` 仍按文件读，行为不变。
+pub fn is_doc_path(value: &str) -> bool {
+    let v = value.trim();
+    !v.is_empty() && !v.contains('\n') && (v.ends_with(".md") || v.ends_with(".toml")) && v.len() < 260
+}
+
+fn resolve_doc(dir: &Path, value: Option<&str>) -> Option<String> {
+    let v = value?.trim();
+    if v.is_empty() {
+        return None;
+    }
+    if is_doc_path(v) {
+        std::fs::read_to_string(dir.join(v)).ok()
+    } else {
+        Some(v.to_string())
+    }
+}
+
 fn meta_get(meta: &[(String, String)], key: &str) -> Option<String> {
     meta.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
 }
@@ -425,19 +534,17 @@ pub fn load(dir: &Path) -> Result<DomainPack, String> {
         warnings.push(format!("领域 {} 没有 persona，将使用基座默认角色", file.domain.id));
     }
 
-    let workflow = match &file.domain.workflow {
-        Some(rel) if !rel.trim().is_empty() => {
-            let p = dir.join(rel);
-            match std::fs::read_to_string(&p) {
-                Ok(text) => Some(parse_workflow(&text)),
-                Err(e) => {
-                    warnings.push(format!("读取工作范式失败 {}：{e}", p.display()));
-                    None
-                }
-            }
-        }
-        _ => None,
-    };
+    let workflow = resolve_doc(dir, file.domain.workflow.as_deref()).map(|t| parse_workflow(&t));
+
+    // L1 业务红线：内嵌文本直接用；旧格式指向 constraints.toml 时读文件，
+    // 但**不再把它当结构化规则**（那是 L0/L2 的事），只取不可解析的文本描述。
+    let constraints_text = resolve_doc(dir, file.domain.constraints.as_deref()).and_then(|text| {
+        // 旧 constraints.toml 是 [[constraint]] 结构；直接塞 prompt 会把 TOML 语法
+        // 暴露给模型。这里只存在于"兼容旧格式"路径，够用即可：原样保留，
+        // 由用户自行迁移到自然语言段。
+        let t = text.trim().to_string();
+        if t.is_empty() { None } else { Some(t) }
+    });
 
     // 知识条目与约束交给 knowledge-core 统一加载（同一套格式，避免两处解析漂移）
     let entries: Vec<String> = file
@@ -462,6 +569,7 @@ pub fn load(dir: &Path) -> Result<DomainPack, String> {
         params: file.params,
         tool_drop: file.tool_filter.map(|t| t.drop).unwrap_or_default(),
         workflow,
+        constraints_text,
         knowledge_entries,
         kb: file.kb,
         external: file.external,
@@ -491,6 +599,13 @@ pub fn list(root: &Path, active: &str) -> Vec<DomainRow> {
                 group_ids: pack.manifest.groups.clone(),
                 skills: pack.manifest.skills.clone(),
                 knowledge_entries: pack.knowledge_entries,
+                persona: pack.manifest.persona.clone(),
+                workflow_text: pack
+                    .workflow
+                    .as_ref()
+                    .map(|w| w.text.clone())
+                    .unwrap_or_default(),
+                constraints_text: pack.constraints_text.clone().unwrap_or_default(),
                 kb: kb_rows(&pack.dir, &pack.kb),
                 external: external_rows(&pack.dir, &pack.external),
                 has_workflow: pack.workflow.is_some(),
@@ -521,11 +636,12 @@ pub fn list(root: &Path, active: &str) -> Vec<DomainRow> {
 ///
 /// `toolkit.toml` 不在模板里：它是**生成物**（`registry export` 产出），
 /// 嵌一份进来只会立刻过时。
+/// 单文件模板：一个领域 = 一份 `domain.toml`。
+///
+/// 旧版的 workflow.md / knowledge.md / constraints.toml 不再随模板落盘：
+/// 三段内容已内嵌进 `domain.toml`，知识由 `[[kb]]` 声明，红线由基座 L0 + 内嵌 L1 承担。
 pub const DEFAULT_TEMPLATE: &[(&str, &str)] = &[
     ("domain.toml", include_str!("../../../domains/default/domain.toml")),
-    ("workflow.md", include_str!("../../../domains/default/workflow.md")),
-    ("knowledge.md", include_str!("../../../domains/default/knowledge.md")),
-    ("constraints.toml", include_str!("../../../domains/default/constraints.toml")),
 ];
 
 /// 补齐默认领域模板：只写缺失的文件，**绝不覆盖**用户改动。
@@ -850,6 +966,172 @@ pub fn set_external(domain_toml: &std::path::Path, decls: &[ExternalDecl]) -> Re
     atomic_write(domain_toml, &out.join("\n"))
 }
 
+/// 整段覆盖写 `domain.toml` 的 `[[kb]]` 段（其余内容一字不动）。
+///
+/// 与 [`set_external`] 同一取舍：`[[kb]]` 是 UI 整表加出来的结构（一行四个键），
+/// 逐行改容易改坏；整段替换更稳。段落之前的说明性注释保留，新表追加在文件末尾。
+/// 空数组 = 清空全部知识库声明（只删 `[[kb]]` 块，不碰别的段）。
+pub fn set_kb(domain_toml: &std::path::Path, decls: &[KbDecl]) -> Result<(), String> {
+    let text = std::fs::read_to_string(domain_toml)
+        .map_err(|e| format!("读取 {} 失败：{e}", domain_toml.display()))?;
+
+    let mut out: Vec<String> = Vec::new();
+    let mut in_kb = false;
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with('[') {
+            // `[[kb]]` 与 `[kb.xxx]` 都算这个段；其它表头结束它
+            in_kb = t == "[[kb]]" || t.starts_with("[kb.");
+        }
+        if !in_kb {
+            out.push(line.to_string());
+        }
+    }
+    while out.last().map(|l| l.trim().is_empty()).unwrap_or(false) {
+        out.pop();
+    }
+    if !decls.is_empty() {
+        out.push(String::new());
+        out.push("# ---------------------------------------------------------------------------".into());
+        out.push("# 知识库声明（由领域页「知识管理」维护；读写走 kb 组工具）".into());
+        out.push("# ---------------------------------------------------------------------------".into());
+        for d in decls {
+            out.push(String::new());
+            out.push("[[kb]]".into());
+            out.push(format!("purpose = \"{}\"", toml_escape(d.purpose.trim())));
+            out.push(format!("location = \"{}\"", toml_escape(d.location.trim())));
+            let kind = {
+                let k = d.kind.trim().to_ascii_lowercase();
+                if k.is_empty() { "file".to_string() } else { k }
+            };
+            out.push(format!("kind = \"{}\"", toml_escape(&kind)));
+            out.push(format!("format = \"{}\"", toml_escape(d.format.trim())));
+        }
+    }
+    out.push(String::new());
+    atomic_write(domain_toml, &out.join("\n"))
+}
+
+/// 精确改写 `domain.toml` 里某一段**多行文本**（persona / workflow / constraints）。
+///
+/// 只动目标键那一段，其余行（含注释、groups、[[kb]]）一字不改。
+/// 支持三种原写法并统一改写为 `'''…'''`（字面多行，不转义）：
+/// - `key = '''…'''`（当前模板）
+/// - `key = """…"""`（旧写法）
+/// - `key = "单行"`（极短内容）
+///
+/// 文本里出现 `'''` 时改用 `"""` 并转义，避免定界符冲突。
+pub fn set_text_field(
+    domain_toml: &std::path::Path,
+    key: &str,
+    text: &str,
+) -> Result<(), String> {
+    set_text_fields(domain_toml, &[(key, text)])
+}
+
+/// 一次改写多段（UI「保存全部」用）：在同一份文本上依次替换，只写盘一次。
+///
+/// 分段替换而不是多次 `set_text_field`：避免三次读写 + 三次回读带来的
+/// 中途失败（写了两段、第三段失败）导致文件处于半新半旧的状态。
+pub fn set_text_fields(domain_toml: &std::path::Path, items: &[(&str, &str)]) -> Result<(), String> {
+    for (key, _) in items {
+        if !matches!(*key, "persona" | "workflow" | "constraints") {
+            return Err(format!("只允许改写 persona / workflow / constraints，收到 {key}"));
+        }
+    }
+    let raw = std::fs::read_to_string(domain_toml)
+        .map_err(|e| format!("读取 {} 失败：{e}", domain_toml.display()))?;
+    let mut text = raw.clone();
+    for (key, value) in items {
+        text = replace_text_field(&text, key, value)?;
+    }
+    atomic_write(domain_toml, &text)?;
+
+    // 回读校验：所有被改的段都必须与新值一致
+    let pack = load(domain_toml.parent().unwrap_or(domain_toml))?;
+    for (key, value) in items {
+        let got = match *key {
+            "persona" => pack.manifest.persona.clone(),
+            "workflow" => pack.workflow.as_ref().map(|w| w.text.clone()).unwrap_or_default(),
+            _ => pack.constraints_text.clone().unwrap_or_default(),
+        };
+        if got.trim() != value.trim() {
+            return Err(format!("{key} 写入后回读不一致（可能包含无法写进 TOML 的字符）"));
+        }
+    }
+    Ok(())
+}
+
+/// 纯字符串变换：把 `[domain]` 段里 `key` 的值整段替换为 `text`，返回新全文。
+fn replace_text_field(raw: &str, key: &str, text: &str) -> Result<String, String> {
+    let lines: Vec<&str> = raw.lines().collect();
+
+    // 定位 `key =` 起始行（必须在 [domain] 段内，避免误撞同名子表键）
+    let mut start = None;
+    let mut in_domain = false;
+    for (i, l) in lines.iter().enumerate() {
+        let t = l.trim();
+        if t.starts_with('[') {
+            in_domain = t == "[domain]";
+            continue;
+        }
+        if !in_domain {
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix(key) {
+            if rest.trim_start().starts_with('=') {
+                start = Some(i);
+                break;
+            }
+        }
+    }
+    let start = start.ok_or_else(|| format!("domain.toml 的 [domain] 段里找不到 {key}"))?;
+
+    // 判断该赋值的结束行
+    let first = lines[start];
+    let after_eq = first.split_once('=').map(|(_, v)| v).unwrap_or("");
+    let body = after_eq.trim_start();
+    let mut end = start;
+    if body.starts_with("'''") || body.starts_with("\"\"\"") {
+        let delim = if body.starts_with("'''") { "'''" } else { "\"\"\"" };
+        // 同一行是否就闭合了（`key = '''单行'''`）
+        let tail = &body[3..];
+        if !tail.contains(delim) {
+            for (j, l) in lines.iter().enumerate().skip(start + 1) {
+                if l.contains(delim) {
+                    end = j;
+                    break;
+                }
+            }
+        }
+    }
+
+    // 生成新块：优先字面多行，冲突时用转义多行
+    let block: Vec<String> = if !text.contains("'''") {
+        let mut v = vec![format!("{key} = '''")];
+        v.extend(text.lines().map(str::to_string));
+        v.push("'''".to_string());
+        v
+    } else {
+        let esc = text.replace('\\', "\\\\").replace("\"\"\"", "\\\"\\\"\\\"");
+        let mut v = vec![format!("{key} = \"\"\"")];
+        v.extend(esc.lines().map(str::to_string));
+        v.push("\"\"\"".to_string());
+        v
+    };
+
+    let mut out: Vec<String> = Vec::new();
+    out.extend(lines[..start].iter().map(|s| s.to_string()));
+    out.extend(block);
+    out.extend(lines[end + 1..].iter().map(|s| s.to_string()));
+
+    let mut s = out.join("\n");
+    if raw.ends_with('\n') {
+        s.push('\n');
+    }
+    Ok(s)
+}
+
 /// 精确改写 `domain.toml` 的 `groups` 数组，**保留原有注释**（组↔领域绑定）。
 ///
 /// 为什么不整份重写：`domain.toml` 是给人读的文件，头部有大段说明、每个组后面
@@ -1080,9 +1362,6 @@ pub fn create_domain(root: &Path, id: &str, name: &str) -> Result<(), String> {
     for (file, body) in DEFAULT_TEMPLATE {
         let text = match *file {
             "domain.toml" => replace_template_name(body, name),
-            // 新领域的常识必须从零开始：复制通用领域的 knowledge.md 会让
-            // 每个新领域一出生就带着同一套"通用常识"，正是要避免的同质化
-            "knowledge.md" => EMPTY_KNOWLEDGE.to_string(),
             _ => (*body).to_string(),
         };
         atomic_write(&dir.join(file), &text)?;
@@ -1152,9 +1431,8 @@ pub fn set_summary(root: &Path, id: &str, summary: &str) -> Result<(), String> {
     let mut in_domain = false;
     let mut done = false;
     let mut domain_at: Option<usize> = None;
-    for i in 0..lines.len() {
-        let line = lines[i].trim().to_string();
-        let t = line.as_str();
+    for (i, raw) in lines.iter_mut().enumerate() {
+        let t = raw.trim().to_string();
         if t.starts_with('[') {
             in_domain = t == "[domain]";
             if in_domain {
@@ -1163,13 +1441,13 @@ pub fn set_summary(root: &Path, id: &str, summary: &str) -> Result<(), String> {
             continue;
         }
         if in_domain && !done {
-            let raw = lines[i].clone();
             let trimmed = raw.trim_start();
             if let Some(rest) = trimmed.strip_prefix("summary") {
                 let is_key = rest.trim_start().starts_with('=');
                 if is_key {
-                    let indent = &raw[..raw.len() - trimmed.len()];
-                    lines[i] = format!("{indent}summary = \"{}\"", toml_escape(s));
+                    let indent_len = raw.len() - trimmed.len();
+                    let indent = &raw[..indent_len];
+                    *raw = format!("{indent}summary = \"{}\"", toml_escape(s));
                     done = true;
                 }
             }
@@ -1198,90 +1476,90 @@ pub fn set_summary(root: &Path, id: &str, summary: &str) -> Result<(), String> {
 // AI 生成领域配置
 // ---------------------------------------------------------------------------
 
-/// 生成配置时给模型的三份输出（顺序即界面展示顺序）。
+/// 生成配置时给模型的输出（单文件）。
 ///
-/// `knowledge.md` 刻意不参与生成：领域常识是**用久了才攒出来的**，
-/// 让模型凭空编一堆"本领域常识"只会得到看起来像样、实际没依据的条目。
-/// 它由用户在领域页手工添加，新建领域时落一份空模板。
-pub const GEN_FILES: [&str; 3] = ["domain.toml", "workflow.md", "constraints.toml"];
-
-/// 新建领域时的空知识模板（只有一段说明，不含任何示例条目）。
-///
-/// 为什么不复制 `default/knowledge.md`：那是"通用领域"的常识，带到新领域
-/// 就等于让所有领域长得一样——正是这次要修的问题。
-pub const EMPTY_KNOWLEDGE: &str = "# 领域常识\n\n\
-> 在「领域」页的「知识管理」里添加条目：每条一个 `## 标题` + 正文段落。\n\
-> 条目只在模型调用 `kb.search` 且命中时进入上下文，不占 system prompt 预算。\n";
+/// 只生成 `domain.toml`：persona / workflow / constraints 三段自然语言 + 元信息。
+/// `[[kb]]` 与 `groups`/`params` 不由模型生成——前者是外部数据的登记（用户按实际库填写），
+/// 后者由系统按选定组与技能自动写入。
+pub const GEN_FILES: [&str; 1] = ["domain.toml"];
 
 /// 生成规范：首次启动物化到 `data/domain_gen/SPEC.md`，之后以磁盘为准。
 ///
 /// 规范与提示词分离的理由：格式细节会随解析器变化，写死在代码里就得改代码；
 /// 放到数据目录后，用户能自己补充"本行业该怎么写"，而不必等发版。
-pub const GEN_SPEC_TEMPLATE: &str = r#"# 领域配置生成规范
+/// 生成规范的版本号。格式一改就 +1：旧版规范会被自动迁移（.bak 备份后覆盖），
+/// 否则模型会按旧格式生成（例如把 `workflow` 写成 `"workflow.md"` 路径）。
+pub const GEN_SPEC_VERSION: u32 = 2;
 
-本文件是**生成规范**，不是范文。生成器按它产出三份文件；`knowledge.md` 不参与生成
-（由用户在领域页手工添加）。
+/// 规范里的版本标记行（模型能读到，但不影响正文理解）。
+pub const GEN_SPEC_VERSION_MARK: &str = "<!-- spec-version: 2 -->";
+
+pub const GEN_SPEC_TEMPLATE: &str = r#"<!-- spec-version: 2 -->
+# 领域配置生成规范
+
+本文件是**生成规范**，不是范文。生成器按它产出一份 `domain.toml`。
+`[[kb]]`（知识库声明）不参与生成——那是外部数据的登记，由用户在领域页按实际数据源填写。
 
 ## 通用要求
 
 - 所有内容围绕「领域概要」里的对象、动作、交付物展开，禁止写成通用助手。
 - 不允许出现占位符（TODO、待补充、示例文本）。
 - 专有名词按概要原样保留；中文用简体。
+- 三段自然语言互不重复：persona=是谁，workflow=怎么干，constraints=不许干什么。
 
-## 1. domain.toml
-
-用途：声明角色、引用哪些工具组与技能、领域参数。
-
-`[domain]` 必填字段：
-
-| 字段 | 说明 |
-|---|---|
-| id | 必须与给定值一致，不能改 |
-| name | 领域显示名 |
-| version | 如 "1.0.0" |
-| kind | general（无固定流程）/ pack（有固定阶段） |
-| description | 一段话说明适用场景与边界 |
-| summary | 一句话定位，≤300 字 |
-| persona | 工作方式与判断标准，≤800 字；不写"你是专家"这类自我标榜 |
-| groups | 必须与给定值一致（工具组引用） |
-| skills | 技能名数组；不确定就写空数组 [] |
-| workflow / knowledge / constraints / toolkit | 固定写 "workflow.md" / "knowledge.md" / "constraints.toml" / "toolkit.toml" |
-
-`[params]` 段：`allow_high_risk`（true/false）、`max_tool_rounds`（1-64 的整数）。
-
-## 2. workflow.md
-
-用途：工作范式，注入 system prompt。
-
-- 开头必须是 `---` 包裹的 front matter，三行：
-  `inject: always`（当前实现只认 always，其它值尚未生效）
-  `budget_chars: 3000`（建议 2000-4000，超出会从尾部截断）
-  `priority: [1, 2, 3]`
-- 正文用 `##` 分节，写"怎么做"（步骤、判断标准、交付物），不写"能做什么"。
-- 不要重复 constraints.toml 的红线——那里是判定，这里是流程。
-
-## 3. constraints.toml
-
-用途：红线。`must` 会被编译成可执行 guard（真正拦人）；`should` / `info` 只进提示。
-
-每条：
+## 文件结构
 
 ```toml
-[[constraint]]
-id = "领域缩写.短横线描述"
-text = "一句话说清禁止什么、该怎么做"   # 必填，空字符串视为无效
-severity = "must"                        # must | should | info
-tools = ["file.write", "shell.*"]        # 可选：适用工具，精确名或前缀.*
-min_risk = "high"                        # 可选：low/medium/high/critical
-target_contains = ["prod-", "生产"]      # 可选：目标子串命中才拦
+[domain]
+id = "…"                # 必须与给定值一致，不能改
+name = "…"
+version = "1.0.0"
+kind = "general"        # general（无固定流程）/ pack（有固定阶段）
+description = "…"       # 适用场景与边界
+summary = "…"           # 一句话定位，≤300 字
+
+persona = '''…'''       # 你是谁与判断立场，≤800 字
+workflow = '''…'''      # 业务流程 + 工具用法
+constraints = '''…'''   # 业务红线
+
+groups = ["…"]          # 必须与给定值一致
+skills = []
+
+[params]
+allow_high_risk = true
+max_tool_rounds = 24
 ```
 
-**硬要求**：每条 `must` 至少要写 `tools` / `min_risk` / `target_contains` 之一，
-否则编译不成规则，会被降级为"只提示、不拦人"。宁可贵领域少写几条，也不要写拦不住的红线。
+## 1. persona
 
-## 4. knowledge.md
+写"你是谁、按什么立场判断"，不写工作流程，不写"你是专家"这类自我标榜。
+用可验证的行为要求替代形容词。
 
-不生成。用户在领域页「知识管理」里按 `## 标题` + 正文添加。
+## 2. workflow
+
+用途：业务流程，原样注入 system prompt。必须写清四件事：
+1. **目标**——这个领域的任务要以什么终态为准。
+2. **工序**——步骤顺序；有分支/风险时先出计划。
+3. **验收标准**——怎么判断做完了（可验证的判定）。
+4. **交付内容**——交付物是什么、放哪里。
+另需写明**工具使用次序**（优先领域工具 → 系统命令 → 脚本）。
+
+用 `##` 分节；不写"能做什么"（能力由 groups 决定）。
+不要重复 constraints 的红线——那里是禁止项，这里是流程。
+
+## 3. constraints
+
+用途：业务红线，注入 system prompt，靠模型遵守。
+
+- 用自然语言逐条列（`- …`），不写 TOML 结构。
+- 只写需要**语义判断**的禁止项；破坏性命令、凭据外传、系统配置、个人文件批量
+  这类通用安全底线由基座内置程序拦截，**不要重复写**。
+- 每条说清"禁止什么 + 该怎么做"。
+
+## 4. 不生成的部分
+
+- `[[kb]]`：用户按实际数据源登记（用途/路径/类型/格式样例）。
+- `groups` / `skills`：必须沿用给定值，不要新增或删除。
 "#;
 
 /// 生成规范文件路径。
@@ -1289,22 +1567,44 @@ pub fn gen_spec_path(data_root: &Path) -> PathBuf {
     data_root.join("domain_gen").join("SPEC.md")
 }
 
-/// 确保生成规范存在（已存在不覆盖：用户可能已经按自己行业改过）。
+/// 确保生成规范是**当前版本**。
+///
+/// 版本不一致（含无版本标记的旧文件）⇒ 备份 `.bak` 后覆盖。
+/// 为什么不再"存在就不动"：旧规范描述的是三文件格式，模型照它生成会把
+/// `workflow` 写成 `"workflow.md"` 路径——生成的领域直接不能用。
+/// 规范格式一改就必须迁移，用户的自定义内容可从 `.bak` 取回。
 pub fn ensure_gen_spec(data_root: &Path) -> Result<PathBuf, String> {
     let p = gen_spec_path(data_root);
-    if p.is_file() {
+    let need_write = match std::fs::read_to_string(&p) {
+        Ok(existing) => !existing.contains(GEN_SPEC_VERSION_MARK),
+        Err(_) => true,
+    };
+    if !need_write {
         return Ok(p);
     }
     if let Some(d) = p.parent() {
         std::fs::create_dir_all(d)
             .map_err(|e| format!("创建生成规范目录 {} 失败：{e}", d.display()))?;
     }
+    if p.is_file() {
+        let bak = p.with_extension("md.bak");
+        let _ = std::fs::copy(&p, &bak);
+    }
     atomic_write(&p, GEN_SPEC_TEMPLATE)?;
     Ok(p)
 }
 
+/// 磁盘上这份规范是不是当前版本（不是 ⇒ 生成的格式可能不对，UI 应提示）。
+pub fn gen_spec_is_current(data_root: &Path) -> bool {
+    std::fs::read_to_string(gen_spec_path(data_root))
+        .map(|t| t.contains(GEN_SPEC_VERSION_MARK))
+        .unwrap_or(false)
+}
+
 /// 读生成规范；缺失时回落内置模板（不因为一个文件丢了就没法生成）。
 pub fn gen_spec_text(data_root: &Path) -> String {
+    // 先确保版本正确：旧规范会让模型按三文件格式生成，必须迁移
+    let _ = ensure_gen_spec(data_root);
     std::fs::read_to_string(gen_spec_path(data_root))
         .unwrap_or_else(|_| GEN_SPEC_TEMPLATE.to_string())
 }
@@ -1355,7 +1655,7 @@ JSON 的键固定为 {}，值都是文件的完整文本。\n\
 必须保留给出的 [domain].id 与 groups 声明，其余字段按概要重写。\n\
 所有内容必须围绕概要里的对象、动作、交付物展开；禁止输出与领域无关的通用助手话术。\n\
 禁止照抄下方规范里的示例文字，只借鉴字段结构。\n\
-不要生成 knowledge.md（由用户手工添加）。\n\n\
+不要生成 [[kb]] 段（由用户在领域页按实际数据源登记）。\n\n\
 【生成规范】\n{spec}",
         GEN_FILES.join("、")
     );
@@ -1384,9 +1684,11 @@ JSON 的键固定为 {}，值都是文件的完整文本。\n\
     ));
     user.push_str(
         "【硬要求】\n\
-1. 三份文件都必须是完整可用内容，不留占位符与 TODO。\n\
-2. domain.toml 的 id / groups / skills 与上面给的一致。\n\
-3. constraints.toml 每条 must 至少带 tools / min_risk / target_contains 之一。\n",
+1. domain.toml 必须是完整可用内容，不留占位符与 TODO。\n\
+2. id / groups / skills 与上面给的一致。\n\
+3. persona / workflow / constraints 三段都必须写，且互不重复：\n\
+   persona = 你是谁与判断立场；workflow = 业务流程与工具用法；constraints = 业务红线。\n\
+4. 三段都用 TOML 多行字面字符串（'''…'''）包住，便于人读与后续编辑。\n",
     );
     (system, user)
 }
@@ -1400,6 +1702,51 @@ pub fn extract_json_object(raw: &str) -> Result<serde_json::Value, String> {
         return Err("模型回复里的 JSON 不完整".into());
     }
     serde_json::from_str(&t[start..=end]).map_err(|e| format!("解析模型输出失败：{e}"))
+}
+
+/// 从模型生成的 payload 里取出三段正文（**不落盘**）。
+///
+/// UI 的使用方式变了：生成结果先填进三个编辑框，由用户确认后点「保存三段」。
+/// 所以这里只解析校验，不写文件——写盘统一走 [`set_text_fields`]。
+pub fn parse_generated_texts(
+    payload: &serde_json::Value,
+) -> Result<(String, String, String), String> {
+    let text = payload
+        .get("domain.toml")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "模型输出缺少 domain.toml".to_string())?;
+    let v: toml::Value =
+        toml::from_str(text).map_err(|e| format!("生成的 domain.toml 不是合法 TOML：{e}"))?;
+    let d = v
+        .get("domain")
+        .and_then(|x| x.as_table())
+        .ok_or_else(|| "生成的 domain.toml 缺少 [domain] 段".to_string())?;
+    let get = |k: &str| {
+        d.get(k)
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    };
+    let (persona, workflow, constraints) = (get("persona"), get("workflow"), get("constraints"));
+    for (name, val) in [
+        ("persona", &persona),
+        ("workflow", &workflow),
+        ("constraints", &constraints),
+    ] {
+        if val.is_empty() {
+            return Err(format!("生成结果缺少 {name}（三段都必须有内容）"));
+        }
+        // 旧版三文件规范会让模型写 `workflow = "workflow.md"`：这是路径不是正文。
+        // 直接填进编辑框会把文件名当内容保存，必须显式拒绝并提示换规范。
+        if is_doc_path(val) {
+            return Err(format!(
+                "生成结果里 {name} = \"{val}\"，这是旧版三文件格式（路径而非正文）。\
+                 删除 data/domain_gen/SPEC.md 后重试，或点「生成规范」刷新到当前版本。"
+            ));
+        }
+    }
+    Ok((persona, workflow, constraints))
 }
 
 /// 生成结果落盘：先 `.bak` 备份，全写完后重新装载校验，失败则回滚。
@@ -1429,17 +1776,6 @@ pub fn apply_generated(dir: &Path, payload: &serde_json::Value) -> Result<GenRep
     for (f, text) in &pending {
         let warn = match *f {
             "domain.toml" => check_domain_toml(text, dir)?,
-            "workflow.md" => check_workflow(text)?,
-            "constraints.toml" => {
-                let (total, enforceable) = check_constraints(text)?;
-                report.rules = total;
-                report.enforceable = enforceable;
-                if total > 0 && enforceable == 0 {
-                    Some("红线一条都编译不成规则，生成结果会全部降级为提示".to_string())
-                } else {
-                    None
-                }
-            }
             _ => None,
         };
         if let Some(w) = warn {
@@ -1497,6 +1833,19 @@ fn check_domain_toml(text: &str, dir: &Path) -> Result<Option<String>, String> {
     if d.get("id").and_then(|x| x.as_str()).unwrap_or("").trim().is_empty() {
         return Err("domain.toml 的 [domain].id 为空".into());
     }
+    // 三段自然语言必须都写：缺哪段都会让模型丢一类信息（谁/怎么干/不许干什么）
+    for (key, label) in [("persona", "角色"), ("workflow", "工作范式"), ("constraints", "业务红线")] {
+        let v = d.get(key).and_then(|x| x.as_str()).unwrap_or("").trim();
+        if v.is_empty() {
+            return Err(format!("domain.toml 缺少 {key}（{label}），三段都必须写"));
+        }
+        // 内嵌文本不能是文件名——那是旧格式，生成结果不该再产出
+        if is_doc_path(v) {
+            return Err(format!(
+                "domain.toml 的 {key} 看起来是文件名（{v}），单文件格式应内嵌正文"
+            ));
+        }
+    }
     let groups: Vec<String> = d
         .get("groups")
         .and_then(|x| x.as_array())
@@ -1524,85 +1873,6 @@ fn check_domain_toml(text: &str, dir: &Path) -> Result<Option<String>, String> {
         ));
     }
     Ok(None)
-}
-
-/// 校验生成的 `workflow.md`：front matter 必须闭合，`inject` 只能是三个合法值。
-fn check_workflow(text: &str) -> Result<Option<String>, String> {
-    let (meta, body) = split_front_matter(text);
-    if meta.is_empty() {
-        return Err("workflow.md 缺少 --- 包裹的 front matter".into());
-    }
-    if body.trim().is_empty() {
-        return Err("workflow.md 只有 front matter，没有正文".into());
-    }
-    let inject = meta_get(&meta, "inject").unwrap_or_default();
-    if !matches!(inject.as_str(), "always" | "on_keyword" | "manual") {
-        return Err(format!(
-            "workflow.md 的 inject = `{inject}` 不合法（只允许 always / on_keyword / manual）"
-        ));
-    }
-    Ok(None)
-}
-
-/// 校验生成的 `constraints.toml`，返回（总条数，可编译为 guard 的条数）。
-///
-/// 这一层是必须的：`ConstraintDecl` 带 `#[serde(default)]`，字段名写错会被
-/// serde **静默忽略**——旧版提示词把字段写成 `rule / strength / when`，
-/// 生成结果解析成功、text 为空、severity 默认 should，红线全灭还没有任何报错。
-fn check_constraints(text: &str) -> Result<(usize, usize), String> {
-    let v: toml::Value =
-        toml::from_str(text).map_err(|e| format!("constraints.toml 不是合法 TOML：{e}"))?;
-    let Some(arr) = v.get("constraint").and_then(|x| x.as_array()) else {
-        // 允许显式空表：`constraint = []` 或整份为空
-        return Ok((0, 0));
-    };
-    let mut enforceable = 0usize;
-    for (i, item) in arr.iter().enumerate() {
-        let t = item
-            .as_table()
-            .ok_or_else(|| format!("constraints.toml 第 {} 条不是表", i + 1))?;
-        let id = t.get("id").and_then(|x| x.as_str()).unwrap_or("").trim();
-        let body = t.get("text").and_then(|x| x.as_str()).unwrap_or("").trim();
-        if body.is_empty() {
-            return Err(format!(
-                "constraints.toml 第 {} 条（id={}）缺少 text：字段名必须是 text，不是 rule/desc",
-                i + 1,
-                if id.is_empty() { "空" } else { id }
-            ));
-        }
-        let severity = t
-            .get("severity")
-            .and_then(|x| x.as_str())
-            .unwrap_or("")
-            .trim();
-        if !severity.is_empty() && !matches!(severity, "must" | "should" | "info") {
-            return Err(format!(
-                "constraints.toml 第 {} 条（id={}）severity = `{severity}` 不合法（must / should / info）",
-                i + 1,
-                if id.is_empty() { "空" } else { id }
-            ));
-        }
-        let has_tools = t
-            .get("tools")
-            .and_then(|x| x.as_array())
-            .map(|a| !a.is_empty())
-            .unwrap_or(false);
-        let has_risk = t
-            .get("min_risk")
-            .and_then(|x| x.as_str())
-            .map(|s| !s.trim().is_empty())
-            .unwrap_or(false);
-        let has_target = t
-            .get("target_contains")
-            .and_then(|x| x.as_array())
-            .map(|a| !a.is_empty())
-            .unwrap_or(false);
-        // severity 缺省 = should（不拦人），只有显式 must 才谈"是否可执行"
-        if severity == "must" && (has_tools || has_risk || has_target) {
-            enforceable += 1;
-        }
-    }
-    Ok((arr.len(), enforceable))
 }
 
 fn rollback(dir: &Path, backups: &[(&str, Option<String>)]) -> Result<(), String> {
@@ -1691,10 +1961,12 @@ mod tests {
         assert!(pack.persona().is_some(), "默认领域必须带角色设定");
         let w = pack.workflow.as_ref().expect("默认领域必须有工作范式");
         assert!(w.text.len() > 200, "工作范式不该是空壳");
-        assert!(pack.knowledge_entries > 0, "默认领域应有常识条目");
+        assert!(pack.constraints_text.is_some(), "默认领域应有业务红线段");
         assert!(!pack.manifest.groups.is_empty(), "默认领域应引用组");
         let sec = pack.workflow_section().unwrap();
         assert!(sec.starts_with("## 工作范式"));
+        let cs = pack.constraints_section().unwrap();
+        assert!(cs.starts_with("## 业务红线"));
     }
 
     #[test]
@@ -1749,12 +2021,20 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("wpa_domain_e_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         ensure_default(&tmp).expect("首次写出");
-        let p = tmp.join("default/workflow.md");
-        std::fs::write(&p, "---\ninject: always\n---\n# 我自己改的\n").unwrap();
+        // 单文件时代的用户改动就写在 domain.toml 里：ensure_default 绝不能覆盖它
+        let p = tmp.join("default/domain.toml");
+        let mut text = std::fs::read_to_string(&p).unwrap();
+        text.push_str("\n# 我自己改的\n");
+        std::fs::write(&p, text).unwrap();
         ensure_default(&tmp).expect("重复调用");
         let after = std::fs::read_to_string(&p).unwrap();
         assert!(after.contains("我自己改的"), "用户改动被覆盖了：{after}");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// 统计真正的 `[[kb]]` 表头行（模板注释里的示例不算）。
+    fn kb_headers(text: &str) -> usize {
+        text.lines().filter(|l| l.trim() == "[[kb]]").count()
     }
 
     fn test_root(tag: &str) -> PathBuf {
@@ -1853,9 +2133,9 @@ mod tests {
         let rows = kb_rows(
             &dir,
             &[
-                KbDecl { kind: "csv".into(), location: "vuln.csv".into(), purpose: "漏洞".into() },
-                KbDecl { kind: "csv".into(), location: "domains/sec/vuln.csv".into(), purpose: "同上".into() },
-                KbDecl { kind: "sqlite".into(), location: "nope.db".into(), purpose: "缺文件".into() },
+                KbDecl { kind: "csv".into(), location: "vuln.csv".into(), purpose: "漏洞".into(), format: "cve,name".into() },
+                KbDecl { kind: "csv".into(), location: "domains/sec/vuln.csv".into(), purpose: "同上".into(), format: String::new() },
+                KbDecl { kind: "sqlite".into(), location: "nope.db".into(), purpose: "缺文件".into(), format: String::new() },
             ],
         );
         assert_eq!(rows[0].entries, 2, "相对领域目录要能解析");
@@ -1871,9 +2151,6 @@ mod tests {
         create_domain(&root, "sec", "安全").unwrap();
         let dir = root.join("sec");
         let before = std::fs::read_to_string(dir.join("domain.toml")).unwrap();
-        // 新建领域的 knowledge.md 是空模板，且不再参与生成 —— 后面要断言它没被动过
-        let kb_before = std::fs::read_to_string(dir.join("knowledge.md")).unwrap();
-        assert!(kb_before.contains("领域常识"), "新领域应为空知识模板：{kb_before}");
 
         // 缺文件 → 报错且不动盘
         let bad = serde_json::json!({ "domain.toml": "x" });
@@ -1881,50 +2158,113 @@ mod tests {
         assert_eq!(std::fs::read_to_string(dir.join("domain.toml")).unwrap(), before);
 
         // 生成的 toml 语法坏了 → 回滚到原内容
-        let broken = serde_json::json!({
-            "domain.toml": "[domain\nid = ",
-            "workflow.md": "---\ninject: always\n---\n# x\n",
-            "constraints.toml": "[[constraint]]\nid = \"x\"\ntext = \"y\"\n",
-        });
+        let broken = serde_json::json!({ "domain.toml": "[domain\nid = " });
         assert!(apply_generated(&dir, &broken).is_err());
         assert_eq!(std::fs::read_to_string(dir.join("domain.toml")).unwrap(), before, "必须回滚");
 
-        // 旧版提示词的错误字段名（rule / strength / when）→ 必须被拒，
-        // 否则 text 为空、severity 默认 should，红线会静默失效
-        let legacy_fields = serde_json::json!({
-            "domain.toml": "[domain]\nid = \"sec\"\nname = \"安全\"\nkind = \"pack\"\ngroups = [\"file\"]\n",
-            "workflow.md": "---\ninject: always\n---\n# 步骤\n",
-            "constraints.toml": "[[constraint]]\nid = \"no-delete\"\nrule = \"不要删数据\"\nstrength = \"hard\"\nwhen = \"always\"\n",
+        // 缺三段自然语言 → 必须被拒（否则模型丢信息，领域照样装载成功但没内容）
+        let missing = serde_json::json!({
+            "domain.toml": "[domain]\nid = \"sec\"\nname = \"安全\"\nkind = \"pack\"\ngroups = [\"file\"]\n"
         });
-        let err = apply_generated(&dir, &legacy_fields).unwrap_err();
-        assert!(err.contains("text"), "错误必须点名字段：{err}");
+        let err = apply_generated(&dir, &missing).unwrap_err();
+        assert!(err.contains("persona"), "错误必须点名字段：{err}");
         assert_eq!(std::fs::read_to_string(dir.join("domain.toml")).unwrap(), before, "必须回滚");
 
-        // 合法生成（三份；knowledge.md 不再生成）→ 写入成功、留 .bak、报告红线可执行数
+        // 合法单文件 → 写入成功、留 .bak
         let ok = serde_json::json!({
-            "domain.toml": "[domain]\nid = \"sec\"\nname = \"安全\"\nkind = \"pack\"\nsummary = \"新概要\"\ngroups = [\"file\"]\nworkflow = \"workflow.md\"\nknowledge = \"knowledge.md\"\nconstraints = \"constraints.toml\"\n\n[params]\nallow_high_risk = true\nmax_tool_rounds = 0\n",
-            "workflow.md": "---\ninject: always\nbudget_chars: 800\n---\n# 步骤\n1. 收集\n",
-            "constraints.toml": "[[constraint]]\nid = \"sec.no-delete\"\ntext = \"不要删用户数据\"\nseverity = \"must\"\ntools = [\"file.write\"]\n",
+            "domain.toml": "[domain]\nid = \"sec\"\nname = \"安全\"\nkind = \"pack\"\nsummary = \"新概要\"\ngroups = [\"file\"]\npersona = '''你是安全专家。'''\nworkflow = '''## 步骤\n1. 收集'''\nconstraints = '''- 不要删用户数据'''\n\n[params]\nallow_high_risk = true\nmax_tool_rounds = 0\n"
         });
         let rep = apply_generated(&dir, &ok).unwrap();
-        assert_eq!(rep.files.len(), 3);
-        assert_eq!(rep.rules, 1);
-        assert_eq!(rep.enforceable, 1);
-        assert!(rep.describe().contains("可执行 1"));
+        assert_eq!(rep.files.len(), 1);
         assert!(dir.join("domain.toml.bak").is_file(), "原文件必须留 .bak");
-        assert_eq!(load(&dir).unwrap().manifest.summary, "新概要");
-        // knowledge.md 不在生成范围内，原文件原样保留
-        assert_eq!(std::fs::read_to_string(dir.join("knowledge.md")).unwrap(), kb_before);
+        let pack = load(&dir).unwrap();
+        assert_eq!(pack.manifest.summary, "新概要");
+        assert!(pack.workflow.is_some(), "内嵌 workflow 要能装载");
+        assert!(pack.constraints_text.is_some(), "内嵌 constraints 要能装载");
 
-        // must 但没有任何判定条件 → 合法但降级为提示（可执行数为 0 并给 warning）
-        let weak = serde_json::json!({
-            "domain.toml": "[domain]\nid = \"sec\"\nname = \"安全\"\nkind = \"pack\"\ngroups = [\"file\"]\n",
-            "workflow.md": "---\ninject: always\n---\n# 步骤\n",
-            "constraints.toml": "[[constraint]]\nid = \"sec.soft\"\ntext = \"尽量留痕\"\nseverity = \"must\"\n",
-        });
-        let rep = apply_generated(&dir, &weak).unwrap();
-        assert_eq!(rep.enforceable, 0);
-        assert!(!rep.warnings.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn set_kb_replaces_whole_block_and_keeps_rest() {
+        let root = test_root("setkb");
+        create_domain(&root, "sec", "安全").unwrap();
+        let file = root.join("sec").join("domain.toml");
+        let before = std::fs::read_to_string(&file).unwrap();
+        // 记录不属于 kb 的关键内容，验证整段替换不会误伤
+        assert!(before.contains("[domain]"));
+        assert!(before.contains("groups = ["));
+
+        let decls = vec![
+            KbDecl {
+                purpose: "漏洞库".into(),
+                location: "db/cve.db".into(),
+                kind: "sqlite".into(),
+                format: "id,title,cve_id,context".into(),
+            },
+            KbDecl {
+                purpose: "词表".into(),
+                location: "kb/dict.csv".into(),
+                kind: "csv".into(),
+                format: String::new(),
+            },
+        ];
+        set_kb(&file, &decls).unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        // 只数**表头行**：模板注释里也有 `[[kb]]` 示例
+        assert_eq!(kb_headers(&text), 2, "{text}");
+        assert!(text.contains("purpose = \"漏洞库\""));
+        assert!(text.contains("format = \"id,title,cve_id,context\""));
+        assert!(text.contains("[domain]") && text.contains("groups = ["), "其它段必须原样保留");
+
+        let pack = load(&root.join("sec")).unwrap();
+        assert_eq!(pack.kb.len(), 2);
+        assert_eq!(pack.kb[0].location, "db/cve.db");
+        assert_eq!(pack.kb[1].kind, "csv");
+
+        // 再写一次：替换而非追加；内容变了条数就对
+        set_kb(&file, &decls[..1]).unwrap();
+        let t2 = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(kb_headers(&t2), 1, "{t2}");
+        assert_eq!(load(&root.join("sec")).unwrap().kb.len(), 1);
+
+        // 空数组 = 清空全部声明，但不动 domain 主体
+        set_kb(&file, &[]).unwrap();
+        let t3 = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(kb_headers(&t3), 0, "{t3}");
+        assert!(t3.contains("[domain]"));
+        assert!(load(&root.join("sec")).unwrap().kb.is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn set_text_field_replaces_one_section_only() {
+        let root = test_root("settext");
+        create_domain(&root, "sec", "安全").unwrap();
+        let file = root.join("sec").join("domain.toml");
+
+        set_text_field(&file, "persona", "新的角色\n第二行").unwrap();
+        let pack = load(&root.join("sec")).unwrap();
+        assert!(pack.manifest.persona.contains("新的角色"), "{:?}", pack.manifest.persona);
+        assert!(pack.workflow.is_some(), "改 persona 不该动 workflow");
+        assert!(pack.constraints_text.is_some(), "改 persona 不该动 constraints");
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("groups = ["), "其它段必须原样保留");
+        assert_eq!(text.matches("persona = '''").count(), 1, "不能重复插入");
+
+        set_text_field(&file, "constraints", "- 新的业务红线").unwrap();
+        let pack = load(&root.join("sec")).unwrap();
+        assert_eq!(pack.constraints_text.as_deref().map(str::trim), Some("- 新的业务红线"));
+
+        set_text_field(&file, "workflow", "## 新流程\n1. 第一步").unwrap();
+        let pack = load(&root.join("sec")).unwrap();
+        assert!(pack.workflow.as_ref().unwrap().text.contains("新流程"));
+
+        // 只允许三段：groups / kb 等不能走这条路
+        assert!(set_text_field(&file, "groups", "x").is_err());
+        assert!(std::fs::read_to_string(&file).unwrap().contains("persona = '''"));
+
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1962,13 +2302,27 @@ mod tests {
         assert!(p.is_file());
         assert!(p.ends_with("domain_gen/SPEC.md") || p.ends_with("domain_gen\\SPEC.md"));
         let text = gen_spec_text(&root);
-        assert!(text.contains("constraints.toml"));
-        assert!(text.contains("severity"), "规范必须写对字段名");
+        // 单文件规范：必须讲清三段自然语言与 [[kb]] 不生成
+        assert!(text.contains("persona"));
+        assert!(text.contains("workflow"));
+        assert!(text.contains("constraints"));
+        assert!(text.contains("[[kb]]"), "规范必须说明 kb 段不参与生成");
 
-        // 用户改过就不覆盖（与 ensure_default 同一策略）
-        std::fs::write(&p, "我自己的规范").unwrap();
+        // 版本不符（旧规范）⇒ 备份 .bak 并覆盖，否则模型会按三文件格式生成
+        std::fs::write(&p, "我自己的旧规范（无版本标记）").unwrap();
         ensure_gen_spec(&root).unwrap();
-        assert_eq!(gen_spec_text(&root), "我自己的规范");
+        assert!(gen_spec_text(&root).contains(GEN_SPEC_VERSION_MARK));
+        assert_eq!(
+            std::fs::read_to_string(root.join("domain_gen/SPEC.md.bak")).unwrap(),
+            "我自己的旧规范（无版本标记）",
+            "旧规范必须留 .bak"
+        );
+
+        // 版本一致 ⇒ 保留用户改动（不再覆盖）
+        let mine = format!("{GEN_SPEC_VERSION_MARK}\n我自己的当前版规范");
+        std::fs::write(&p, &mine).unwrap();
+        ensure_gen_spec(&root).unwrap();
+        assert_eq!(gen_spec_text(&root), mine);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -2102,14 +2456,12 @@ mod tests {
 
     #[test]
     fn decl_namespace_and_action_are_derived_safely() {
-        let mut d = ExternalDecl::default();
-        d.path = "bin/My-Tool v2.exe".into();
+        let mut d = ExternalDecl { path: "bin/My-Tool v2.exe".into(), ..Default::default() };
         assert_eq!(d.action_name(), "my_tool_v2");
         assert_eq!(d.namespace_norm(), "ext");
         d.namespace = "acme".into();
         assert_eq!(d.display_name(), "My-Tool v2.exe", "没填 name 时用文件名");
-        let mut weird = ExternalDecl::default();
-        weird.path = "工具.exe".into();
+        let weird = ExternalDecl { path: "工具.exe".into(), ..Default::default() };
         // 纯中文文件名派生不出 ASCII：退化成 tool，而不是空名
         assert_eq!(weird.action_name(), "tool");
     }

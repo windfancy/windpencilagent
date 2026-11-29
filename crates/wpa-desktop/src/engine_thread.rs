@@ -24,7 +24,7 @@ use wpa_engine::{assemble, build_session, Base, SessionInfo, SessionOpts};
 use crate::{
     AppWindow, CapGroupRow, CfgCard, CfgItem, ChatMsg, DayRow, DomainCardRow, DomainGroupChip,
     DomainSkillChip, SkillItem,
-    KbStoreRow, RegEntryRow, RegGroupRow, KnowledgeRow, SessionRow, DomainExtRow,
+    KbStoreRow, KbEditRow, RegEntryRow, RegGroupRow, SessionRow, DomainExtRow,
     ModelRow, SpaceRow, TaskRow, ToolRow, TraceRow, FileRow,
 };
 
@@ -151,16 +151,17 @@ pub enum Cmd {
     /// #7.1 领域 CRUD + 文件编辑
     DomainCreate { id: String, name: String },
     DomainRemove(String),
-    DomainFileRead { id: String, file: String },
-    DomainFileSave { id: String, file: String, text: String },
     /// 领域概要保存（≤300 字）
     DomainSummarySave { id: String, summary: String },
     /// 按概要调用大模型生成四份配置并替换（原文件先 .bak 备份）。
     /// 带 summary = 用编辑框里**当前**的文本（不必先保存也能生成）。
     DomainAiGenerate { id: String, summary: String },
-    /// #7.2 知识管理
-    KnowledgeAdd { name: String, text: String },
-    KnowledgeRemove(String),
+    /// 领域说明书三段一起保存（一次写盘）
+    DomainSaveAll { id: String, persona: String, workflow: String, constraints: String },
+    /// 知识库整表编辑：加一行 / 删第 i 行 / 保存全部（写回 domain.toml 的 [[kb]]）
+    DomainKbAddRow,
+    DomainKbRemoveRow(usize),
+    DomainKbSave(String),
     /// #13.1/#16 路径浏览：把选到的路径写入配置字段（key, path）
     SetFieldPath { key: String, path: String },
 
@@ -479,6 +480,44 @@ impl Engine {
         });
     }
 
+    /// 读回别页正在编辑的 `[[kb]]` 整表（UI 线程持有 model，引擎线程只读快照）。
+    fn read_kb_edit(&self) -> Vec<KbEditRow> {
+        match self.window.upgrade() {
+            Some(w) => w.get_kb_edit().iter().collect(),
+            None => Vec::new(),
+        }
+    }
+
+    /// 把整表写回 UI（加行/删行/切换领域后用）。
+    fn write_kb_edit(&self, rows: Vec<KbEditRow>) {
+        if let Some(w) = self.window.upgrade() {
+            w.set_kb_edit(ModelRc::new(VecModel::from(rows)));
+        }
+    }
+
+    /// 按选中领域的 `[[kb]]` 声明灌满可编辑表（切换/首次选中时调用）。
+    fn push_kb_edit(&self, snap: &wpa_engine::Snapshot, idx: usize) {
+        let Some(d) = snap.domains.get(idx) else {
+            self.write_kb_edit(Vec::new());
+            return;
+        };
+        let rows: Vec<KbEditRow> = d
+            .kb
+            .iter()
+            .map(|k| KbEditRow {
+                purpose: k.purpose.clone().into(),
+                location: k.location.clone().into(),
+                kind: if k.kind.trim().is_empty() {
+                    "file".into()
+                } else {
+                    k.kind.clone().into()
+                },
+                format: k.format.clone().into(),
+            })
+            .collect();
+        self.write_kb_edit(rows);
+    }
+
     /// 技能页详情：按名字从最新快照查；查不到就清空选中（刚删掉目录时走这条路）。
     fn push_skill_detail(&self, name: &str) {
         let snap = self.base.snapshot();
@@ -768,6 +807,9 @@ fn apply_snapshot(base: &Base, window: &slint::Weak<AppWindow>) {
                 )),
                 tools: d.tools as i32,
                 knowledge_entries: d.knowledge_entries as i32,
+                persona: d.persona.clone().into(),
+                workflow_text: d.workflow_text.clone().into(),
+                constraints_text: d.constraints_text.clone().into(),
                 // 知识库行含 ModelRc（数组字段），必须在 UI 线程里构造
                 kb: ModelRc::new(VecModel::from(
                     d.kb
@@ -777,6 +819,7 @@ fn apply_snapshot(base: &Base, window: &slint::Weak<AppWindow>) {
                             label: k.label.clone().into(),
                             location: k.location.clone().into(),
                             purpose: k.purpose.clone().into(),
+                            format: k.format.clone().into(),
                             entries: k.entries as i32,
                             error: k.error.clone().into(),
                         })
@@ -918,12 +961,6 @@ fn apply_snapshot(base: &Base, window: &slint::Weak<AppWindow>) {
         app.set_memory_days(ModelRc::new(VecModel::from(days)));
         app.set_isolated(ModelRc::new(VecModel::from(isolated)));
         app.set_knowledge_names(ModelRc::new(VecModel::from(knowledge)));
-        app.set_knowledge(ModelRc::new(VecModel::from(
-            knowledge_entries
-                .iter()
-                .map(|n| KnowledgeRow { name: n.clone().into(), excerpt: "".into() })
-                .collect::<Vec<_>>(),
-        )));
         app.set_skill_names(ModelRc::new(VecModel::from(skills)));
         app.set_skills(ModelRc::new(VecModel::from(skill_items)));
         app.set_skill_active(skill_active);
@@ -2012,6 +2049,8 @@ impl Engine {
             Cmd::PickTool(id) => self.push_ab_detail(&id),
             Cmd::RegOp { id, op } => {
                 // #5/#6 组管理 + 分配：这些 op 只改注册表，不改工具装配语义
+                // 多分支前缀匹配写成 if-else 链比链式 map_or 更直观，允许此 lint
+                #[allow(clippy::manual_map)]
                 let group_op: Option<String> = if let Some(name) = op.strip_prefix("group-add:") {
                     Some(format!("新建组 {name}"))
                 } else if let Some(name) = op.strip_prefix("group-rename:") {
@@ -2091,7 +2130,10 @@ impl Engine {
                     };
                     let (ok, mut msg) = match result {
                         Ok(()) => match reg.save(&path) {
-                            Ok(()) => (true, format!("{}：成功（已保存）", group_op.unwrap())),
+                            Ok(()) => (
+                                true,
+                                format!("{}：成功（已保存）", group_op.as_deref().unwrap_or("")),
+                            ),
                             Err(e) => (false, format!("保存失败：{e}")),
                         },
                         Err(e) => (false, e),
@@ -2304,6 +2346,16 @@ impl Engine {
                 };
                 self.domain_edit = Some((d.id.clone(), d.groups.clone()));
                 self.push_domain_chips(&snap, false);
+                self.push_kb_edit(&snap, i);
+                // 切换领域后把三段一起灌成新领域的内容（同时读取，不会写串）
+                let persona = d.persona.clone();
+                let workflow = d.workflow_text.clone();
+                let constraints = d.constraints_text.clone();
+                ui_set(&self.window, move |app| {
+                    app.set_dom_persona(persona.into());
+                    app.set_dom_workflow(workflow.into());
+                    app.set_dom_constraints(constraints.into());
+                });
             }
             Cmd::DomainToggleGroup(gid) => {
                 let snap = self.base.snapshot();
@@ -2476,6 +2528,54 @@ impl Engine {
                         );
                     }
                     Err(e) => toast(&self.window, format!("写入失败：{e}")),
+                }
+            }
+            // 知识库整表编辑：加一行空记录（类型默认 sqlite，最常用）
+            Cmd::DomainKbAddRow => {
+                let mut rows = self.read_kb_edit();
+                rows.push(KbEditRow {
+                    purpose: "".into(),
+                    location: "".into(),
+                    kind: "sqlite".into(),
+                    format: "".into(),
+                });
+                self.write_kb_edit(rows);
+            }
+            Cmd::DomainKbRemoveRow(i) => {
+                let mut rows = self.read_kb_edit();
+                if i < rows.len() {
+                    rows.remove(i);
+                    self.write_kb_edit(rows);
+                }
+            }
+            Cmd::DomainKbSave(id) => {
+                if id.trim().is_empty() {
+                    toast(&self.window, "先在左侧选中一个领域");
+                    return;
+                }
+                let rows = self.read_kb_edit();
+                // 空行（四个字段全空）视为未填，跳过；避免用户点了"添加一行"没填就保存出一堆空声明
+                let decls: Vec<wpa_engine::domain::KbDecl> = rows
+                    .iter()
+                    .filter(|r| {
+                        !(r.purpose.trim().is_empty()
+                            && r.location.trim().is_empty()
+                            && r.format.trim().is_empty())
+                    })
+                    .map(|r| wpa_engine::domain::KbDecl {
+                        purpose: r.purpose.to_string(),
+                        location: r.location.to_string(),
+                        kind: r.kind.to_string(),
+                        format: r.format.to_string(),
+                    })
+                    .collect();
+                let file = self.base.cfg.domains_root().join(&id).join("domain.toml");
+                match wpa_engine::domain::set_kb(&file, &decls) {
+                    Ok(()) => {
+                        self.reload_tree();
+                        toast(&self.window, format!("领域 {id} 的知识库已保存（{} 座）", decls.len()));
+                    }
+                    Err(e) => toast(&self.window, format!("保存知识库失败：{e}")),
                 }
             }
             Cmd::DomainSaveGroups => {
@@ -2830,19 +2930,19 @@ impl Engine {
                     Err(e) => toast(&self.window, format!("删除失败：{e}")),
                 }
             }
-            Cmd::DomainFileRead { id, file } => {
-                let root = self.base.cfg.domains_root();
-                match wpa_engine::domain::read_domain_file(&root, &id, &file) {
-                    Ok(text) => ui_set(&self.window, move |app| {
-                        app.set_dom_file_text(text.into());
-                    }),
-                    Err(e) => toast(&self.window, format!("读取失败：{e}")),
-                }
-            }
-            Cmd::DomainFileSave { id, file, text } => {
-                let root = self.base.cfg.domains_root();
-                match wpa_engine::domain::write_domain_file(&root, &id, &file, &text) {
-                    Ok(()) => toast(&self.window, format!("已保存 {file}")),
+            // 领域说明书：三段一起保存（一次读、一次写、一次回读校验）
+            Cmd::DomainSaveAll { id, persona, workflow, constraints } => {
+                let file = self.base.cfg.domains_root().join(&id).join("domain.toml");
+                let items: [(&str, &str); 3] = [
+                    ("persona", persona.as_str()),
+                    ("workflow", workflow.as_str()),
+                    ("constraints", constraints.as_str()),
+                ];
+                match wpa_engine::domain::set_text_fields(&file, &items) {
+                    Ok(()) => {
+                        self.reload_tree();
+                        toast(&self.window, format!("领域 {id} 的说明书已保存（角色/工作流程/业务红线）"));
+                    }
                     Err(e) => toast(&self.window, format!("保存失败：{e}")),
                 }
             }
@@ -2914,7 +3014,7 @@ impl Engine {
                 let (system, user) = wpa_engine::domain::gen_prompt(&pack, &summary, &spec);
                 ui_set(&self.window, |app| app.set_ai_busy(true));
                 let provider_cfg = profile.to_provider_config();
-                let outcome = (|| -> Result<wpa_engine::domain::GenReport, String> {
+                let outcome = (|| -> Result<(String, String, String), String> {
                     let provider = base_llm::build_provider(provider_cfg)
                         .map_err(|e| format!("构造模型调用失败：{e}"))?;
                     let msgs = vec![base_llm::system_message(system), base_llm::user_message(user)];
@@ -2924,39 +3024,23 @@ impl Engine {
                         .map_err(|e| format!("调用模型失败：{e}"))?;
                     let raw = done.content.unwrap_or_default();
                     let json = wpa_engine::domain::extract_json_object(&raw)?;
-                    wpa_engine::domain::apply_generated(&dir, &json)
+                    // 只解析、不写盘：结果填进三个编辑框，由用户确认后保存
+                    wpa_engine::domain::parse_generated_texts(&json)
                 })();
                 ui_set(&self.window, |app| app.set_ai_busy(false));
                 match outcome {
-                    Ok(rep) => {
-                        self.reload_tree();
-                        toast(&self.window, rep.describe());
+                    Ok((persona, workflow, constraints)) => {
+                        ui_set(&self.window, move |app| {
+                            app.set_dom_persona(persona.into());
+                            app.set_dom_workflow(workflow.into());
+                            app.set_dom_constraints(constraints.into());
+                        });
+                        toast(
+                            &self.window,
+                            "已生成并填入三段：请检查/修改后点「保存三段」（不会自动改文件）",
+                        );
                     }
                     Err(e) => toast(&self.window, format!("生成失败：{e}")),
-                }
-            }
-
-            // #7.2 知识管理
-            Cmd::KnowledgeAdd { name, text } => {
-                let dir = self.base.cfg.active_domain_dir();
-                let provider = knowledge_core::FileKnowledgeProvider::from_dir("domain", &dir, &[], None);
-                match provider.add_entry(&name, &text) {
-                    Ok(()) => {
-                        self.reload_tree();
-                        toast(&self.window, format!("知识 {name} 已添加"));
-                    }
-                    Err(e) => toast(&self.window, format!("添加失败：{e}")),
-                }
-            }
-            Cmd::KnowledgeRemove(name) => {
-                let dir = self.base.cfg.active_domain_dir();
-                let provider = knowledge_core::FileKnowledgeProvider::from_dir("domain", &dir, &[], None);
-                match provider.remove_entry(&name) {
-                    Ok(()) => {
-                        self.reload_tree();
-                        toast(&self.window, format!("知识 {name} 已删除"));
-                    }
-                    Err(e) => toast(&self.window, format!("删除失败：{e}")),
                 }
             }
 

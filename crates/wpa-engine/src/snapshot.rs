@@ -77,8 +77,8 @@ pub fn list_workspace_files(root: &std::path::Path, limit: usize) -> (Vec<FileRo
             files.push(FileRow { name, is_dir: false, size });
         }
     }
-    dirs.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-    files.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    dirs.sort_by_key(|a| a.name.to_lowercase());
+    files.sort_by_key(|a| a.name.to_lowercase());
     let mut out = dirs;
     out.extend(files);
     out.truncate(limit);
@@ -163,6 +163,10 @@ pub struct DomainCardRow {
     /// 该领域最终装配出来的工具数（0 且 groups 非空 = 组名写错了）
     pub tools: usize,
     pub knowledge_entries: usize,
+    /// 说明书三段原文（领域页并列编辑框的初值，随快照下发避免异步读回）
+    pub persona: String,
+    pub workflow_text: String,
+    pub constraints_text: String,
     /// 知识库只读清单（`domain.toml` 的 `[[kb]]`，类型/位置/用途/条目数）
     pub kb: Vec<crate::domain::KbRow>,
     /// 领域私有外部工具清单（`domain.toml` 的 `[[external]]`）
@@ -345,8 +349,7 @@ mod tests {
 
     #[test]
     fn reg_group_row_carries_description() {
-        let mut row = RegGroupRow::default();
-        row.description = "示例描述".to_string();
+        let row = RegGroupRow { description: "示例描述".to_string(), ..Default::default() };
         assert_eq!(row.description, "示例描述");
     }
 

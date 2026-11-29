@@ -568,7 +568,7 @@ mod tests {
                 &[
                     StoredMessage::plain(0, "第一条"),
                     StoredMessage::plain(1, "第二条"),
-                    StoredMessage::plain(5, &"长".repeat(200)),
+                    StoredMessage::plain(5, "长".repeat(200)),
                 ],
             )
             .unwrap();

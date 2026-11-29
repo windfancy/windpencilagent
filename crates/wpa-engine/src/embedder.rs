@@ -41,7 +41,7 @@ fn pick(cfg: &AppConfig) -> Option<base_llm::LlmProfile> {
     cfg.llm
         .resolve_chain(None)
         .into_iter()
-        .find(|p| base_llm::embed::supports_embedding(p))
+        .find(base_llm::embed::supports_embedding)
 }
 
 #[async_trait]

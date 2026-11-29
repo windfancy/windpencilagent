@@ -71,6 +71,8 @@ impl NetBudget {
     /// 只覆盖配置里真有对应项的三个：请求超时、单域 QPS、User-Agent（UA 由
     /// [`Browser::new`] 直接读同一份参数）。并发/重定向/正文上限没有配置项，
     /// 保持 [`NetBudget::default`] —— 不为了"看起来可配"而凭空造一个倍率。
+    // 两处都是条件式覆盖（默认值本身就是精确基线），无法用结构体初始化一次性表达
+    #[allow(clippy::field_reassign_with_default)]
     pub fn from_net_settings() -> Self {
         let s = net_core::settings::current();
         let mut b = Self::default();

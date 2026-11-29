@@ -8,6 +8,7 @@
 //!   缓冲区在对话框关闭后才读，生命周期覆盖整个调用；
 //! - SHBrowseForFolderW 返回的 ITEMIDLIST 必须 SHFree 释放；
 //! - CoInitialize/CoUninitialize 严格配对（同一次调用内）。
+//!
 //! 非 Windows 平台返回错误（本项目只面向 Windows）。
 
 #[cfg(target_os = "windows")]
@@ -151,7 +152,7 @@ mod win {
             } else {
                 let mut path = vec![0u16; 1024];
                 let ok = SHGetPathFromIDListW(pidl, path.as_mut_ptr());
-                SHFree(pidl as *mut c_void);
+                SHFree(pidl);
                 if ok == 0 { None } else { Some(from_wide(&path)) }
             };
             CoUninitialize();

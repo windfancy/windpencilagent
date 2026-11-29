@@ -4,6 +4,7 @@
 //! - `file.read` 默认允许任意路径（含工作区外绝对路径）：读不改变系统状态，用户已拍板放开；
 //! - `file.write` 默认只允许工作区根下 `scripts/`、`output/`、`data/` 相对路径；
 //!   工作区外写入默认拒绝，仅空间「允许完全访问」时放开（绝对路径）。
+//!
 //! 相对路径禁 `..`、盘符与反斜杠转义；保留 8.3 短名 / junction / canonicalize 三层围栏。
 
 use std::path::{Path, PathBuf};

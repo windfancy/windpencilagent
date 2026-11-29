@@ -816,7 +816,7 @@ impl ChatSession {
             return;
         };
         let every = self.cfg.extract_every;
-        if every == 0 || self.turn_no % every as u64 != 0 || self.recent_turns.is_empty() {
+        if every == 0 || !self.turn_no.is_multiple_of(every as u64) || self.recent_turns.is_empty() {
             return;
         }
         let turns: Vec<RecentTurn> = self.recent_turns.drain(..).collect();

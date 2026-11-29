@@ -321,7 +321,7 @@ impl DeclarativeTool {
                 };
                 if let Some(input) = stdin {
                     // stdin 与 args 一样支持 {{name}} 模板：缺参数要报错而不是原样下发
-                    let rendered = match self.expand(&input, args) {
+                    let rendered = match self.expand(input, args) {
                         Ok(v) => v,
                         Err(e) => return ToolReply::err(e, ms()),
                     };

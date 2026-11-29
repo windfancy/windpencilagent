@@ -4,7 +4,7 @@
 
 import { Theme } from "kit/tokens.slint";
 import { Icons } from "kit/icons.slint";
-import { ScrollView, TextEdit, LineEdit, CheckBox } from "std-widgets.slint";
+import { ScrollView, TextEdit, LineEdit, CheckBox, ComboBox } from "std-widgets.slint";
 import { Button } from "kit/components/button.slint";
 import { Input } from "kit/components/input.slint";
 import { Switch } from "kit/components/switch.slint";
@@ -2079,8 +2079,18 @@ export struct KbStoreRow {
     label: string,
     location: string,
     purpose: string,
+    format: string,
     entries: int,
     error: string,
+}
+
+/// 知识库可编辑行（整表编辑）：与 KbStoreRow 的区别是不含统计结果，
+/// 只承载用户能改的四个字段。保存时由 Rust 从本 model 读回并整体写入 domain.toml。
+export struct KbEditRow {
+    purpose: string,
+    location: string,
+    kind: string,
+    format: string,
 }
 
 /// 领域页的一行：列表 + 组引用 + 工具面预览都从这里来。
@@ -2109,6 +2119,10 @@ export struct DomainCardRow {
     name: string,
     kind: string,
     summary: string,
+    /// 说明书三段原文（随快照下发，切 Tab 时同步取值，不再异步读回）
+    persona: string,
+    workflow-text: string,
+    constraints-text: string,
     /// 声明的组 id（未命中基座组的会在界面上标灰）
     groups: [string],
     tools: int,
@@ -2414,17 +2428,20 @@ component DomainPage inherits Rectangle {
     // 领域 CRUD + 文件编辑 + 知识管理（#7.1/#7.2）
     in-out property <string> new-domain-id;
     in-out property <string> new-domain-name;
-    in property <[KnowledgeRow]> knowledge;
-    in-out property <string> knowledge-name;
-    in-out property <string> knowledge-text;
-    in-out property <string> dom-file-name;
-    in-out property <string> dom-file-text;
+    // 领域说明书三段自然语言并列编辑：同时读取（随快照下发）、同时保存。
+    // groups/params 由系统生成、[[kb]] 走上面的整表编辑。
+    in-out property <string> dom-persona: "";
+    in-out property <string> dom-workflow: "";
+    in-out property <string> dom-constraints: "";
+    callback dom-save-all(string, string, string, string);
     callback domain-create(string, string);
     callback domain-remove(string);
-    callback domain-file-read(string, string);
-    callback domain-file-save(string, string, string);
-    callback knowledge-add(string, string);
-    callback knowledge-remove(string);
+    // 整份 domain.toml 的高级编辑入口已移除：日常维护走三段并列 + [[kb]] 整表
+    // 知识管理整表编辑：每行四字段直接改，点「保存全部」一次写回 domain.toml 的 [[kb]]
+    in-out property <[KbEditRow]> kb-edit: [];
+    callback kb-add-row();
+    callback kb-remove-row(int);
+    callback kb-save(string);
     // 领域私有外部工具（`[[external]]`）：加 exe / 加声明式目录 / 移除（按下标）
     in-out property <string> ext-usage;
     callback ext-add-exe();
@@ -2455,6 +2472,10 @@ component DomainPage inherits Rectangle {
     changed sel => {
         root.dom-summary = root.cur.summary;
         root.summary-edited();
+        // 说明书三段一起灌（同时读取，无需切 Tab）
+        root.dom-persona = root.cur.persona;
+        root.dom-workflow = root.cur.workflow-text;
+        root.dom-constraints = root.cur.constraints-text;
     }
 
     property <bool> has: domains.length > 0;
@@ -2603,7 +2624,7 @@ component DomainPage inherits Rectangle {
                                 font-weight: 600;
                             }
                             Text {
-                                text: root.cur.kind + " · 知识 " + root.cur.knowledge-entries + " 条"
+                                text: root.cur.kind + " · 知识库 " + root.cur.kb.length + " 座"
                                     + (root.cur.has-workflow ? " · 有工作范式" : " · 无工作范式");
                                 color: Theme.palette.text_secondary;
                                 font-size: 11px;
@@ -2698,7 +2719,7 @@ component DomainPage inherits Rectangle {
                                     }
                                 }
                                 Text {
-                                    text: "按概要生成 domain.toml / workflow.md / constraints.toml；知识条目请手工添加（原文件先备份 .bak）";
+                                    text: "按概要生成「角色 / 工作流程 / 业务红线」三段，填入下方编辑框；确认后点「保存三段」才写入文件";
                                     color: Theme.palette.text_disabled;
                                     font-size: 10px;
                                     vertical-alignment: center;
@@ -2884,43 +2905,66 @@ component DomainPage inherits Rectangle {
                         }
                     }
 
-                    // 知识管理（只读）：知识库清单，声明来自 domain.toml 的 [[kb]]
+                    // 知识管理（整表编辑）：一行 = 一条数据用途（用途/路径/类型/格式样例），
+                    // 「保存全部」一次写回 domain.toml 的 [[kb]]。条目数只在只读行里展示。
                     Rectangle {
-                        height: root.cur.kb.length == 0 ? 54px : (36px + root.cur.kb.length * 28px);
+                        height: root.kb-edit.length == 0 ? 96px : (78px + root.kb-edit.length * 44px);
                         border-radius: 8px;
                         border-width: 1px;
                         border-color: Theme.palette.border;
                         background: Theme.palette.surface_raised;
                         VerticalLayout {
                             padding: 10px;
-                            spacing: 3px;
-                            Text {
-                                text: "知识管理（知识库 · 只读，在 domain.toml 用 [[kb]] 声明）";
-                                color: Theme.palette.text_primary;
-                                font-size: 11px;
-                                font-weight: 600;
+                            spacing: 6px;
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Text {
+                                    text: "知识管理（数据用途 / 存储路径 / 数据类型 / 格式样例）";
+                                    color: Theme.palette.text_primary;
+                                    font-size: 11px;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                }
+                                Rectangle { horizontal-stretch: 1; }
+                                Button { text: "添加一行"; height: 26px; clicked => { root.kb-add-row(); } }
+                                Button { text: "保存全部"; height: 26px; clicked => { root.kb-save(root.cur.id); } }
                             }
-                            if root.cur.kb.length == 0 : Text {
-                                text: "本领域没有登记知识库。数据（sqlite / 向量 / csv / 文件）由外部提供，这里只显示位置与条目数。";
+                            if root.kb-edit.length == 0 : Text {
+                                text: "本领域还没有登记知识库。点「添加一行」：填用途、数据路径、选类型（sqlite/vector/csv/file）、写格式样例（如 id,title,cve_id,context）。";
                                 color: Theme.palette.text_disabled;
                                 font-size: 10px;
                                 wrap: word-wrap;
                             }
-                            for k in root.cur.kb : Rectangle {
-                                height: 26px;
+                            for row[i] in root.kb-edit : Rectangle {
+                                height: 38px;
                                 HorizontalLayout {
-                                    spacing: 8px;
-                                    Text { text: k.label; color: Theme.palette.text_secondary; font-size: 10px; width: 76px; overflow: elide; vertical-alignment: center; }
-                                    Text { text: k.location; color: Theme.palette.text_primary; font-size: 10px; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
-                                    Text { text: k.purpose; color: Theme.palette.text_disabled; font-size: 10px; width: 150px; overflow: elide; vertical-alignment: center; }
-                                    Text {
-                                        text: k.error == "" ? ("共 " + k.entries + " 条") : "无法统计";
-                                        color: k.error == "" ? Theme.palette.text_secondary : Theme.palette.warning;
-                                        font-size: 10px;
-                                        width: 78px;
-                                        horizontal-alignment: right;
-                                        vertical-alignment: center;
+                                    spacing: 6px;
+                                    Input {
+                                        text: row.purpose;
+                                        placeholder-text: "用途";
+                                        width: 150px;
+                                        edited(v) => { root.kb-edit[i].purpose = v; }
                                     }
+                                    Input {
+                                        text: row.location;
+                                        placeholder-text: "数据路径（如 db/cve.db）";
+                                        horizontal-stretch: 1;
+                                        edited(v) => { root.kb-edit[i].location = v; }
+                                    }
+                                    ComboBox {
+                                        model: ["sqlite", "vector", "csv", "file"];
+                                        current-index: row.kind == "sqlite" ? 0 : (row.kind == "vector" ? 1 : (row.kind == "csv" ? 2 : 3));
+                                        selected(v) => { root.kb-edit[i].kind = v; }
+                                        width: 96px;
+                                        height: 34px;
+                                    }
+                                    Input {
+                                        text: row.format;
+                                        placeholder-text: "格式样例 id,title";
+                                        width: 170px;
+                                        edited(v) => { root.kb-edit[i].format = v; }
+                                    }
+                                    Button { text: "×"; height: 34px; clicked => { root.kb-remove-row(i); } }
                                 }
                             }
                         }
@@ -2994,34 +3038,8 @@ component DomainPage inherits Rectangle {
                         }
                     }
 
-                    // 知识条目（knowledge.md）：增删即改写该文件
-                    Rectangle {
-                        height: 130px;
-                        border-radius: 8px;
-                        border-width: 1px;
-                        border-color: Theme.palette.border;
-                        background: Theme.palette.surface_raised;
-                        VerticalLayout {
-                            padding: 10px;
-                            spacing: 4px;
-                            Text { text: "知识条目（" + root.knowledge.length + "）　写到 knowledge.md，随领域独立存放"; color: Theme.palette.text_primary; font-size: 11px; font-weight: 600; }
-                            HorizontalLayout { spacing: 4px;
-                                Input { placeholder-text: "条目标题"; text <=> root.knowledge-name; height: 26px; horizontal-stretch: 1; }
-                                Button { text: "添加"; height: 26px; width: 56px; clicked => { root.knowledge-add(root.knowledge-name, root.knowledge-text); root.knowledge-name = ""; root.knowledge-text = ""; } }
-                            }
-                            ScrollView { height: 54px; content-width: self.width;
-                                VerticalLayout { spacing: 2px;
-                                    for k in root.knowledge : Rectangle {
-                                        height: 24px;
-                                        HorizontalLayout { spacing: 4px;
-                                            Text { text: k.name; color: Theme.palette.text_secondary; font-size: 11px; horizontal-stretch: 1; overflow: elide; }
-                                            Button { text: "删"; width: 34px; height: 20px; outlined: true; clicked => { root.knowledge-remove(k.name); } }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    // 「知识条目」区块已移除：与上方「知识管理」重复。
+                    // 知识统一登记为数据源（[[kb]]：用途/路径/类型/格式），数据放外部文件。
 
                     // 领域级参数（卡片来自配置元数据，page == "domain" 的那张）
                     for c in cards : CfgCardView {
@@ -3035,49 +3053,61 @@ component DomainPage inherits Rectangle {
 
             Rectangle { height: 1px; background: Theme.palette.border; }
 
-            // ---- 下半：文件编辑器，固定占页面高度 50%（四个文件都在这一个框里编辑）----
+            // ---- 下半：领域说明书三段并列编辑（角色 / 工作流 / 业务红线）----
+            // 读者是模型，人只写自然语言；三段同时读取、一次保存，不碰 groups / [[kb]] / 注释。
             Rectangle {
-                height: 50%;
+                height: 35%;
                 background: Theme.palette.surface;
                 VerticalLayout {
-                    padding: 12px;
+                    padding: 10px;
                     spacing: 6px;
                     HorizontalLayout {
                         spacing: 8px;
                         Text {
-                            text: root.dom-file-name == "" ? "文件编辑" : ("文件编辑 · " + root.dom-file-name);
+                            text: "领域说明书（三段自然语言，一起保存）";
                             color: Theme.palette.text_primary;
                             font-size: 12px;
                             font-weight: 600;
                             vertical-alignment: center;
                             horizontal-stretch: 1;
                         }
-                        Button { text: "domain.toml"; height: 26px; outlined: root.dom-file-name != "domain.toml"; clicked => { root.domain-file-read(root.cur.id, "domain.toml"); root.dom-file-name = "domain.toml"; } }
-                        Button { text: "workflow.md"; height: 26px; outlined: root.dom-file-name != "workflow.md"; clicked => { root.domain-file-read(root.cur.id, "workflow.md"); root.dom-file-name = "workflow.md"; } }
-                        Button { text: "knowledge.md"; height: 26px; outlined: root.dom-file-name != "knowledge.md"; clicked => { root.domain-file-read(root.cur.id, "knowledge.md"); root.dom-file-name = "knowledge.md"; } }
-                        Button { text: "constraints.toml"; height: 26px; outlined: root.dom-file-name != "constraints.toml"; clicked => { root.domain-file-read(root.cur.id, "constraints.toml"); root.dom-file-name = "constraints.toml"; } }
-                        Button { text: "保存文件"; height: 26px; clicked => { if root.dom-file-name != "" { root.domain-file-save(root.cur.id, root.dom-file-name, root.dom-file-text); } } }
-                    }
-                    Rectangle {
-                        vertical-stretch: 1;
-                        border-radius: 6px;
-                        border-width: 1px;
-                        border-color: Theme.palette.border;
-                        background: Theme.palette.surface_raised;
-                        VerticalLayout {
-                            padding: 6px;
-                            if root.dom-file-name == "" : Text {
-                                text: "上面选一个文件开始编辑（保存只写这一次的改动，不会碰其他文件）";
-                                color: Theme.palette.text_disabled;
-                                font-size: 11px;
-                                horizontal-alignment: center;
-                                vertical-alignment: center;
+                        Button {
+                            text: "保存三段";
+                            height: 26px;
+                            clicked => {
+                                if root.cur.id != "" {
+                                    root.dom-save-all(root.cur.id, root.dom-persona, root.dom-workflow, root.dom-constraints);
+                                }
                             }
-                            if root.dom-file-name != "" : TextEdit {
-                                text <=> root.dom-file-text;
-                                vertical-stretch: 1;
-                                wrap: word-wrap;
-                                font-size: 11px;
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Rectangle { horizontal-stretch: 1; border-radius: 6px; border-width: 1px; border-color: Theme.palette.border; background: Theme.palette.surface_raised;
+                            VerticalLayout {
+                                padding: 6px;
+                                spacing: 3px;
+                                Text { text: "角色（是谁 · 判断立场）"; color: Theme.palette.text_primary; font-size: 11px; font-weight: 600; }
+                                Text { text: "不写流程，不写红线。"; color: Theme.palette.text_disabled; font-size: 10px; }
+                                TextEdit { text <=> root.dom-persona; vertical-stretch: 1; wrap: word-wrap; font-size: 11px; }
+                            }
+                        }
+                        Rectangle { horizontal-stretch: 1; border-radius: 6px; border-width: 1px; border-color: Theme.palette.border; background: Theme.palette.surface_raised;
+                            VerticalLayout {
+                                padding: 6px;
+                                spacing: 3px;
+                                Text { text: "工作流程（怎么干活）"; color: Theme.palette.text_primary; font-size: 11px; font-weight: 600; }
+                                Text { text: "目标 / 工序 / 验收 / 交付 / 工具次序。"; color: Theme.palette.text_disabled; font-size: 10px; }
+                                TextEdit { text <=> root.dom-workflow; vertical-stretch: 1; wrap: word-wrap; font-size: 11px; }
+                            }
+                        }
+                        Rectangle { horizontal-stretch: 1; border-radius: 6px; border-width: 1px; border-color: Theme.palette.border; background: Theme.palette.surface_raised;
+                            VerticalLayout {
+                                padding: 6px;
+                                spacing: 3px;
+                                Text { text: "业务红线（不许干什么）"; color: Theme.palette.text_primary; font-size: 11px; font-weight: 600; }
+                                Text { text: "一条一句；通用安全底线已内置，不必重复。"; color: Theme.palette.text_disabled; font-size: 10px; }
+                                TextEdit { text <=> root.dom-constraints; vertical-stretch: 1; wrap: word-wrap; font-size: 11px; }
                             }
                         }
                     }
@@ -4019,11 +4049,6 @@ export component AppWindow inherits Window {
     // 领域管理（#7.1/#7.2）
     in-out property <string> new-domain-id: "";
     in-out property <string> new-domain-name: "";
-    in-out property <[KnowledgeRow]> knowledge: [];
-    in-out property <string> knowledge-name: "";
-    in-out property <string> knowledge-text: "";
-    in-out property <string> dom-file-name: "";
-    in-out property <string> dom-file-text: "";
     // 领域概要（≤300 字）与 AI 生成配置的忙碌标记
     in-out property <string> dom-summary: "";
     /// 概要字数（Slint 字符串没有 length，由 Rust 侧在编辑时算好下发）
@@ -4115,10 +4140,17 @@ export component AppWindow inherits Window {
     // 领域 + 知识（#7.1/#7.2）
     callback domain-create(string, string);
     callback domain-remove(string);
-    callback domain-file-read(string, string);
-    callback domain-file-save(string, string, string);
-    callback knowledge-add(string, string);
-    callback knowledge-remove(string);
+    // 整份 domain.toml 的高级编辑入口已移除：日常维护走三段并列 + [[kb]] 整表
+    // 领域说明书三段自然语言并列编辑（persona / workflow / constraints）
+    in-out property <string> dom-persona: "";
+    in-out property <string> dom-workflow: "";
+    in-out property <string> dom-constraints: "";
+    callback dom-save-all(string, string, string, string);
+    // 知识管理整表编辑（领域页 → 主窗口 → Rust）
+    in-out property <[KbEditRow]> kb-edit: [];
+    callback kb-add-row();
+    callback kb-remove-row(int);
+    callback kb-save(string);
     // 领域私有外部工具（`[[external]]`）
     in-out property <string> ext-usage;
     callback ext-add-exe();
@@ -4344,11 +4376,9 @@ export component AppWindow inherits Window {
                         skill-chips: root.domain-skill-chips;
                         new-domain-id <=> root.new-domain-id;
                         new-domain-name <=> root.new-domain-name;
-                        knowledge: root.knowledge;
-                        knowledge-name <=> root.knowledge-name;
-                        knowledge-text <=> root.knowledge-text;
-                        dom-file-name <=> root.dom-file-name;
-                        dom-file-text <=> root.dom-file-text;
+                        dom-persona <=> root.dom-persona;
+                        dom-workflow <=> root.dom-workflow;
+                        dom-constraints <=> root.dom-constraints;
                         dom-summary <=> root.dom-summary;
                         ext-usage <=> root.ext-usage;
                         dom-summary-len: root.dom-summary-len;
@@ -4361,10 +4391,11 @@ export component AppWindow inherits Window {
                         toggle-skill(n) => { root.domain-toggle-skill(n); }
                         domain-create(id, n) => { root.domain-create(id, n); }
                         domain-remove(id) => { root.domain-remove(id); }
-                        domain-file-read(id, f) => { root.domain-file-read(id, f); }
-                        domain-file-save(id, f, t) => { root.domain-file-save(id, f, t); }
-                        knowledge-add(n, t) => { root.knowledge-add(n, t); }
-                        knowledge-remove(n) => { root.knowledge-remove(n); }
+                        dom-save-all(id, p, w, c) => { root.dom-save-all(id, p, w, c); }
+                        kb-edit <=> root.kb-edit;
+                        kb-add-row() => { root.kb-add-row(); }
+                        kb-remove-row(i) => { root.kb-remove-row(i); }
+                        kb-save(id) => { root.kb-save(id); }
                         ext-add-exe() => { root.ext-add-exe(); }
                         ext-add-dir() => { root.ext-add-dir(); }
                         ext-remove(i) => { root.ext-remove(i); }
