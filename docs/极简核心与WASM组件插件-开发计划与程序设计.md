@@ -829,7 +829,7 @@ S2 与 S4 必须写进 `wasm-host` 的 `HostConfig`，并在对应阶段做成**
 | **组件工具适配** | `wpa-core/src/component.rs`：`ToolSpec → Tool`，`spawn_blocking` 隔离同步调用 | 由组件 deny e2e 间接覆盖 |
 | **薄 façade** | `wpa-engine/src/minimal.rs`：`minimal_agent(&AppConfig, opts)` | 1 单测（无模型 → 显式报错） |
 
-**测试总数：129**（wasm-host 61 + wpa-api 30 + wpa-core 24 + wpa-engine 14；wpa-api/wpa-engine 为原有测试）。
+**测试总数：129**（wasm-host 61 = 45 lib + 16 e2e；wpa-api 30；wpa-core 38 = 15 lib + 9 ReAct e2e + 14 工具 e2e）。
 `cargo clippy -p wpa-core -p wpa-api -p wpa-engine --all-targets -D warnings` 无告警；`cargo check --workspace` 通过。
 
 ### 11.2 实现中发现的约束（写契约时必须知道）
