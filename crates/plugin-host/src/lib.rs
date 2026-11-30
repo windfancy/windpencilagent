@@ -155,6 +155,19 @@ impl PluginHost {
         self.report = scan::scan(&self.root);
     }
 
+    /// 复位某个插件的熔断状态（UI「重试」/ 用户显式操作）。
+    ///
+    /// 返回 false = 该插件当前未加载（无需复位）。
+    pub fn reset_breaker(&self, id: &str) -> bool {
+        match self.loader.get(id) {
+            Some(l) => {
+                l.reset_breaker();
+                true
+            }
+            None => false,
+        }
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }
@@ -295,8 +308,14 @@ impl PluginHost {
             }
             match self.loader.ensure(&m, &self.factory) {
                 Ok(loaded) => {
-                    if loaded.is_disabled() {
-                        problems.push(format!("`{}` 处于熔断状态，已跳过", m.id));
+                    // 冷却到期视为可用（半开）：重新装配时让工具自己回来，
+                    // 不必重启进程；真正的可用性由 invoke 的半开探测裁决。
+                    if !loaded.is_available() {
+                        let secs = loaded.cooldown_remaining_ms().div_ceil(1000);
+                        problems.push(format!(
+                            "`{}` 处于熔断冷却中（约 {secs} 秒后恢复），本次跳过",
+                            m.id
+                        ));
                         continue;
                     }
                     let risk_default = self

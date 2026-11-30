@@ -287,6 +287,27 @@ impl SessionStore {
         self.save(&rec)
     }
 
+    /// 累加本轮用量（token 与轮次）。
+    ///
+    /// `update_stats` 是覆盖写，逐轮落盘用它会把累计值冲成单轮值——
+    /// 会话统计必须走这里做 saturating 累加。
+    pub fn add_usage(
+        &self,
+        id: &str,
+        prompt_tokens: u64,
+        completion_tokens: u64,
+        turns: u64,
+    ) -> Result<(), StoreError> {
+        let mut rec = self
+            .get(id)
+            .ok_or_else(|| StoreError::KeyNotFound(id.to_string()))?;
+        rec.prompt_tokens = rec.prompt_tokens.saturating_add(prompt_tokens);
+        rec.completion_tokens = rec.completion_tokens.saturating_add(completion_tokens);
+        rec.turns = turns;
+        rec.updated_ms = Self::now_ms();
+        self.save(&rec)
+    }
+
     pub fn delete(&self, id: &str) -> Result<bool, StoreError> {
         self.db.remove("sess", id)
     }
@@ -390,6 +411,24 @@ mod tests {
         assert_eq!(SessionRecord::title_from(""), "未命名会话");
         let long = "一".repeat(40);
         assert_eq!(SessionRecord::title_from(&long).chars().count(), 25);
+    }
+
+    /// 批次2 回归：逐轮落盘必须累加 token，不能被覆盖成单轮值。
+    #[test]
+    fn add_usage_accumulates_tokens() {
+        let store = SessionStore::open_tmp().unwrap();
+        let rec = store.create("会话", "", "m").unwrap();
+        store.add_usage(&rec.id, 100, 20, 1).unwrap();
+        store.add_usage(&rec.id, 150, 30, 2).unwrap();
+        store.add_usage(&rec.id, 50, 10, 3).unwrap();
+        let got = store.get(&rec.id).unwrap();
+        assert_eq!(got.prompt_tokens, 300);
+        assert_eq!(got.completion_tokens, 60);
+        assert_eq!(got.turns, 3);
+        // 覆盖写接口仍在：显式设置仍然生效（供回溯修正用）
+        store.update_stats(&rec.id, Some(3), Some(1), Some(2), None).unwrap();
+        let reset = store.get(&rec.id).unwrap();
+        assert_eq!((reset.prompt_tokens, reset.completion_tokens), (1, 2));
     }
 
     #[test]

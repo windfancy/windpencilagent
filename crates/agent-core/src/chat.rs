@@ -6,6 +6,7 @@
 //! - 审批：Medium 及以上风险工具经注入的审批回调裁决（REPL 终端 y/N / serve 策略）。
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use base_llm::{
@@ -21,6 +22,22 @@ use serde_json::{json, Value};
 
 /// 审批回调：工具名、风险级别、参数摘要 → 是否放行。
 pub type ApprovalCallback = Arc<dyn Fn(&str, RiskLevel, &str) -> bool + Send + Sync>;
+
+/// 协作式取消令牌：UI/CLI 直接置位，`turn()` 在轮次与工具边界检查。
+///
+/// 为什么不用 `JoinHandle::abort`：`turn()` 被引擎线程 `block_on`，abort 需要
+/// 拿到任务句柄且会跳过落盘/清理；原子标志是所有调用方都能安全触及的最小机制。
+pub type CancelToken = Arc<AtomicBool>;
+
+/// 轮询取消标志（100ms 粒度）：用于 `select!` 包住不可中断的 await 点。
+async fn wait_cancel(token: CancelToken) {
+    loop {
+        if token.load(Ordering::Relaxed) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
 
 /// 技能注入单元（来自树包提供的技能，渐进披露）。
 #[derive(Debug, Clone, Default)]
@@ -99,6 +116,8 @@ pub struct ChatTurn {
     /// 本轮 token 用量（ReAct 各轮累加；降级模式为零值）
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
+    /// 用户主动取消（不是失败）：调用方应跳过历史/落盘/经验沉淀。
+    pub cancelled: bool,
 }
 
 /// 会话完整状态快照（R1-3 v2，dsh「模型可见即已记录」对齐）：
@@ -119,6 +138,9 @@ pub enum ChatEvent {
     AssistantNote { round: usize, text: String },
     /// R4-2：流式 content 增量（思考卡片逐字追加；非流式 provider 不发此事件）
     AssistantDelta { round: usize, delta: String },
+    /// 模型原生推理（reasoning_content / thinking / thought）。
+    /// **只用于展示**，不回注历史；一轮结束时按整段发出，便于详情查看与复制。
+    Reasoning { round: usize, text: String },
     /// 工具开始执行
     ToolStarted {
         tool: String,
@@ -158,6 +180,8 @@ pub enum ChatEvent {
     },
     /// 本轮从对话中抽取并入库的经验条数
     ExperienceSaved { count: usize },
+    /// 用户主动取消（UI 停止按钮 / CLI Ctrl+C）
+    Cancelled,
 }
 
 /// 事件回调：在会话线程上同步调用；允许阻塞（如等待人工审批），禁止重入会话。
@@ -294,6 +318,8 @@ pub struct ChatSession {
     guard: kern_core::ScopeGuard,
     /// 上次主动探测类工具调用时间（限速用）
     last_probe: Option<std::time::Instant>,
+    /// 协作式取消令牌（UI 停止按钮 / CLI Ctrl+C 直接置位）
+    cancel: CancelToken,
 }
 
 impl ChatSession {
@@ -344,6 +370,33 @@ impl ChatSession {
             turn_failed: 0,
             guard,
             last_probe: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// 取消令牌句柄：交给 UI 线程，点击「停止」时直接置位（不必经过命令队列）。
+    pub fn cancel_token(&self) -> CancelToken {
+        self.cancel.clone()
+    }
+
+    /// 替换取消令牌（桌面端把 UI 线程持有的同一份令牌注入会话）。
+    pub fn set_cancel_token(&mut self, token: CancelToken) {
+        self.cancel = token;
+    }
+
+    /// 本轮是否已被取消。
+    fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+
+    /// 取消态的一轮结果：不写历史、不落盘、不沉淀经验。
+    fn cancelled_turn(&self, trace: Vec<String>) -> ChatTurn {
+        ChatTurn {
+            reply: "已取消本轮生成。".into(),
+            trace,
+            ok: false,
+            cancelled: true,
+            ..Default::default()
         }
     }
 
@@ -472,7 +525,15 @@ impl ChatSession {
             tracing::warn!(error = %e, "会话落盘失败（本轮回答不受影响）");
             return;
         }
-        let _ = store.update_stats(&id, Some(self.turn_no), None, None, None);
+        // 累计用量：必须用 add_usage（覆盖写会把整段历史冲成单轮值）。
+        if let Err(e) = store.add_usage(
+            &id,
+            turn.prompt_tokens,
+            turn.completion_tokens,
+            self.turn_no,
+        ) {
+            tracing::warn!(error = %e, "会话用量落盘失败（不影响本轮回答）");
+        }
     }
 
     /// 注入工作区根（R5-4）：工作区级 AGENTS.md 发现位置；None=仅全局级生效。
@@ -640,6 +701,7 @@ impl ChatSession {
             ok: false,
             prompt_tokens: 0,
             completion_tokens: 0,
+            cancelled: false,
         };
         let Some(store) = &self.sessions else {
             return fail("会话库未启用（/recall 不可用）".into());
@@ -690,6 +752,7 @@ impl ChatSession {
             ok: true,
             prompt_tokens: 0,
             completion_tokens: 0,
+            cancelled: false,
         }
     }
 
@@ -711,14 +774,25 @@ impl ChatSession {
                     delta: delta.to_string(),
                 });
             };
-            match streamer.stream_complete(msgs, &schemas, &on_delta).await {
+            // 流式请求可被取消：select 取消分支会 drop HTTP future（reqwest 断开连接），
+            // 不必等 120s 超时。
+            let stream_res = tokio::select! {
+                r = streamer.stream_complete(msgs, &schemas, &on_delta) => r,
+                _ = wait_cancel(self.cancel.clone()) => {
+                    return Err(LlmError::Config("用户取消".into()));
+                }
+            };
+            match stream_res {
                 Ok(c) => return Ok(c),
                 Err(e) => {
                     tracing::warn!(error = %e, "流式调用失败，降级非流式");
                 }
             }
         }
-        provider.complete(msgs, &schemas).await
+        tokio::select! {
+            r = provider.complete(msgs, &schemas) => r,
+            _ = wait_cancel(self.cancel.clone()) => Err(LlmError::Config("用户取消".into())),
+        }
     }
 
     fn emit(&self, ev: ChatEvent) {
@@ -747,7 +821,9 @@ impl ChatSession {
                 // agent/chat 模式由 provider.complete 内部按 is_agent_mode 决定是否携带 tools。
                 let p = self.provider.clone().expect("checked above");
                 let llm_turn = self.llm_turn(p, input).await;
-                if llm_turn.ok {
+                // 取消不是失败：不能走"LLM 不可用 → 规则模式"降级，否则用户点了停止
+                // 却收到一条降级回复，还会被写进历史。
+                if llm_turn.ok || llm_turn.cancelled {
                     llm_turn
                 } else {
                     // 问题2：API 运行时不可用（连不上/key 错/限流/工具名被拒）→ 自动降级
@@ -763,6 +839,12 @@ impl ChatSession {
             }
             None => self.rule_turn(input).await,
         };
+        // 取消不是失败：不写历史、不落盘、不沉淀经验，也不占轮次。
+        if turn.cancelled {
+            self.turn_no = self.turn_no.saturating_sub(1);
+            self.emit(ChatEvent::Cancelled);
+            return turn;
+        }
         self.history.push_back(user_message(input.to_string()));
         self.history.push_back(assistant_message(turn.reply.clone()));
         // 记忆层：每轮把对话写进会话库（跨会话检索的唯一数据源）
@@ -1030,10 +1112,18 @@ impl ChatSession {
         let mut completion_tokens = 0u64;
 
         for round in 0..self.cfg.max_tool_rounds {
+            // 协作式取消检查点 ①：轮次边界（模型还没发请求时立即退出）
+            if self.cancelled() {
+                return self.cancelled_turn(trace);
+            }
             self.emit(ChatEvent::RoundStarted { round: round + 1 });
             let completion = match self.call_llm(round, provider.as_ref(), &msgs).await {
                 Ok(c) => c,
                 Err(e) => {
+                    // 取消导致的中断不要报成「模型调用失败」
+                    if self.cancelled() {
+                        return self.cancelled_turn(trace);
+                    }
                     final_reply = format!("模型调用失败（{e}）。请检查 [llm] 配置、服务可达性后重试。");
                     ok = false;
                     break;
@@ -1041,6 +1131,10 @@ impl ChatSession {
             };
             prompt_tokens += completion.usage.prompt_tokens as u64;
             completion_tokens += completion.usage.completion_tokens as u64;
+            // 原生推理：只上屏展示，不进 msgs/history（不回注模型上下文）。
+            if let Some(r) = completion.reasoning.as_ref().filter(|s| !s.trim().is_empty()) {
+                self.emit(ChatEvent::Reasoning { round: round + 1, text: r.clone() });
+            }
 
             if completion.tool_calls.is_empty() {
                 final_reply = completion
@@ -1114,10 +1208,15 @@ impl ChatSession {
                         _ => queue.push_back(Box::pin(std::future::ready(None))),
                     }
                 }
-                let outcomes: Vec<Option<ToolOutcome>> = futures_util::stream::iter(queue)
-                    .buffered(PARALLEL_POOL)
-                    .collect::<Vec<_>>()
-                    .await;
+                // 取消检查点 ②：并行池整体可中断（drop future → 工具随 kill_on_drop 收尾）
+                let outcomes: Vec<Option<ToolOutcome>> = tokio::select! {
+                    r = futures_util::stream::iter(queue)
+                        .buffered(PARALLEL_POOL)
+                        .collect::<Vec<_>>() => r,
+                    _ = wait_cancel(self.cancel.clone()) => {
+                        return self.cancelled_turn(trace);
+                    }
+                };
                 for (i, tc) in tcs.iter().enumerate() {
                     let obs = if let Some(obs) = &denied_obs[i] {
                         obs.clone()
@@ -1137,6 +1236,10 @@ impl ChatSession {
             } else {
                 // 逐个执行并回填观察
                 for tc in &completion.tool_calls {
+                    // 取消检查点 ③：每个工具调用前
+                    if self.cancelled() {
+                        return self.cancelled_turn(trace);
+                    }
                     let obs = self.run_tool(&tc.name, &tc.arguments, &mut trace).await;
                     msgs.push(ChatMessage {
                         role: ChatRole::Tool,
@@ -1180,7 +1283,7 @@ impl ChatSession {
                 }
             }
         }
-        ChatTurn { reply: final_reply, trace, ok, prompt_tokens, completion_tokens }
+        ChatTurn { reply: final_reply, trace, ok, prompt_tokens, completion_tokens, cancelled: false }
     }
 
     /// 执行一次工具调用并返回观察 JSON（写入 tool 消息）。
@@ -1197,17 +1300,66 @@ impl ChatSession {
 
     /// 准备阶段（&mut self，必须串行）：denylist → 钩子 → 风险 → 审批 → 重复守卫。
     async fn prepare_tool(&mut self, tool: &str, arguments: &str, trace: &mut Vec<String>) -> Prepared {
-        let args: Value = serde_json::from_str(arguments).unwrap_or_else(|_| json!({}));
+        // 【闸门 1】工具面：只执行本轮真正下发给模型的工具。
+        // 领域收敛 / 阶段收敛 / 空间白名单此前只过滤 schema（注意力层），
+        // 模型幻觉名、历史 tool_calls 注入与 /call 仍能调到"隐藏"工具——
+        // 这里是执行链上唯一必经点，必须补上真正的闸门。
+        let visible = self.visible_schemas();
+        if !visible.iter().any(|s| s.name == tool) {
+            trace.push(format!("[FAIL] {tool}（不在本轮可见工具面）"));
+            self.emit(ChatEvent::ToolFinished {
+                tool: tool.to_string(),
+                ok: false,
+                summary: format!("工具 {tool} 不在本轮可见工具面（可能已被空间/领域/阶段收敛）"),
+                duration_ms: 0,
+                detail: String::new(),
+            });
+            return Prepared::Denied(json!({
+                "ok": false,
+                "error": format!("工具 {tool} 不在本轮可见工具面，禁止执行")
+            }).to_string());
+        }
+        // 【闸门 2】参数解析 fail-closed：畸形 JSON 不再静默变 `{}`。
+        // 原来空对象会让 denylist / scope 检查看到"没有目标"而直接放行，
+        // 工具也拿着空参数执行——这是典型的 fail-open。
+        let args: Value = match serde_json::from_str(arguments) {
+            Ok(v) => v,
+            Err(e) => {
+                let reason = format!("工具 {tool} 的 arguments 不是合法 JSON：{e}");
+                trace.push(format!("[FAIL] {tool}（参数 JSON 非法）"));
+                self.emit(ChatEvent::ToolFinished {
+                    tool: tool.to_string(),
+                    ok: false,
+                    summary: reason.clone(),
+                    duration_ms: 0,
+                    detail: String::new(),
+                });
+                return Prepared::Denied(json!({ "ok": false, "error": reason }).to_string());
+            }
+        };
+        // 【闸门 3】参数结构校验：required 字段缺失/类型不符直接拒绝，不带着空值执行。
+        let schema_params = visible.iter().find(|s| s.name == tool).map(|s| s.parameters.clone());
+        if let Some(schema) = schema_params {
+            if let Some(reason) = validate_args_against_schema(&schema, &args) {
+                let reason = format!("工具 {tool} 参数校验失败：{reason}");
+                trace.push(format!("[FAIL] {tool}（参数校验失败）"));
+                self.emit(ChatEvent::ToolFinished {
+                    tool: tool.to_string(),
+                    ok: false,
+                    summary: reason.clone(),
+                    duration_ms: 0,
+                    detail: String::new(),
+                });
+                return Prepared::Denied(json!({ "ok": false, "error": reason }).to_string());
+            }
+        }
         // 拒绝清单硬校验（问题10）：目标命中 deny 即拒绝，不进审批、不执行。
+        // 用全 12 个 TARGET_KEYS（含 ip/cidr/domain/network），不再只查 3 个键。
+        let deny_targets = targets_in_args(&args);
         let deny_hit = self.cfg.denylist.iter().any(|d| {
             let d = d.trim();
             !d.is_empty()
-                && ["target", "url", "host"].iter().any(|k| {
-                    args.get(*k)
-                        .and_then(Value::as_str)
-                        .map(|t| t.contains(d) || d.contains(t))
-                        .unwrap_or(false)
-                })
+                && deny_targets.iter().any(|t| t.contains(d) || d.contains(t))
         });
         if deny_hit {
             trace.push(format!("[FAIL] {tool}（目标命中拒绝清单）"));
@@ -1442,13 +1594,22 @@ impl ChatSession {
             let raw_chars = detail.to_string().chars().count();
             if raw_chars > SPILL_THRESHOLD {
                 if let Some(store) = &self.spill {
-                    let seq = self.turn_no * 1000 + trace.len() as u64;
+                    // 单轮调用可能超过 1000 次；旧算法 turn_no*1000+len 会碰撞覆盖。
+                    // 用纳秒时间戳保证同会话内唯一（低 32 位 + 序号已足够区分）。
+                    let stamp = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_nanos() as u64)
+                        .unwrap_or_else(|_| self.turn_no * 1_000_000 + trace.len() as u64);
                     if let Ok(loc) =
-                        store.save(&self.cfg.session_id.0.to_string(), seq, tool, &detail.to_string())
+                        store.save(&self.cfg.session_id.0.to_string(), stamp, tool, &detail.to_string())
                     {
                         obs["spill"] = json!(loc);
-                        obs["spill_note"] =
-                            json!("detail 全文已落盘，可用 file.read 读取上述路径获取完整内容");
+                        // 空间化会话的 file.read 根是工作区，相对 locator 会解析到
+                        // <space>/data/spill 而读不到 —— 同时给出绝对路径。
+                        obs["spill_absolute"] = json!(store.absolute_locator(&loc));
+                        obs["spill_note"] = json!(
+                            "detail 全文已落盘；优先用 spill_absolute 绝对路径 file.read 回读（相对 locator 仅在无空间时有效）"
+                        );
                     } // 落盘失败：静默回落原截断流程（best-effort）
                 }
             }
@@ -1798,13 +1959,15 @@ impl ChatSession {
             ""
         };
         // 可用工具清单只列**本轮真正下发的**工具：列了却调不通比不列更糟。
+        // 工具清单必须带用途：只列名字时，模型（尤其 function-calling 能力弱的
+        // 本地/兼容端）无法判断"有没有对应工具"，就退回写 Python 脚本。
+        // 这里与真正下发的 schema 同源（visible_schemas），名字 + 描述首句。
         let tools = self
-            .risks
-            .keys()
-            .filter(|n| self.tool_filter.as_ref().map(|f| f(n)).unwrap_or(true))
-            .cloned()
+            .visible_schemas()
+            .iter()
+            .map(|s| format!("{}（{}）", s.name, tool_brief(&s.description)))
             .collect::<Vec<_>>()
-            .join(", ");
+            .join("；");
         // R3-5 渐进披露（dsh 对齐）：system prompt 只注入技能目录（名称+触发场景），
         // 正文由模型经 skill.load 按需加载——技能数量增长不膨胀上下文。
         // S-7 预筛：依赖未装的技能不进目录；命中当前输入关键词的排在前面（★）。
@@ -1833,7 +1996,8 @@ impl ChatSession {
 3. 动作选择遵循三级决策树：\n\
    ① 优先使用已注册工具；\n\
    ② 确实没有对应工具时才使用系统命令（os.exec / shell.run），且不得借外部程序替代已注册能力；\n\
-   ③ 仍不足时，用 file.write 写脚本，必要时先安装依赖，再用 sandbox.python 执行。\n\
+   ③ 仅当确认没有任何工具能完成、且 os.exec / shell.run 也无法完成时，才用 file.write 写脚本、\
+再用 sandbox.python 执行；能用专用工具完成的事，不得改用 Python 重写一遍。\n\
    文件落点：脚本写 scripts/，报告与交付产物写 output/，数据写 data/；相对路径以当前工作区根为准。\n\
 4. 工具失败先判断是否重试（同参数最多重试 2 次）；重试仍失败则记录原因，换工具或推进其他子任务；\
 系统提示连续失败 3 次时必须调整方向或终止。\n\
@@ -2028,6 +2192,58 @@ fn sanitize_name(name: &str) -> String {
     name.chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
         .collect()
+}
+
+/// 执行前参数校验：只校验 JSON Schema 里最容易致错的两件事——
+/// ① `required` 字段必须存在且非 null；② 基础类型（string/number/integer/boolean/array/object）相符。
+/// 不做完整 JSON Schema 验证（无依赖、也不该在此重复各工具的语义校验）；
+/// `enum`/`minimum`/嵌套约束仍由工具自己负责。
+fn validate_args_against_schema(schema: &Value, args: &Value) -> Option<String> {
+    let obj = args.as_object()?;
+    if let Some(required) = schema.get("required").and_then(Value::as_array) {
+        for key in required.iter().filter_map(Value::as_str) {
+            match obj.get(key) {
+                None => return Some(format!("缺少必填参数 `{key}`")),
+                Some(Value::Null) => return Some(format!("必填参数 `{key}` 不能为 null")),
+                Some(_) => {}
+            }
+        }
+    }
+    let props = schema.get("properties").and_then(Value::as_object);
+    if let Some(props) = props {
+        for (key, spec) in props {
+            let Some(v) = obj.get(key) else { continue };
+            if v.is_null() {
+                continue;
+            }
+            let ty = spec.get("type").and_then(Value::as_str).unwrap_or("");
+            let ok = match ty {
+                "string" => v.is_string(),
+                "number" => v.is_number(),
+                "integer" => v.as_i64().is_some(),
+                "boolean" => v.is_boolean(),
+                "array" => v.is_array(),
+                "object" => v.is_object(),
+                // 未声明类型或联合类型（type 为数组）交给工具自己判定
+                _ => true,
+            };
+            if !ok {
+                return Some(format!("参数 `{key}` 类型应为 {ty}，实际为 {}", value_kind(v)));
+            }
+        }
+    }
+    None
+}
+
+fn value_kind(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
 }
 
 /// 工具描述首句（帮助集精简展示）。
@@ -2412,11 +2628,20 @@ mod tests {
     }
 
     fn schemas() -> Vec<ToolSchema> {
-        vec![ToolSchema {
-            name: "util.echo".into(),
-            description: "回显".into(),
-            parameters: json!({"type": "object"}),
-        }]
+        vec![
+            ToolSchema {
+                name: "util.echo".into(),
+                description: "回显".into(),
+                parameters: json!({"type": "object"}),
+            },
+            // scan.port 必须真实存在于可见面：批次1 加了执行闸门后，
+            // 只在 risks 里登记但不在 schema 里的工具会被正确拒绝（不等于审批拒绝）。
+            ToolSchema {
+                name: "scan.port".into(),
+                description: "端口扫描（测试用）".into(),
+                parameters: json!({"type": "object"}),
+            },
+        ]
     }
 
     fn session(
@@ -2456,6 +2681,8 @@ mod tests {
                     content: Some("回环正常，echo 成功。".into()),
                     tool_calls: vec![],
                     usage: Default::default(),
+                
+                    reasoning: None,
                 },
                 // 第一次调用：请求工具
                 C {
@@ -2466,6 +2693,8 @@ mod tests {
                         arguments: "{\"text\":\"hi\"}".into(),
                     }],
                     usage: Default::default(),
+                
+                    reasoning: None,
                 },
             ]),
         });
@@ -2488,6 +2717,8 @@ mod tests {
                     content: Some("两项并行检查完成。".into()),
                     tool_calls: vec![],
                     usage: Default::default(),
+                
+                    reasoning: None,
                 },
                 // 第一次调用：同轮请求两个并发安全工具
                 C {
@@ -2505,6 +2736,8 @@ mod tests {
                         },
                     ],
                     usage: Default::default(),
+                
+                    reasoning: None,
                 },
             ]),
             captured: Mutex::new(vec![]),
@@ -2535,6 +2768,8 @@ mod tests {
                     content: Some("done".into()),
                     tool_calls: vec![],
                     usage: Default::default(),
+                
+                    reasoning: None,
                 },
                 // 第一次调用：请求高风险工具（将被拒绝）
                 C {
@@ -2545,6 +2780,8 @@ mod tests {
                         arguments: "{\"target\":\"127.0.0.1\"}".into(),
                     }],
                     usage: Default::default(),
+                
+                    reasoning: None,
                 },
             ]),
         });
@@ -2676,14 +2913,19 @@ mod tests {
                     ),
                     tool_calls: vec![],
                     usage: Default::default(),
+                
+                    reasoning: None,
                 },
                 // 第二次调用：最终答复
-                C { content: Some("扫描完成，22 端口开放。".into()), tool_calls: vec![], usage: Default::default() },
+                C { content: Some("扫描完成，22 端口开放。".into()), tool_calls: vec![], usage: Default::default(), reasoning: None,
+                                                                                                         },
                 // 第一次调用：工具调用
                 C {
                     content: None,
                     tool_calls: vec![ToolCall { id: "c1".into(), name: "util.echo".into(), arguments: "{}".into() }],
                     usage: Default::default(),
+                
+                    reasoning: None,
                 },
             ]),
         });
@@ -2741,6 +2983,8 @@ mod tests {
                 content: Some("ok".into()),
                 tool_calls: vec![],
                 usage: Default::default(),
+            
+                reasoning: None,
             }]),
             captured: Mutex::new(Vec::new()),
         });
@@ -3006,7 +3250,8 @@ mod tests {
         // 预置 5 轮历史（10 条），keep_recent_turns=3 → 保留最近 3 轮（6 条），压缩最旧 4 条。
         let provider: Arc<dyn LlmProvider> = Arc::new(ScriptProvider {
             steps: Mutex::new(vec![
-                C { content: Some("【目标与授权范围】本机系统巡检\n【关键发现】磁盘可用空间充足".into()), tool_calls: vec![], usage: Default::default() },
+                C { content: Some("【目标与授权范围】本机系统巡检\n【关键发现】磁盘可用空间充足".into()), tool_calls: vec![], usage: Default::default(), reasoning: None,
+                                                                                                                           },
             ]),
         });
         let (evt_tx, mut evt_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -3129,7 +3374,8 @@ mod tests {
         let store = Arc::new(ExperienceStore::open_tmp().unwrap());
         store.add("Grafana 默认端口 3000", vec!["grafana".into()]).unwrap();
         let concrete = Arc::new(CaptureProvider {
-            step: Mutex::new(vec![C { content: Some("ok".into()), tool_calls: vec![], usage: Default::default() }]),
+            step: Mutex::new(vec![C { content: Some("ok".into()), tool_calls: vec![], usage: Default::default(), reasoning: None,
+                                                                                                                }]),
             captured: Mutex::new(vec![]),
         });
         let provider: Arc<dyn LlmProvider> = concrete.clone();
@@ -3266,6 +3512,9 @@ mod tests {
         // 业务工具被挡住：schema 与 prompt 清单都不列
         assert_eq!(names(s.visible_schemas()), vec!["util.echo"]);
         assert!(!s.system_prompt("").contains("scan.port"));
+        // 清单必须带用途：只给名字会让模型判断不出"有没有对应工具"
+        let prompt = s.system_prompt("");
+        assert!(prompt.contains("util.echo（回显）"), "工具清单缺用途: {prompt}");
         // 开关翻转（等价于 plan.phase 推进）→ 当场生效，不用重建会话
         allow.store(true, Ordering::Relaxed);
         assert_eq!(names(s.visible_schemas()), vec!["util.echo", "scan.port"]);
@@ -3420,6 +3669,84 @@ mod tests {
         assert!(scope_denial(&scope, &deny, &json!({"url": "https://any.example/x"})).is_none());
         // 反向：空清单仍是 fail-closed，不能被误当成"完全访问"
         assert!(scope_denial(&[], &[], &json!({"target": "10.0.0.5"})).is_some());
+    }
+
+    /// 批次3 回归：取消令牌置位后，turn 立即退出且不写历史、不占轮次。
+    #[tokio::test]
+    async fn cancelled_turn_skips_history_and_rolls_back_turn_no() {
+        let provider: Arc<dyn LlmProvider> = Arc::new(ScriptProvider {
+            steps: Mutex::new(vec![C {
+                content: Some("不应被调用".into()),
+                tool_calls: vec![],
+                usage: Default::default(),
+            
+                reasoning: None,
+            }]),
+        });
+        let mut s = session(Some(provider), Arc::new(allow_all));
+        let token = s.cancel_token();
+        token.store(true, std::sync::atomic::Ordering::Relaxed);
+
+        let t = s.turn("你好").await;
+        assert!(t.cancelled, "应标记为取消而不是失败：reply={:?} ok={}", t.reply, t.ok);
+        assert_eq!(t.reply, "已取消本轮生成。");
+        assert_eq!(s.turn_no(), 0, "取消不占轮次");
+        assert!(s.state_snapshot().history.is_empty(), "取消不写历史");
+
+        // 清掉取消标志后，同一会话可继续正常工作
+        token.store(false, std::sync::atomic::Ordering::Relaxed);
+        let t2 = s.turn("继续").await;
+        assert!(!t2.cancelled);
+        assert!(t2.ok);
+    }
+
+    /// 批次1 回归：不在本轮可见工具面的工具，即使 Registry 里有也不得执行。
+    #[tokio::test]
+    async fn hidden_tool_is_rejected_at_execution_gate() {
+        let mut s = session(None, Arc::new(allow_all));
+        let mut trace = Vec::new();
+        let obs = s.run_tool("ghost.tool", r#"{"host":"127.0.0.1"}"#, &mut trace).await;
+        // ghost.tool 既不在 schemas（本轮可见面）也不在 Registry
+        assert!(obs.contains("不在本轮可见工具面"), "{obs}");
+        assert!(trace.iter().any(|t| t.contains("[FAIL]")), "{trace:?}");
+    }
+
+    /// 批次1 回归：畸形参数必须 fail-closed，不能静默变 `{}` 后执行。
+    #[tokio::test]
+    async fn malformed_arguments_are_rejected() {
+        let mut s = session(None, Arc::new(allow_all));
+        let mut trace = Vec::new();
+        let obs = s.run_tool("util.echo", r#"{"text": "#, &mut trace).await;
+        assert!(obs.contains("不是合法 JSON"), "{obs}");
+    }
+
+    /// 批次1 回归：JSON 合法但缺必填字段时拒绝（schema 校验）。
+    #[tokio::test]
+    async fn missing_required_argument_is_rejected() {
+        let mut s = session(None, Arc::new(allow_all));
+        // 给 util.echo 的 schema 加一个必填字段
+        s.schemas[0].parameters = json!({
+            "type": "object",
+            "required": ["text"],
+            "properties": {"text": {"type": "string"}}
+        });
+        let mut trace = Vec::new();
+        let obs = s.run_tool("util.echo", r#"{}"#, &mut trace).await;
+        assert!(obs.contains("缺少必填参数 `text`"), "{obs}");
+        assert!(obs.contains("\"ok\":false"), "{obs}");
+    }
+
+    /// 批次1 回归：denylist 必须覆盖全 12 个 TARGET_KEYS，不再只查 target/url/host。
+    #[tokio::test]
+    async fn denylist_covers_all_target_keys() {
+        let mut s = session(None, Arc::new(allow_all));
+        s.cfg.denylist = vec!["192.168.1.16".into()];
+        let mut trace = Vec::new();
+        for key in ["ip", "cidr", "subnet", "ip_range", "network", "range", "hosts", "hostname", "domain", "endpoint"] {
+            let args = json!({ key: "192.168.1.16" }).to_string();
+            let obs = s.run_tool("util.echo", &args, &mut trace).await;
+            assert!(obs.contains("命中拒绝清单"), "key={key} 未被 denylist 拦住: {obs}");
+        }
     }
 
     #[tokio::test]

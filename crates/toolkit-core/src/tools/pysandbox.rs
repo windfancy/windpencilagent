@@ -365,9 +365,10 @@ impl PySandboxTool {
 impl Tool for PySandboxTool {
     fn name(&self) -> &str { "sandbox.python" }
     fn description(&self) -> String {
-        "Python 运行沙箱：在当前工作区 scripts/ 目录内执行 .py 脚本（解释器来自随包 python/），\
+        "Python 运行沙箱（最后手段）：仅当没有专用工具、且 os.exec / shell.run 也完不成时使用，\
+不要用它替代已注册能力。在当前工作区 scripts/ 目录内执行 .py 脚本（解释器来自随包 python/），\
 argv 直传、限时、输出截断、审计留痕。script 与 code 二选一：script 为 scripts/ 下相对路径（禁 .. / 绝对路径）；\
-code 为内联源码（自动落盘 scripts/_inline_<hash>.py 后执行）。依赖可先用 sandbox.pip 安装。\
+code 为内联源码（自动落盘 scripts/_inline_<hash>.py 后执行）。\
 风险按内容判定：脚本路径默认免审；内联代码命中破坏性/逃逸模式需人工审批。".into()
     }
     fn input_schema(&self) -> Value {

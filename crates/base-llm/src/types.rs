@@ -141,6 +141,9 @@ pub struct Completion {
     pub content: Option<String>,
     pub tool_calls: Vec<ToolCall>,
     pub usage: CompletionUsage,
+    /// 模型原生推理内容（OpenAI `reasoning_content` / Anthropic `thinking` /
+    /// Gemini `thought`）。只用于展示与审计，不回注历史。
+    pub reasoning: Option<String>,
 }
 
 /// Provider 配置。
@@ -162,6 +165,9 @@ pub struct ProviderConfig {
     /// 重试次数上限（R4-3）：429/5xx/超时/网络错误时的额外重试次数，默认 3。
     #[serde(default = "default_max_retries")]
     pub max_retries: u32,
+    /// OpenAI 兼容端推理强度（low/medium/high）。None = 不下发。
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
 }
 
 fn default_max_retries() -> u32 {
@@ -285,6 +291,9 @@ impl OpenAiCompatibleProvider {
         if let Some(mt) = self.cfg.max_tokens {
             body["max_tokens"] = json!(mt);
         }
+        if let Some(effort) = self.cfg.reasoning_effort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            body["reasoning_effort"] = json!(effort);
+        }
         (body, name_to_orig)
     }
 }
@@ -373,6 +382,13 @@ impl LlmProvider for OpenAiCompatibleProvider {
 
         let message = &v["choices"][0]["message"];
         let content = message["content"].as_str().map(|s| s.to_string());
+        // 原生推理：DeepSeek-R1/Qwen 用 reasoning_content，部分兼容端用 reasoning。
+        let reasoning = message
+            .get("reasoning_content")
+            .or_else(|| message.get("reasoning"))
+            .and_then(Value::as_str)
+            .map(|s| s.to_string())
+            .filter(|s| !s.trim().is_empty());
         let mut tool_calls = Vec::new();
         if let Some(tcs) = message["tool_calls"].as_array() {
             for tc in tcs {
@@ -399,6 +415,7 @@ impl LlmProvider for OpenAiCompatibleProvider {
             content,
             tool_calls,
             usage,
+            reasoning,
         })
     }
 
@@ -503,6 +520,15 @@ fn feed_sse_line(
         return true;
     }
     if let Some(delta) = chunk["choices"][0]["delta"].as_object() {
+        if let Some(r) = delta
+            .get("reasoning_content")
+            .or_else(|| delta.get("reasoning"))
+            .and_then(Value::as_str)
+        {
+            if !r.is_empty() {
+                agg.push_reasoning(r);
+            }
+        }
         if let Some(text) = delta.get("content").and_then(Value::as_str) {
             if !text.is_empty() {
                 agg.push_content(text);
@@ -536,6 +562,7 @@ fn feed_sse_line(
 #[derive(Default)]
 pub struct DeltaAggregator {
     content: String,
+    reasoning: String,
     tools: std::collections::BTreeMap<usize, ToolCall>,
     prompt_tokens: u32,
     completion_tokens: u32,
@@ -544,6 +571,11 @@ pub struct DeltaAggregator {
 impl DeltaAggregator {
     pub fn push_content(&mut self, text: &str) {
         self.content.push_str(text);
+    }
+
+    /// 推理增量只累积，不进 content sink（避免污染最终答复）。
+    pub fn push_reasoning(&mut self, text: &str) {
+        self.reasoning.push_str(text);
     }
 
     pub fn push_tool_delta(
@@ -587,7 +619,8 @@ impl DeltaAggregator {
                 tc
             })
             .collect();
-        if self.content.is_empty() && tool_calls.is_empty() {
+        // 只有推理、没有正文/工具调用的轮次合法（思考模型先出 reasoning）。
+        if self.content.is_empty() && tool_calls.is_empty() && self.reasoning.is_empty() {
             return Err(LlmError::InvalidResponse(
                 "stream finished with empty content and no tool_calls".into(),
             ));
@@ -599,6 +632,7 @@ impl DeltaAggregator {
                 prompt_tokens: self.prompt_tokens,
                 completion_tokens: self.completion_tokens,
             },
+            reasoning: (!self.reasoning.trim().is_empty()).then(|| self.reasoning.clone()),
         })
     }
 }
@@ -796,6 +830,7 @@ mod tests {
             max_tokens: None,
             mode: "chat".into(),
             max_retries: 3,
+            reasoning_effort: None,
         })
         .unwrap();
         assert!(!provider.is_agent_mode());
@@ -808,6 +843,7 @@ mod tests {
             max_tokens: None,
             mode: "agent".into(),
             max_retries: 3,
+            reasoning_effort: None,
         })
         .unwrap();
         assert!(agent.is_agent_mode());
@@ -872,7 +908,50 @@ mod tests {
         assert_eq!(c.usage.completion_tokens, 42);
     }
 
-    /// R4-2：空流（无 content 无 tool_calls）→ InvalidResponse（触发上层降级）。
+    /// 批次3b：推理增量单独累积，不能混进 content；只有推理的流不算空响应。
+    #[test]
+    fn delta_aggregator_keeps_reasoning_separate() {
+        let mut agg = DeltaAggregator::default();
+        agg.push_reasoning("先看端口");
+        agg.push_reasoning("，再判断服务");
+        agg.push_content("结论：22 开放");
+        agg.set_usage(10, 5);
+        let c = agg.finish(HashMap::new()).unwrap();
+        assert_eq!(c.content.as_deref(), Some("结论：22 开放"));
+        assert_eq!(c.reasoning.as_deref(), Some("先看端口，再判断服务"));
+
+        // 只有 reasoning、正文为空：合法（思考模型的第一轮）
+        let mut only = DeltaAggregator::default();
+        only.push_reasoning("思考中");
+        let c2 = only.finish(HashMap::new()).unwrap();
+        assert!(c2.content.is_none());
+        assert_eq!(c2.reasoning.as_deref(), Some("思考中"));
+    }
+
+    /// 批次3b：请求体只在显式配置时带 reasoning_effort。
+    #[test]
+    fn reasoning_effort_is_opt_in() {
+        let mk = |effort: Option<&str>| ProviderConfig {
+            driver: "openai".into(),
+            base_url: "http://x/v1".into(),
+            model: "m".into(),
+            api_key: None,
+            temperature: None,
+            max_tokens: None,
+            mode: "agent".into(),
+            max_retries: 0,
+            reasoning_effort: effort.map(str::to_string),
+        };
+        let p = OpenAiCompatibleProvider::new(mk(None)).unwrap();
+        let (body, _) = p.build_request_body(&[user_message("hi")], &[]);
+        assert!(body.get("reasoning_effort").is_none(), "未配置不应下发");
+
+        let p = OpenAiCompatibleProvider::new(mk(Some("high"))).unwrap();
+        let (body, _) = p.build_request_body(&[user_message("hi")], &[]);
+        assert_eq!(body["reasoning_effort"], "high");
+    }
+
+    /// R4-2：空流（无 content 无 tool_calls 无 reasoning）→ InvalidResponse。
     #[test]
     fn delta_aggregator_empty_stream_is_error() {
         let agg = DeltaAggregator::default();

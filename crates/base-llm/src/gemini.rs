@@ -164,13 +164,17 @@ impl GeminiProvider {
             .unwrap_or_default();
 
         let mut text = String::new();
+        // Gemini 的 thought part 与正文同形，用 `thought: true` 区分。
+        let mut reasoning = String::new();
         let mut tool_calls: Vec<ToolCall> = Vec::new();
         for (i, p) in parts.iter().enumerate() {
             if let Some(t) = p.get("text").and_then(Value::as_str) {
-                if !text.is_empty() {
-                    text.push('\n');
+                let is_thought = p.get("thought").and_then(Value::as_bool).unwrap_or(false);
+                let slot = if is_thought { &mut reasoning } else { &mut text };
+                if !slot.is_empty() {
+                    slot.push('\n');
                 }
-                text.push_str(t);
+                slot.push_str(t);
             }
             if let Some(fc) = p.get("functionCall") {
                 let name = fc.get("name").and_then(Value::as_str).unwrap_or("").to_string();
@@ -198,6 +202,7 @@ impl GeminiProvider {
             content: if text.trim().is_empty() { None } else { Some(text) },
             tool_calls,
             usage,
+            reasoning: if reasoning.trim().is_empty() { None } else { Some(reasoning) },
         })
     }
 }
@@ -300,6 +305,7 @@ mod tests {
             max_tokens: Some(2048),
             mode: "agent".into(),
             max_retries: 0,
+            reasoning_effort: None,
         })
         .unwrap()
     }
@@ -409,6 +415,7 @@ mod tests {
             max_tokens: None,
             mode: "chat".into(),
             max_retries: 0,
+            reasoning_effort: None,
         };
         cfg.mode = "chat".into();
         let pr = GeminiProvider::new(cfg).unwrap();

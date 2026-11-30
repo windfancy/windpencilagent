@@ -673,13 +673,28 @@ impl Tool for WsList {
     }
 }
 
-/// ws.switch：切换活跃空间（下一会话生效）。
-pub struct WsSwitch(pub Arc<WorkspaceRegistry>);
+/// ws.switch：切换活跃空间（落点当轮生效，安全档位需重新装配）。
+///
+/// `session_auto_approve` 是**建会话时**的审批短路状态。若目标空间的安全档位
+/// （auto_approve / unrestricted）与之不同，会话里的钩子、审批模式、写权限
+/// 都还是旧空间的值——跨档切换会造成 fail-open。这里直接拒绝并引导走 GUI
+/// 的「切换空间」（那条路径会 reload_tree 重建安全态）。
+pub struct WsSwitch {
+    pub registry: Arc<WorkspaceRegistry>,
+    pub session_auto_approve: bool,
+}
+
+impl WsSwitch {
+    pub fn new(registry: Arc<WorkspaceRegistry>, session_auto_approve: bool) -> Self {
+        Self { registry, session_auto_approve }
+    }
+}
 #[async_trait]
 impl Tool for WsSwitch {
     fn name(&self) -> &str { "ws.switch" }
     fn description(&self) -> String {
-        "切换活跃工作空间：脚本/数据落点当轮即切到新空间；ScopeGuard、LLM profile 与技能集在下一次会话装配生效。".into()
+        "切换活跃工作空间：脚本/数据落点当轮即切到新空间；ScopeGuard、LLM profile 与技能集在下一次会话装配生效。\
+不同安全档位（自动批准 / 完全访问）的空间不能在本会话内切换——须在 GUI 里切空间以重建安全态。".into()
     }
     fn input_schema(&self) -> Value {
         json!({"type":"object","required":["name"],"properties":{"name":{"type":"string"}}})
@@ -688,8 +703,23 @@ impl Tool for WsSwitch {
     async fn call(&self, _ctx: &ExecutionContext, args: Value) -> ToolResult {
         let start = Instant::now();
         let name = args.get("name").and_then(Value::as_str).unwrap_or("");
-        let reg = self.0.clone();
+        let reg = self.registry.clone();
         let name2 = name.to_string();
+        // 跨安全档位拒绝：目标空间的 auto_approve 与本会话不同时，
+        // 会话级审批模式/约束钩子仍是旧值，放行会造成 fail-open。
+        if let Some(target) = reg.get(name) {
+            let target_auto = target.auto_approve();
+            if target_auto != self.session_auto_approve {
+                return ToolResult::error(
+                    format!(
+                        "空间 `{name}` 的安全档位（自动批准={target_auto}）与本会话（{}）不同：\
+不能在同一会话内切换。请在 GUI 的「空间」页切换以重建安全态。",
+                        self.session_auto_approve
+                    ),
+                    start.elapsed().as_millis() as u64,
+                );
+            }
+        }
         match reg.switch(name) {
             Ok(w) => {
                 let mut v = ws_json(&w, name);
@@ -783,26 +813,21 @@ pub struct WsRecord(pub Arc<WorkspaceRegistry>);
 impl Tool for WsRecord {
     fn name(&self) -> &str { "ws.record" }
     fn description(&self) -> String {
-        "记录本轮会话 token 用量到活跃工作空间（prompt/completion tokens 与耗时 ms）。".into()
+        // 用量由引擎每轮自动记账（含每次工具轮回），模型自报 token 只会重复计数：
+        // 这里退化为「查询当前空间用量」，不再接受写入。
+        "查询当前空间累计用量（引擎已自动记账，无需也不接受模型自报 token）。".into()
     }
     fn input_schema(&self) -> Value {
-        json!({"type":"object","required":["prompt_tokens","completion_tokens"],"properties":{
-            "prompt_tokens":{"type":"number"},"completion_tokens":{"type":"number"},
-            "elapsed_ms":{"type":"number"}
-        }})
+        json!({"type":"object","properties":{}})
     }
     fn risk(&self) -> RiskLevel { RiskLevel::Low }
-    async fn call(&self, _ctx: &ExecutionContext, args: Value) -> ToolResult {
+    async fn call(&self, _ctx: &ExecutionContext, _args: Value) -> ToolResult {
         let start = Instant::now();
-        let p = args.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0);
-        let c = args.get("completion_tokens").and_then(Value::as_u64).unwrap_or(0);
-        let ms = args.get("elapsed_ms").and_then(Value::as_u64).unwrap_or(0);
         let reg = self.0.clone();
-        reg.record_usage(p, c, ms);
         let active = reg.active_name().unwrap_or_default();
         let u = reg.usage(&active);
         ToolResult::json(
-            format!("用量已记录（活跃空间 {}，累计 {} tok，{:.1} tok/s）", active, u.completion_tokens, u.tok_per_sec()),
+            format!("活跃空间 {} 累计 {} tok（{:.1} tok/s；引擎自动记账，未重复写入）", active, u.completion_tokens, u.tok_per_sec()),
             json!({"active": active, "usage": {
                 "sessions": u.sessions, "prompt_tokens": u.prompt_tokens,
                 "completion_tokens": u.completion_tokens, "tok_per_sec": u.tok_per_sec(),
@@ -1091,7 +1116,7 @@ mod tests {
         let names: Vec<String> = [
             WsCreate(reg.clone()).name().to_string(),
             WsList(reg.clone()).name().to_string(),
-            WsSwitch(reg.clone()).name().to_string(),
+            WsSwitch::new(reg.clone(), false).name().to_string(),
             WsRemove(reg.clone()).name().to_string(),
             WsInfo(reg.clone()).name().to_string(),
             WsRecord(reg.clone()).name().to_string(),
@@ -1101,6 +1126,56 @@ mod tests {
         .to_vec();
         assert_eq!(names, vec!["ws.create", "ws.list", "ws.switch", "ws.remove", "ws.info", "ws.record",
             "ws.memory.append", "ws.memory.read"]);
+    }
+
+    /// 批次1 回归：模型 ws.switch 不得跨安全档切换（审批态/钩子仍是旧会话的值）。
+    #[tokio::test]
+    async fn ws_switch_rejects_crossing_security_tier() {
+        let root = tmp_root("ws_switch_tier");
+        let reg = Arc::new(WorkspaceRegistry::open(&root).unwrap());
+        reg.create(Workspace {
+            name: "normal".into(),
+            ..Default::default()
+        }).unwrap();
+        reg.create(Workspace {
+            name: "full".into(),
+            unrestricted: true,
+            ..Default::default()
+        }).unwrap();
+
+        // 会话档位是"普通" ⇒ 切到完全访问空间必须拒绝
+        let tool = WsSwitch::new(reg.clone(), false);
+        let r = tool.call(
+            &kern_core::model::ExecutionContext {
+                session_id: kern_core::model::SessionId::new(),
+                agent_id: kern_core::model::AgentId::new("t"),
+                task_id: kern_core::model::TaskId::new("t"),
+                target: String::new(),
+                risk: kern_core::model::RiskLevel::Low,
+                approved: true,
+                scope: Vec::new(),
+                workspace: kern_core::model::WorkspaceBinding::Inherit,
+            },
+            json!({"name": "full"}),
+        ).await;
+        assert!(!r.ok, "跨安全档切换必须失败");
+        assert!(r.summary.contains("安全档位"), "{}", r.summary);
+
+        // 同档切换正常
+        let r2 = tool.call(
+            &kern_core::model::ExecutionContext {
+                session_id: kern_core::model::SessionId::new(),
+                agent_id: kern_core::model::AgentId::new("t"),
+                task_id: kern_core::model::TaskId::new("t"),
+                target: String::new(),
+                risk: kern_core::model::RiskLevel::Low,
+                approved: true,
+                scope: Vec::new(),
+                workspace: kern_core::model::WorkspaceBinding::Inherit,
+            },
+            json!({"name": "normal"}),
+        ).await;
+        assert!(r2.ok, "同档切换应成功: {}", r2.summary);
     }
 
     #[test]

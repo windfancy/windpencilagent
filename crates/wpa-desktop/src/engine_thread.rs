@@ -164,6 +164,8 @@ pub enum Cmd {
     DomainKbSave(String),
     /// #13.1/#16 路径浏览：把选到的路径写入配置字段（key, path）
     SetFieldPath { key: String, path: String },
+    /// 复位某组下所有插件的熔断（组管理页「重试」）；复位后重载工具面。
+    ResetGroupBreakers(String),
 
     Refresh,
     Shutdown,
@@ -174,6 +176,8 @@ pub struct UiHandle {
     pub tx: Sender<Cmd>,
     /// 审批裁决通道（引擎侧阻塞等待）
     pub approval: Arc<Mutex<Option<Sender<bool>>>>,
+    /// 取消令牌：UI 直接置位即可中断正在跑的 turn，不经过命令队列。
+    pub cancel: agent_core::CancelToken,
     /// 引擎线程句柄：窗口关闭后 join，确保配置与索引落盘再退出。
     join: Option<std::thread::JoinHandle<()>>,
 }
@@ -209,10 +213,14 @@ pub fn spawn(cfg_path: PathBuf, window: slint::Weak<AppWindow>) -> UiHandle {
     let (tx, rx) = mpsc::channel();
     let approval = Arc::new(Mutex::new(None));
     let approval_thread = approval.clone();
+    // 取消令牌：UI 线程点「停止」时直接 store(true)，不必等被 block_on 占住的命令队列。
+    let cancel: agent_core::CancelToken =
+        Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancel_engine = cancel.clone();
     let join = std::thread::Builder::new()
         .name("wpa-engine".into())
         .spawn(move || {
-            if let Err(e) = run_engine(cfg_path, window, rx, approval_thread) {
+            if let Err(e) = run_engine(cfg_path, window, rx, approval_thread, cancel_engine) {
                 tracing::error!("引擎线程退出：{e}");
             }
         })
@@ -220,6 +228,7 @@ pub fn spawn(cfg_path: PathBuf, window: slint::Weak<AppWindow>) -> UiHandle {
     UiHandle {
         tx,
         approval,
+        cancel,
         join: Some(join),
     }
 }
@@ -290,6 +299,31 @@ fn push_trace(
     });
 }
 
+/// 把最终答复落到流式气泡上：有流式下标就替换，没有就追加一条。
+fn finish_stream_msg(window: &slint::Weak<AppWindow>, ui: &UiData, role: &str, text: String) {
+    let idx = ui.stream_idx.lock().map(|mut g| g.take()).unwrap_or(None);
+    let Some(i) = idx else {
+        push_msg(window, &ui.messages, role, text);
+        return;
+    };
+    let data = {
+        let mut v = match ui.messages.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if i < v.len() {
+            v[i].role = role.into();
+            v[i].text = text.into();
+        } else {
+            v.push(ChatMsg { role: role.into(), text: text.into() });
+        }
+        v.clone()
+    };
+    ui_set(window, move |app| {
+        app.set_messages(ModelRc::new(VecModel::from(data)));
+    });
+}
+
 fn push_msg(
     window: &slint::Weak<AppWindow>,
     buf: &Arc<Mutex<Vec<ChatMsg>>>,
@@ -320,6 +354,10 @@ fn push_msg(
 struct UiData {
     messages: Arc<Mutex<Vec<ChatMsg>>>,
     traces: Arc<Mutex<Vec<TraceRow>>>,
+    /// 流式生成中的消息下标（None = 当前没有正在追加的回复）。
+    stream_idx: Arc<Mutex<Option<usize>>>,
+    /// 流式刷新节流：Slint 全量替换 model，逐 token 刷会卡。
+    stream_last: Arc<Mutex<std::time::Instant>>,
 }
 
 impl UiData {
@@ -327,6 +365,8 @@ impl UiData {
         Self {
             messages: Arc::new(Mutex::new(Vec::new())),
             traces: Arc::new(Mutex::new(Vec::new())),
+            stream_idx: Arc::new(Mutex::new(None)),
+            stream_last: Arc::new(Mutex::new(std::time::Instant::now())),
         }
     }
 }
@@ -1055,6 +1095,8 @@ struct Engine {
     /// 本进程累计用量（状态条展示；空间级持久记账另有 record_usage）
     tokens_in: u64,
     tokens_out: u64,
+    /// 取消令牌：UI 线程与引擎线程共享同一份，点「停止」直接置位。
+    cancel: agent_core::CancelToken,
 }
 
 /// 毫秒时间戳 → 本地时间字符串（会话列表用）。
@@ -1089,6 +1131,7 @@ fn run_engine(
     window: slint::Weak<AppWindow>,
     rx: Receiver<Cmd>,
     approval: Arc<Mutex<Option<Sender<bool>>>>,
+    cancel: agent_core::CancelToken,
 ) -> anyhow::Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -1134,6 +1177,7 @@ fn run_engine(
         info: None,
         ui: UiData::new(),
         approval,
+        cancel,
     };
 
     apply_snapshot(&engine.base, &window);
@@ -1180,6 +1224,8 @@ impl Engine {
         // 3) 新会话 + 刷新界面
         self.ensure_session();
         apply_snapshot(&self.base, &self.window);
+        // 新装配的上下文窗口可能不同（换模型/换空间）：占比按新会话重算。
+        self.refresh_stats_ui(0);
         toast(&self.window, format!("已重新装配：{} 个工具", self.base.snapshot().tool_count));
         true
     }
@@ -1250,6 +1296,10 @@ impl Engine {
         let window = self.window.clone();
         let ev_window = window.clone();
         let ev_buf = self.ui.traces.clone();
+        // 流式上屏：把 AssistantDelta 追加进最后一条 assistant 气泡（50ms 节流）
+        let ev_msgs = self.ui.messages.clone();
+        let ev_stream_idx = self.ui.stream_idx.clone();
+        let ev_stream_last = self.ui.stream_last.clone();
         // 任务库句柄：事件回调里按 `task.todo` 完成事件刷新看板（见下方 ToolFinished）
         let ev_tasks = self.base.tasks.clone();
         let events: agent_core::ChatEventCallback = Arc::new(move |ev: ChatEvent| {
@@ -1261,7 +1311,38 @@ impl Engine {
                     ("↻", s.clone(), s, "run")
                 }
                 ChatEvent::AssistantNote { text, .. } => ("…", clip(&text, 120), text, "run"),
-                ChatEvent::AssistantDelta { .. } => return,
+                // 原生推理单独一行，用不同图标，避免与工具轨迹混淆
+                ChatEvent::Reasoning { text, .. } => ("◆", clip(&text, 120), text, "think"),
+                ChatEvent::AssistantDelta { delta, .. } => {
+                    // 节流：Slint 每次 set_messages 都是全量替换，逐 token 刷会明显卡顿。
+                    {
+                        let mut last = ev_stream_last.lock().unwrap();
+                        if last.elapsed() < std::time::Duration::from_millis(50) {
+                            return;
+                        }
+                        *last = std::time::Instant::now();
+                    }
+                    let data = {
+                        let mut v = ev_msgs.lock().unwrap();
+                        let idx = match *ev_stream_idx.lock().unwrap() {
+                            Some(i) if i < v.len() => i,
+                            _ => {
+                                // 本轮第一片：新建一条 assistant 气泡，后续 delta 追加上去
+                                v.push(ChatMsg { role: "assistant".into(), text: "".into() });
+                                let i = v.len() - 1;
+                                *ev_stream_idx.lock().unwrap() = Some(i);
+                                i
+                            }
+                        };
+                        v[idx].text = format!("{}{}", v[idx].text, delta).into();
+                        v.clone()
+                    };
+                    let w = ev_window.clone();
+                    ui_set(&w, move |app| {
+                        app.set_messages(ModelRc::new(VecModel::from(data)));
+                    });
+                    return;
+                }
                 ChatEvent::ToolStarted { tool, args_summary } => (
                     "→",
                     format!("{tool} {}", clip(&args_summary, 90)),
@@ -1308,12 +1389,20 @@ impl Engine {
                     let s = format!("抽取经验 {count} 条");
                     ("✦", s.clone(), s, "detail")
                 }
+                ChatEvent::Cancelled => {
+                    let s = "已取消本轮生成".to_string();
+                    ("■", s.clone(), s, "err")
+                }
             };
             push_trace(&ev_window, &ev_buf, icon, title, full, status);
         });
 
         // 审批回调：同步阻塞等 UI 裁决
         let ap_slot = self.approval.clone();
+        // 并行工具（buffered(8)）可能同时触发多个审批：原来的单 slot 会被后到者
+        // 覆盖，先到者只能等 300s 超时（fail-closed 但状态错乱、用户看到的是别人的请求）。
+        // 用串行门把「写 slot → 弹卡片 → 等裁决」串成一条，UI 一次只处理一个请求。
+        let ap_gate: Arc<std::sync::Mutex<()>> = Arc::new(std::sync::Mutex::new(()));
         let ap_window = window.clone();
         // 空间级审批覆盖（#14）：完全访问空间或全局自动批准 → 直接放行
         let auto = self
@@ -1324,10 +1413,26 @@ impl Engine {
             .unwrap_or(false)
             || self.cfg.run.auto_approve;
         let timeout = self.cfg.run.approval_timeout_secs.unwrap_or(300);
+        let ap_cancel = self.cancel.clone();
         let approval: agent_core::ApprovalCallback =
             Arc::new(move |tool: &str, risk: RiskLevel, args: &str| -> bool {
                 if auto {
                     return true;
+                }
+                // 已取消：不再弹审批卡片，直接按拒绝处理
+                if ap_cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    return false;
+                }
+                // 串行化审批请求；锁中毒时按 fail-closed 拒绝，不带着错乱状态执行。
+                let _gate = match ap_gate.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                // 上一次审批的 Sender 若还在（UI 未取走），先作废，避免误裁决本请求。
+                if let Ok(mut slot) = ap_slot.lock() {
+                    if let Some(old) = slot.take() {
+                        let _ = old.send(false);
+                    }
                 }
                 let (tx, rx) = mpsc::channel::<bool>();
                 if let Ok(mut slot) = ap_slot.lock() {
@@ -1345,7 +1450,22 @@ impl Engine {
                         app.set_approval_open(true);
                     }
                 });
-                let allow = rx.recv_timeout(Duration::from_secs(timeout)).unwrap_or(false);
+                // 分段等待：每 200ms 看一眼取消标志，用户点「停止」时立即结束审批等待
+                // （原来一次 recv_timeout(timeout) 会阻塞到 300s，停止按钮点了没反应）。
+                let deadline = std::time::Instant::now() + Duration::from_secs(timeout);
+                let allow = loop {
+                    match rx.recv_timeout(Duration::from_millis(200)) {
+                        Ok(v) => break v,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            if ap_cancel.load(std::sync::atomic::Ordering::Relaxed)
+                                || std::time::Instant::now() >= deadline
+                            {
+                                break false;
+                            }
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break false,
+                    }
+                };
                 let w = ap_window.clone();
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(app) = w.upgrade() {
@@ -1379,6 +1499,8 @@ impl Engine {
             .unwrap_or_default();
         let profile = self.cfg.llm.active.clone().unwrap_or_default();
         session.set_persist_identity(space, profile);
+        // 注入共享取消令牌：每次重建会话都要重新注入（会话自带的令牌是新的）
+        session.set_cancel_token(self.cancel.clone());
         self.session = Some(session);
         self.info = Some(info);
     }
@@ -1400,6 +1522,8 @@ impl Engine {
         if let Some(s) = self.session.as_mut() {
             s.restore_full(snap, turn);
         }
+        // 换模型/配置后窗口可能变了：立即按新窗口重算占比，别等下一轮。
+        self.refresh_stats_ui(0);
     }
 
     fn handle(&mut self, cmd: Cmd) {
@@ -1421,6 +1545,10 @@ impl Engine {
                 if let Some(info) = self.info.clone() {
                     self.apply_info(&info);
                 }
+                // 新会话：用量归零，上下文占用重算（否则残留上一会话的百分比）
+                self.tokens_in = 0;
+                self.tokens_out = 0;
+                self.refresh_stats_ui(0);
                 toast(&self.window, "已新建会话");
             }
             Cmd::SwitchSpace(name) => {
@@ -1482,6 +1610,8 @@ impl Engine {
                         if let Some(info) = self.info.clone() {
                             self.apply_info(&info);
                         }
+                        // 换模型 → 新 context_window：立即按新窗口重算占比
+                        self.refresh_stats_ui(0);
                         toast(&self.window, format!("已启用模型档案 {name} · {}", cs.describe()));
                     }
                     Err(e) => {
@@ -1557,6 +1687,11 @@ impl Engine {
                     .iter()
                     .find(|p| p.name == name)
                     .cloned();
+                // 对话框没有 max_tokens 输入项：保存时必须沿用原值，
+                // 否则用配置字段设过的上限会被一次「保存」静默抹成 None。
+                let keep_max_tokens = existing.as_ref().and_then(|p| p.max_tokens);
+                // 同理：对话框没有推理强度输入项，保存时沿用原值，不能静默抹掉
+                let keep_reasoning_effort = existing.as_ref().and_then(|p| p.reasoning_effort.clone());
                 let profile = base_llm::LlmProfile {
                     name: name.clone(),
                     driver: if driver.trim().is_empty() {
@@ -1572,7 +1707,7 @@ impl Engine {
                         Some(api_key.trim().to_string())
                     },
                     temperature: None,
-                    max_tokens: None,
+                    max_tokens: keep_max_tokens,
                     enabled,
                     mode: "agent".to_string(),
                     context_window: Some(ctx_n),
@@ -1580,6 +1715,7 @@ impl Engine {
                     supports_vision: Some(vision),
                     cost_per_1k_in: None,
                     cost_per_1k_out: None,
+                    reasoning_effort: keep_reasoning_effort,
                 };
                 match self
                     .cfg
@@ -2842,6 +2978,10 @@ impl Engine {
                     s.set_persist_id(Some(id.clone()));
                     s.set_persist_identity(rec.workspace.clone(), rec.profile.clone());
                 }
+                // 恢复该会话自己的累计用量：否则 UI 显示的是上一个会话的 ↑/↓，
+                // 打开旧会话后数字对不上落盘记录。
+                self.tokens_in = rec.prompt_tokens;
+                self.tokens_out = rec.completion_tokens;
 
                 // 重建 UI 消息列表：按展示行还原 user/assistant（轨迹/轮次分隔不进气泡）
                 {
@@ -2867,6 +3007,8 @@ impl Engine {
                 if let Some(info) = self.info.clone() {
                     self.apply_info(&info);
                 }
+                // 上下文占用按新会话历史重算（窗口/比例/↑↓ 一次刷新）
+                self.refresh_stats_ui(0);
                 toast(&self.window, format!("已打开会话「{label}」（{} 轮），当前对话已切换", turns));
             }
             Cmd::SessionRecall(id) => {
@@ -3055,6 +3197,19 @@ impl Engine {
                 self.handle(Cmd::SetField { key, value: path });
             }
 
+            Cmd::ResetGroupBreakers(group) => {
+                let n = self.base.reset_group_breakers(&group);
+                if n == 0 {
+                    toast(&self.window, format!("组 {group} 下没有处于熔断状态的插件"));
+                } else {
+                    // 熔断状态变回可用后必须重新装配：当前会话的工具面是构建时快照。
+                    self.reload_tree();
+                    toast(
+                        &self.window,
+                        format!("已复位 {n} 个插件并重载工具面，可直接重试"),
+                    );
+                }
+            }
             Cmd::Refresh => {
                 apply_snapshot(&self.base, &self.window);
                 toast(&self.window, "已刷新");
@@ -3068,12 +3223,18 @@ impl Engine {
         if text.is_empty() {
             return;
         }
+        // 新的一轮开始：清掉上一轮遗留的取消标志（用户点停止后没重开应用也能继续用）
+        self.cancel.store(false, std::sync::atomic::Ordering::Relaxed);
         self.ensure_session();
         let Some(session) = self.session.as_mut() else {
             toast(&self.window, "会话未就绪");
             return;
         };
 
+        // 上一轮若异常退出，流式下标可能残留；新一轮从干净状态开始。
+        if let Ok(mut g) = self.ui.stream_idx.lock() {
+            *g = None;
+        }
         push_msg(&self.window, &self.ui.messages, "user", text.clone());
         set_busy(&self.window, true);
         push_trace(
@@ -3096,12 +3257,17 @@ impl Engine {
         } else {
             turn.reply.clone()
         };
-        push_msg(
+        // 流式过程中已经建了一条 assistant 气泡：用它承载最终答复（替换而非再追加一条），
+        // 没收到 delta（非流式 provider）则照常追加。
+        finish_stream_msg(
             &self.window,
-            &self.ui.messages,
+            &self.ui,
             if turn.ok { "assistant" } else { "system" },
             reply.clone(),
         );
+        if turn.cancelled {
+            toast(&self.window, "已停止生成");
+        }
 
         // 用量记账（空间级）
         self.base
@@ -3109,10 +3275,23 @@ impl Engine {
             .record_usage(turn.prompt_tokens, turn.completion_tokens, elapsed);
 
         // 用量累计（本轮 + 历史）
-        self.tokens_in += turn.prompt_tokens;
-        self.tokens_out += turn.completion_tokens;
-        // 上下文占用：用会话自己的历史估算，**不是** 本轮的 prompt_tokens。
-        // 一轮里 N 次工具调用会把 prompt_tokens 累加 N 次，拿它算占比能显示到 200%+。
+        self.tokens_in = self.tokens_in.saturating_add(turn.prompt_tokens);
+        self.tokens_out = self.tokens_out.saturating_add(turn.completion_tokens);
+        self.refresh_stats_ui(elapsed);
+
+        apply_snapshot(&self.base, &self.window);
+    }
+
+    /// 统一刷新上下文占用与 token 显示。
+    ///
+    /// 口径（两套，不要混）：
+    /// - **上下文占用** = 会话历史估算 / context_window，用于进度条，避免把
+    ///   「一轮 N 次工具调用」的 prompt_tokens 累加算成 200%；
+    /// - **↑/↓** = 本进程内累计请求量（含每次工具轮回的 prompt），是"花费"不是"占用"。
+    ///
+    /// 新会话 / 打开会话 / 换模型 / 切空间后都必须调用，否则进度条会拿旧窗口的
+    /// 比例继续显示，直到下一轮对话才纠正。
+    fn refresh_stats_ui(&self, elapsed_ms: u64) {
         let ctx = self
             .info
             .as_ref()
@@ -3124,17 +3303,19 @@ impl Engine {
             .map(|s| s.context_tokens())
             .unwrap_or(0);
         let ratio = (used as f32 / ctx as f32).clamp(0.0, 1.0);
-        let (tin, tout) = (self.tokens_in, self.tokens_out);
+        let tin = self.tokens_in.min(i32::MAX as u64) as i32;
+        let tout = self.tokens_out.min(i32::MAX as u64) as i32;
         ui_set(&self.window, move |app| {
             app.set_ctx_ratio(ratio);
             app.set_ctx_used(used as i32);
             app.set_ctx_pct(ratio);
-            app.set_tokens_in(tin as i32);
-            app.set_tokens_out(tout as i32);
-            app.set_status_line(format!("最近一轮：{used} tok 上下文 · {elapsed} ms").into());
+            app.set_tokens_in(tin);
+            app.set_tokens_out(tout);
+            app.set_status_line(
+                format!("上下文 {used} tok（估算）· 累计 ↑{tin} ↓{tout} · 最近一轮 {elapsed_ms} ms")
+                    .into(),
+            );
         });
-
-        apply_snapshot(&self.base, &self.window);
     }
 }
 

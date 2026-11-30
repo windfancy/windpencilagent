@@ -26,6 +26,115 @@ type ShutdownFn = unsafe extern "C" fn();
 
 /// 连续失败多少次后熔断。
 pub const BREAKER_THRESHOLD: u32 = 3;
+/// 首次熔断冷却；之后每熔断一次翻倍，封顶 10 分钟。
+const BREAKER_BASE_COOLDOWN_MS: u64 = 60_000;
+const BREAKER_MAX_COOLDOWN_MS: u64 = 10 * 60_000;
+
+/// 熔断状态机（与 FFI 解耦，便于单测）。
+///
+/// 三态：Closed → 连续失败 3 次 → Open（冷却）→ 到期 HalfOpen（单探测）
+/// → 成功回 Closed / 失败回 Open 且冷却翻倍。
+#[derive(Debug, Default)]
+pub struct Breaker {
+    failures: AtomicU32,
+    disabled: AtomicBool,
+    /// 冷却截止（毫秒时间戳）；0 = 未熔断。
+    until_ms: AtomicU64,
+    /// 半开探测互斥：只放一个调用进来试探。
+    probing: AtomicBool,
+    /// 连续熔断次数（退避档位）。
+    trips: AtomicU32,
+}
+
+/// `try_enter` 的判定结果。
+#[derive(Debug, PartialEq)]
+pub enum Enter {
+    /// 正常放行（未熔断）
+    Normal,
+    /// 冷却到期，放行一次探测（调用方必须回报成功/失败）
+    Probe,
+    /// 仍在冷却，附剩余毫秒
+    Cooling(u64),
+    /// 另一次探测正在进行
+    Probing,
+}
+
+/// 第 `trips` 次熔断的冷却时长：60s → 120s → 240s → 480s → 600s 封顶。
+pub fn cooldown_for(trips: u32) -> u64 {
+    let shift = trips.saturating_sub(1).min(4);
+    (BREAKER_BASE_COOLDOWN_MS << shift).min(BREAKER_MAX_COOLDOWN_MS)
+}
+
+impl Breaker {
+    pub fn failures(&self) -> u32 {
+        self.failures.load(Ordering::Relaxed)
+    }
+
+    pub fn is_disabled(&self) -> bool {
+        self.disabled.load(Ordering::Relaxed)
+    }
+
+    /// 是否可尝试调用：未熔断，或冷却已到期（半开）。
+    pub fn is_available(&self, now: u64) -> bool {
+        !self.is_disabled() || now >= self.until_ms.load(Ordering::Relaxed)
+    }
+
+    /// 冷却剩余毫秒（0 = 未熔断或已到期）。
+    pub fn remaining_ms(&self, now: u64) -> u64 {
+        if !self.is_disabled() {
+            return 0;
+        }
+        self.until_ms.load(Ordering::Relaxed).saturating_sub(now)
+    }
+
+    /// 尝试进入一次调用。`Probe` 时必须最终调用 `on_success` 或 `on_failure`。
+    pub fn try_enter(&self, now: u64) -> Enter {
+        if !self.is_disabled() {
+            return Enter::Normal;
+        }
+        let remain = self.remaining_ms(now);
+        if remain > 0 {
+            return Enter::Cooling(remain);
+        }
+        if self.probing.swap(true, Ordering::AcqRel) {
+            return Enter::Probing;
+        }
+        Enter::Probe
+    }
+
+    /// 成功：完全复位（含半开探测结束）。
+    pub fn on_success(&self) {
+        self.failures.store(0, Ordering::Relaxed);
+        self.disabled.store(false, Ordering::Relaxed);
+        self.until_ms.store(0, Ordering::Relaxed);
+        self.probing.store(false, Ordering::Relaxed);
+        self.trips.store(0, Ordering::Relaxed);
+    }
+
+    /// 失败：达到阈值则熔断（冷却按熔断次数退避）。返回本次是否新熔断及冷却时长。
+    pub fn on_failure(&self, now: u64) -> Option<u64> {
+        let n = self.failures.fetch_add(1, Ordering::Relaxed) + 1;
+        if n < BREAKER_THRESHOLD {
+            return None;
+        }
+        let t = self.trips.fetch_add(1, Ordering::Relaxed) + 1;
+        let cooldown = cooldown_for(t);
+        self.until_ms
+            .store(now.saturating_add(cooldown), Ordering::Relaxed);
+        self.disabled.store(true, Ordering::Relaxed);
+        self.probing.store(false, Ordering::Relaxed);
+        Some(cooldown)
+    }
+
+    /// 手动复位。
+    pub fn reset(&self) {
+        self.failures.store(0, Ordering::Relaxed);
+        self.disabled.store(false, Ordering::Relaxed);
+        self.until_ms.store(0, Ordering::Relaxed);
+        self.probing.store(false, Ordering::Relaxed);
+        self.trips.store(0, Ordering::Relaxed);
+    }
+}
 
 /// 一个已加载的插件实例。
 pub struct LoadedPlugin {
@@ -37,9 +146,8 @@ pub struct LoadedPlugin {
     free: FreeFn,
     shutdown: ShutdownFn,
     pub calls: AtomicU64,
-    pub failures: AtomicU32,
-    /// 熔断：为真时拒绝执行（实例保留，不卸载）。
-    pub disabled: AtomicBool,
+    /// 熔断状态机（失败计数/冷却/半开探测/退避档位）
+    pub breaker: Breaker,
     pub last_used_ms: AtomicU64,
     /// 最近一次错误原因（UI 展示"为什么被熔断"）。
     pub last_error: Mutex<String>,
@@ -51,7 +159,7 @@ impl std::fmt::Debug for LoadedPlugin {
             .field("id", &self.manifest.id)
             .field("path", &self.path)
             .field("calls", &self.calls.load(Ordering::Relaxed))
-            .field("disabled", &self.disabled.load(Ordering::Relaxed))
+            .field("disabled", &self.is_disabled())
             .finish()
     }
 }
@@ -62,7 +170,20 @@ impl LoadedPlugin {
     }
 
     pub fn is_disabled(&self) -> bool {
-        self.disabled.load(Ordering::Relaxed)
+        self.breaker.is_disabled()
+    }
+
+    /// 是否可尝试调用：未熔断，或冷却已到期（半开）。
+    ///
+    /// 装配期用它替代 `is_disabled`：冷却到期后重新装配，工具能自己回来，
+    /// 不必重启进程。
+    pub fn is_available(&self) -> bool {
+        self.breaker.is_available(now_ms())
+    }
+
+    /// 冷却剩余毫秒（0 = 未熔断或已到期）。
+    pub fn cooldown_remaining_ms(&self) -> u64 {
+        self.breaker.remaining_ms(now_ms())
     }
 
     /// 同步调用（宿主侧须放在阻塞线程池里）。
@@ -70,13 +191,19 @@ impl LoadedPlugin {
     /// 返回值约定：插件返回 `{"ok":true,"summary":..,"detail":..}` 或 `{"ok":false,"error":..}`。
     /// 这里**不吞错误**：`ok:false` 也当 Err 返回，让上层统一记失败计数。
     pub fn invoke(&self, args_json: &str) -> Result<Value, String> {
-        if self.is_disabled() {
-            return Err(format!(
-                "插件 `{}` 已熔断（连续失败 {} 次）：{}",
-                self.id(),
-                self.failures.load(Ordering::Relaxed),
-                self.last_error.lock().map(|s| s.clone()).unwrap_or_default()
-            ));
+        match self.breaker.try_enter(now_ms()) {
+            Enter::Normal | Enter::Probe => {}
+            Enter::Cooling(remain) => {
+                return Err(format!(
+                    "插件 `{}` 熔断冷却中（还需 {} 秒，冷却结束后会自动探测恢复）：{}",
+                    self.id(),
+                    remain.div_ceil(1000),
+                    self.last_error.lock().map(|s| s.clone()).unwrap_or_default()
+                ));
+            }
+            Enter::Probing => {
+                return Err(format!("插件 `{}` 正在探测恢复中，请稍后重试", self.id()));
+            }
         }
         let c = CString::new(args_json).map_err(|_| "参数含 NUL 字节".to_string())?;
         // SAFETY: 函数指针来自本 dll 的导出表，dll 由 `lib` 保活。
@@ -107,25 +234,33 @@ impl LoadedPlugin {
             self.record_failure(&msg);
             return Err(msg);
         }
-        // 成功即清零失败计数（间歇性错误不该累计成熔断）
-        self.failures.store(0, Ordering::Relaxed);
+        // 成功即完全复位：失败计数、熔断态、半开探测、退避档位一起清。
+        // 间歇性错误不该累计成熔断；半开探测成功也必须回 Closed。
+        self.breaker.on_success();
         Ok(v)
     }
 
     pub fn record_failure(&self, reason: &str) {
-        let n = self.failures.fetch_add(1, Ordering::Relaxed) + 1;
         if let Ok(mut s) = self.last_error.lock() {
             *s = reason.to_string();
         }
-        if n >= BREAKER_THRESHOLD && !self.disabled.swap(true, Ordering::Relaxed) {
-            tracing::warn!(plugin = self.id(), failures = n, reason, "插件连续失败，已熔断");
+        if let Some(cooldown) = self.breaker.on_failure(now_ms()) {
+            tracing::warn!(
+                plugin = self.id(),
+                failures = self.breaker.failures(),
+                cooldown_ms = cooldown,
+                reason,
+                "插件连续失败，已熔断（到期后半开探测）"
+            );
         }
     }
 
-    /// 手动恢复（UI「重试用」）。
+    /// 手动恢复（UI「重试」按钮 / 用户显式复位）。
     pub fn reset_breaker(&self) {
-        self.failures.store(0, Ordering::Relaxed);
-        self.disabled.store(false, Ordering::Relaxed);
+        self.breaker.reset();
+        if let Ok(mut s) = self.last_error.lock() {
+            s.clear();
+        }
     }
 
     pub fn touch(&self, now_ms: u64) {
@@ -211,8 +346,7 @@ pub fn open(path: &Path, factory: &HostFactory) -> Result<LoadedPlugin, LoadErro
             free,
             shutdown,
             calls: AtomicU64::new(0),
-            failures: AtomicU32::new(0),
-            disabled: AtomicBool::new(false),
+            breaker: Breaker::default(),
             last_used_ms: AtomicU64::new(now_ms()),
             last_error: Mutex::new(String::new()),
         })
@@ -397,5 +531,77 @@ mod tests {
         assert!(l.get("nope").is_none());
         assert!(!l.unload("nope"));
         assert!(l.purge_idle().is_empty());
+    }
+
+    // ---------- 熔断状态机（不加载 dll，纯逻辑） ----------
+
+    #[test]
+    fn breaker_trips_after_threshold() {
+        let b = Breaker::default();
+        let now = 1_000_000u64;
+        assert_eq!(b.try_enter(now), Enter::Normal);
+        assert_eq!(b.on_failure(now), None);
+        assert_eq!(b.on_failure(now), None);
+        // 第 3 次触发熔断，冷却 60s
+        assert_eq!(b.on_failure(now), Some(BREAKER_BASE_COOLDOWN_MS));
+        assert!(b.is_disabled());
+        assert!(!b.is_available(now + 1));
+        assert_eq!(b.remaining_ms(now), BREAKER_BASE_COOLDOWN_MS);
+    }
+
+    #[test]
+    fn breaker_half_opens_after_cooldown() {
+        let b = Breaker::default();
+        let now = 2_000_000u64;
+        for _ in 0..BREAKER_THRESHOLD {
+            b.on_failure(now);
+        }
+        // 冷却未到：拒绝
+        assert!(matches!(b.try_enter(now + 1), Enter::Cooling(_)));
+        // 冷却到期：放一个探测
+        let later = now + BREAKER_BASE_COOLDOWN_MS;
+        assert_eq!(b.try_enter(later), Enter::Probe);
+        // 探测进行中：第二个调用被拒
+        assert_eq!(b.try_enter(later), Enter::Probing);
+        // 探测成功 → 完全复位
+        b.on_success();
+        assert!(!b.is_disabled());
+        assert_eq!(b.failures(), 0);
+        assert_eq!(b.try_enter(later), Enter::Normal);
+    }
+
+    #[test]
+    fn breaker_backs_off_exponentially_and_caps() {
+        assert_eq!(cooldown_for(1), 60_000);
+        assert_eq!(cooldown_for(2), 120_000);
+        assert_eq!(cooldown_for(3), 240_000);
+        assert_eq!(cooldown_for(4), 480_000);
+        assert_eq!(cooldown_for(5), 600_000);
+        assert_eq!(cooldown_for(99), 600_000, "封顶 10 分钟");
+
+        // 探测失败：冷却翻倍（第二次熔断 = 120s）
+        let b = Breaker::default();
+        let now = 3_000_000u64;
+        for _ in 0..BREAKER_THRESHOLD {
+            b.on_failure(now);
+        }
+        let later = now + BREAKER_BASE_COOLDOWN_MS;
+        assert_eq!(b.try_enter(later), Enter::Probe);
+        assert_eq!(b.on_failure(later), Some(120_000));
+        assert_eq!(b.remaining_ms(later), 120_000);
+    }
+
+    #[test]
+    fn breaker_reset_clears_everything() {
+        let b = Breaker::default();
+        let now = 4_000_000u64;
+        for _ in 0..BREAKER_THRESHOLD {
+            b.on_failure(now);
+        }
+        b.reset();
+        assert!(!b.is_disabled());
+        assert_eq!(b.failures(), 0);
+        assert_eq!(b.remaining_ms(now), 0);
+        assert_eq!(b.try_enter(now), Enter::Normal);
     }
 }

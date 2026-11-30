@@ -25,6 +25,10 @@ pub struct SubagentTool {
     registry: Arc<Registry>,
     executor: Arc<dyn ToolExecutor>,
     authorized_scope: Vec<String>,
+    /// 主会话的拒绝清单：子代理必须继承，否则可通过派生绕过 denylist。
+    denylist: Vec<String>,
+    /// 当前工作区根解析器：子代理的 file.write / sandbox.python 必须落在同一空间。
+    workspace_root: Option<std::path::PathBuf>,
     max_rounds: usize,
     /// 领域参数 `allow_high_risk`：true 时 High/Critical 也可进子代理工具面并自动放行。
     /// 装配时先按 true 注册，领域加载完成后由 `base.rs` 写入真实值。
@@ -44,9 +48,22 @@ impl SubagentTool {
             registry,
             executor,
             authorized_scope,
+            denylist: Vec::new(),
+            workspace_root: None,
             max_rounds: max_rounds.clamp(2, 8),
             allow_high_risk: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         }
+    }
+
+    /// 继承主会话的安全上下文（denylist + 工作区根）。装配期调用。
+    pub fn with_security_context(
+        mut self,
+        denylist: Vec<String>,
+        workspace_root: Option<std::path::PathBuf>,
+    ) -> Self {
+        self.denylist = denylist;
+        self.workspace_root = workspace_root;
+        self
     }
 
     /// 共享同一开关：装配层在领域加载后写入，工具运行时读取。
@@ -140,6 +157,7 @@ impl Tool for SubagentTool {
         let (schemas, risks) = self.restricted_toolset();
         let cfg = ChatConfig {
             authorized_scope: self.authorized_scope.clone(),
+            denylist: self.denylist.clone(), // 继承拒绝清单，派生不能绕过 denylist
             max_tool_rounds: rounds,
             summarize_history: false, // 短命会话无需摘要
             extract_every: 0,         // 不写经验库（子任务经验由主会话沉淀）
@@ -153,6 +171,9 @@ impl Tool for SubagentTool {
             cfg,
             deny_high_risk,
         );
+        if let Some(root) = &self.workspace_root {
+            session = session.with_workspace_root(Some(root.clone()));
+        }
         let t = session.turn(&task).await;
 
         // stopReason 判定：失败 / 轮数耗尽（降级提示语）/ 正常结论

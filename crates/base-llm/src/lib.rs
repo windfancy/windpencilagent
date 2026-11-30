@@ -37,6 +37,7 @@ mod dispatch_tests {
             max_tokens: None,
             mode: "agent".into(),
             max_retries: 0,
+            reasoning_effort: None,
         }
     }
 

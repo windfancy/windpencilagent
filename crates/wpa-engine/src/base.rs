@@ -69,6 +69,24 @@ pub struct Base {
 }
 
 impl Base {
+    /// 复位某组下所有插件的熔断状态，返回复位个数。
+    ///
+    /// 组是用户可理解的最小单位（"这个组坏了"），逐个插件点太碎；
+    /// 组内未被加载的插件自然跳过。
+    pub fn reset_group_breakers(&self, group: &str) -> usize {
+        let Some(host) = &self.plugins else {
+            return 0;
+        };
+        let status = host.status(&std::collections::BTreeSet::new());
+        let Some(g) = status.iter().find(|g| g.id == group) else {
+            return 0;
+        };
+        g.members
+            .iter()
+            .filter(|m| host.reset_breaker(&m.id))
+            .count()
+    }
+
     /// 角色设定：领域 persona 优先，其次树群组注入，最后无（用基座默认）。
     ///
     /// 领域是唯一"允许出现你是谁"的地方；基座代码里不写任何角色措辞。
@@ -161,7 +179,11 @@ fn register_base_tools(
     // 工作空间（8 个 ws.* 工具）
     r.add("ws.create", Arc::new(WsCreate(workspaces.clone())))?;
     r.add("ws.list", Arc::new(WsList(workspaces.clone())))?;
-    r.add("ws.switch", Arc::new(WsSwitch(workspaces.clone())))?;
+    // 会话审批档位：完全访问空间或全局 auto_approve（与 build_session 同口径）。
+    // WsSwitch 用它拒绝跨安全档的本会话切换（防止审批态/钩子仍是旧值造成 fail-open）。
+    let session_auto_approve = active_ws.as_ref().map(|w| w.auto_approve()).unwrap_or(false)
+        || cfg.run.auto_approve;
+    r.add("ws.switch", Arc::new(WsSwitch::new(workspaces.clone(), session_auto_approve)))?;
     r.add("ws.remove", Arc::new(WsRemove(workspaces.clone())))?;
     r.add("ws.info", Arc::new(WsInfo(workspaces.clone())))?;
     r.add("ws.record", Arc::new(WsRecord(workspaces.clone())))?;
@@ -308,6 +330,11 @@ pub async fn assemble(cfg: &AppConfig, _cli_tree: Option<PathBuf>) -> anyhow::Re
     if cfg.agent.subagent_enabled {
         // 高风险管理开关：先按 true 占位，领域包加载后写入真实值（见下方 [params]）。
         let high_risk_flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        // 继承主会话的拒绝清单与工作区根：否则子代理可绕过 denylist，
+        // 或把脚本/数据写到程序目录而不是当前空间。
+        let sub_ws_root = workspaces
+            .active()
+            .map(|w| workspaces.workspace_root_of(&w.name));
         let sub = agent_core::SubagentTool::new(
             provider_cell.clone(),
             kern.clone(),
@@ -315,6 +342,7 @@ pub async fn assemble(cfg: &AppConfig, _cli_tree: Option<PathBuf>) -> anyhow::Re
             cfg.scope.authorized.clone(),
             cfg.agent.subagent_max_rounds,
         )
+        .with_security_context(cfg.scope.denylist.clone(), sub_ws_root)
         .with_high_risk_flag(high_risk_flag.clone());
         if let Err(e) = kern.register_tool(Arc::new(sub)) {
             warnings.push(format!("注册 subagent.spawn 失败：{e}"));

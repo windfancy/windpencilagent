@@ -297,9 +297,18 @@ impl ScopeGuard {
         Ok(())
     }
 
-    /// 高危动作黑名单判定。动作名匹配即拦截。
+    /// 高危动作黑名单判定：工具名归一化后按「组件段」匹配。
+    ///
+    /// 原实现用双向子串（`b.contains(name)`），短名会被误杀：
+    /// 工具 `persist`、`destroy`、`system` 都会命中 `exploit.persist` / `system.destroy`，
+    /// 而 `exploit.persist.extra` 这种绕过名却可能漏判。这里改成：
+    /// ① `.` / `_` 归一；② 全等或「黑名单项 + 段分隔符前缀」才算命中。
     pub fn action_blocked(&self, action_name: &str) -> bool {
-        self.blacklist_actions.iter().any(|b| action_name.to_ascii_lowercase().contains(b) || b.contains(action_name.to_ascii_lowercase().as_str()))
+        let name = action_name.to_ascii_lowercase().replace('_', ".");
+        self.blacklist_actions.iter().any(|b| {
+            let b = b.trim().to_ascii_lowercase().replace('_', ".");
+            !b.is_empty() && (name == b || name.starts_with(&format!("{b}.")))
+        })
     }
 
     /// 追加自定义黑名单动作。
@@ -395,6 +404,12 @@ mod tests {
         assert!(g.action_blocked("exploit.persist"));
         assert!(g.action_blocked("system.destroy"));
         assert!(!g.action_blocked("scan.finger"));
+        // 组件段匹配：子工具命中，短名不误杀（原双向子串会误杀 persist/system）
+        assert!(g.action_blocked("exploit.persist.extra"));
+        assert!(g.action_blocked("exploit_persist"));
+        assert!(!g.action_blocked("persist"));
+        assert!(!g.action_blocked("system"));
+        assert!(!g.action_blocked("destroy"));
     }
 
     #[test]

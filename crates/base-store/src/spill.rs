@@ -28,14 +28,34 @@ impl SpillStore {
         Self { root: data_root.into().join("spill") }
     }
 
+    /// spill 落盘的绝对根（= `data_root/spill`）。
+    pub fn root(&self) -> &std::path::Path {
+        &self.root
+    }
+
     /// 保存全文，返回 `file.read` 可用的相对路径 locator：
     /// `data/spill/<session>/<seq>_<tool>.txt`（data/ 为白名单根，固定前缀）。
+    ///
+    /// 注意：该相对路径只在「无激活空间 / file.read 根 = 程序 data 根」时可读。
+    /// 空间化会话里 file.read 的根是工作区根，`<space>/data/spill/...` 并不存在。
+    /// 调用方应同时回显 `absolute_locator()` 返回的绝对路径（file.read 默认允许读绝对路径）。
     pub fn save(&self, session: &str, seq: u64, tool: &str, text: &str) -> io::Result<String> {
         let dir = self.root.join(sanitize(session));
         fs::create_dir_all(&dir)?;
         let name = format!("{}_{}.txt", seq, sanitize(tool));
         fs::write(dir.join(&name), text)?;
         Ok(format!("data/spill/{}/{}", sanitize(session), name))
+    }
+
+    /// 把 `save()` 返回的相对 locator 转成绝对路径，供空间化会话的 `file.read` 回读。
+    pub fn absolute_locator(&self, locator: &str) -> String {
+        let rel = locator.strip_prefix("data/").unwrap_or(locator);
+        self.root
+            .parent()
+            .unwrap_or(&self.root)
+            .join(rel)
+            .to_string_lossy()
+            .into_owned()
     }
 
     /// 清扫超期溢出文件（默认保留 30 天），返回删除的文件数。

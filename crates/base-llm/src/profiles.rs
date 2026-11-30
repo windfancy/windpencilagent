@@ -49,6 +49,9 @@ pub struct LlmProfile {
     pub cost_per_1k_in: Option<f32>,
     #[serde(default)]
     pub cost_per_1k_out: Option<f32>,
+    /// OpenAI 兼容端推理强度（low/medium/high）。None=不下发。
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
 }
 
 fn default_true() -> bool { true }
@@ -86,6 +89,7 @@ impl LlmProfile {
             max_tokens: self.max_tokens,
             mode: self.mode.clone(),
             max_retries: 3,
+            reasoning_effort: self.reasoning_effort.clone(),
         }
     }
 
@@ -122,6 +126,7 @@ pub fn builtin_profiles() -> Vec<LlmProfile> {
         supports_vision: Some(false),
         cost_per_1k_in: None,
         cost_per_1k_out: None,
+        reasoning_effort: None,
     };
     vec![
         // —— 三家原生协议 ——
@@ -397,6 +402,7 @@ mod tests {
             mode: "agent".into(),
             context_window: Some(65_536), supports_tools: Some(true), supports_vision: Some(false),
             cost_per_1k_in: None, cost_per_1k_out: None,
+            reasoning_effort: None,
         };
         r.upsert(custom);
         assert!(r.set_active("my-local"));
@@ -413,6 +419,7 @@ mod tests {
             mode: "agent".into(),
             context_window: None, supports_tools: None, supports_vision: None,
             cost_per_1k_in: None, cost_per_1k_out: None,
+            reasoning_effort: None,
         };
         let v = p.redacted();
         let key = v["api_key"].as_str().unwrap();

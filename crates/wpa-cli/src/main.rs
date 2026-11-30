@@ -262,6 +262,32 @@ async fn repl(
     println!("windpencilagent {} —— 基座已就绪", env!("CARGO_PKG_VERSION"));
     print_status(&info);
     println!("输入 /quit 退出｜/tools 看工具面｜/help 看命令");
+    println!("对话中按 Ctrl+C 可取消本轮；空闲时按 Ctrl+C 退出");
+
+    // Ctrl+C：对话进行中取消本轮（协作式），空闲时直接退出。
+    // 不能再让默认信号处理直接杀进程——否则长任务的落盘/清理来不及。
+    let cancel: agent_core::CancelToken =
+        Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let busy = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    session.set_cancel_token(cancel.clone());
+    {
+        let cancel = cancel.clone();
+        let busy = busy.clone();
+        tokio::spawn(async move {
+            loop {
+                if tokio::signal::ctrl_c().await.is_err() {
+                    return;
+                }
+                if busy.load(std::sync::atomic::Ordering::Relaxed) {
+                    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                    eprintln!("\n[取消请求已发送，等待当前步骤退出…]");
+                } else {
+                    eprintln!("\n已退出");
+                    std::process::exit(130);
+                }
+            }
+        });
+    }
 
     let stdin = std::io::stdin();
     loop {
@@ -304,7 +330,10 @@ async fn repl(
             direct_call(&base, &cfg, &scope, auto, rest).await;
             continue;
         }
+        cancel.store(false, std::sync::atomic::Ordering::Relaxed);
+        busy.store(true, std::sync::atomic::Ordering::Relaxed);
         let turn = session.turn(input).await;
+        busy.store(false, std::sync::atomic::Ordering::Relaxed);
         print_turn(&turn);
     }
 
@@ -334,7 +363,15 @@ async fn run_once(
             bind_workspace: false,
         },
     );
-    let turn = session.turn(&objective).await;
+    // 单次执行：Ctrl+C 直接取消（drop turn future 会断开 HTTP / 终止工具等待）
+    let turn = tokio::select! {
+        r = session.turn(&objective) => r,
+        _ = tokio::signal::ctrl_c() => {
+            println!("\n已取消");
+            base.shutdown().await;
+            return Ok(130);
+        }
+    };
     print_turn(&turn);
     base.shutdown().await;
     Ok(if turn.ok { 0 } else { 1 })

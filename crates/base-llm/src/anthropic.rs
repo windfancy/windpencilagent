@@ -171,9 +171,20 @@ impl AnthropicProvider {
             .and_then(Value::as_array)
             .ok_or_else(|| LlmError::InvalidResponse(format!("缺少 content：{}", brief(v))))?;
         let mut text = String::new();
+        // 被动收集 thinking：本轮不主动请求（signature 多轮回注是独立协议问题），
+        // 但返回了就展示，不能丢。
+        let mut reasoning = String::new();
         let mut tool_calls: Vec<ToolCall> = Vec::new();
         for b in blocks {
             match b.get("type").and_then(Value::as_str).unwrap_or("") {
+                "thinking" => {
+                    if let Some(t) = b.get("thinking").and_then(Value::as_str) {
+                        if !reasoning.is_empty() {
+                            reasoning.push('\n');
+                        }
+                        reasoning.push_str(t);
+                    }
+                }
                 "text" => {
                     if let Some(t) = b.get("text").and_then(Value::as_str) {
                         if !text.is_empty() {
@@ -214,6 +225,7 @@ impl AnthropicProvider {
             content: if text.trim().is_empty() { None } else { Some(text) },
             tool_calls,
             usage,
+            reasoning: if reasoning.trim().is_empty() { None } else { Some(reasoning) },
         })
     }
 }
@@ -301,6 +313,7 @@ mod tests {
             max_tokens: Some(1024),
             mode: "agent".into(),
             max_retries: 0,
+            reasoning_effort: None,
         }
     }
 

@@ -111,6 +111,7 @@ mod tests {
             supports_vision: None,
             cost_per_1k_in: None,
             cost_per_1k_out: None,
+            reasoning_effort: None,
         }
     }
 

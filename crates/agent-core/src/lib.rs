@@ -13,7 +13,8 @@ pub mod plan_tool;
 pub mod subagent;
 
 pub use chat::{
-    estimate_text_tokens, normalize_target, scope_denial, targets_in_args, ApprovalCallback, ToolFilter,
+    estimate_text_tokens, normalize_target, scope_denial, targets_in_args, ApprovalCallback,
+    CancelToken, ToolFilter,
     ChatConfig, ChatEvent, ChatEventCallback, ChatSession, ChatSnapshot, ChatTurn, SkillNote,
     DEFAULT_PERSONA,
 };

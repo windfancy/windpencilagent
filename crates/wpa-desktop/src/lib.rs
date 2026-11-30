@@ -80,6 +80,14 @@ fn run_inner(config_path: PathBuf) -> anyhow::Result<()> {
             let _ = h.send(Cmd::Send(text.to_string()));
         });
     }
+    // 停止生成：直接置位共享取消令牌，不经过命令队列
+    // （引擎线程正被 block_on(turn) 占住，Cmd::Stop 入队也要等 turn 结束才被处理）。
+    {
+        let c = handle.cancel.clone();
+        app.on_stop_requested(move || {
+            c.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+    }
     // 新会话
     {
         let h = handle.tx.clone();
@@ -364,6 +372,11 @@ fn run_inner(config_path: PathBuf) -> anyhow::Result<()> {
                 id: id.to_string(),
                 op: what.to_string(),
             });
+        });
+        // 组管理页「复位熔断」：复位该组所有插件并重载工具面
+        let h2 = handle.tx.clone();
+        app.on_group_reset(move |id| {
+            let _ = h2.send(Cmd::ResetGroupBreakers(id.to_string()));
         });
     }
     // 切换领域（写配置 + 重新装配）

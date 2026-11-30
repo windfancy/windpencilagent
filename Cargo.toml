@@ -53,6 +53,7 @@ tokio = { version = "1", features = [
     "net",
     "fs",
     "process",
+    "signal",
 ] }
 
 serde = { version = "1", features = ["derive"] }

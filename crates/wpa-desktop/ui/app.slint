@@ -269,10 +269,12 @@ component TraceIcon inherits Rectangle {
               : root.status == "err" ? Icons.close
               : root.status == "ask" ? Icons.warning
               : root.status == "run" ? Icons.arrow-right
+              : root.status == "think" ? Icons.ability
               : Icons.info;
         colorize: root.status == "err" ? Theme.palette.critical
                 : root.status == "ok" ? Theme.palette.success
                 : root.status == "ask" ? Theme.palette.warning
+                : root.status == "think" ? Theme.palette.primary
                 : Theme.palette.text_disabled;
         width: 14px;
         height: 14px;
@@ -530,6 +532,8 @@ component ChatPage {
     callback model-select(string);
     callback copy-message(string);
     callback show-detail(string, string);
+    // busy 时「停止」按钮：直接取消正在跑的 turn
+    callback stop-requested();
     callback jump-space();
     callback jump-model();
     callback jump-config();
@@ -596,8 +600,10 @@ component ChatPage {
                         font-size: 11px;
                         vertical-alignment: center;
                     }
+                    // 口径标注：↑/↓ 是「累计请求量」（含每次工具轮回的 prompt），
+                    // 不是上下文占用；占用看左边那个估算百分比。
                     Text {
-                        text: "↑" + tokens-in + " ↓" + tokens-out;
+                        text: "累计 ↑" + tokens-in + " ↓" + tokens-out;
                         color: Theme.palette.text_secondary;
                         font-size: 11px;
                         vertical-alignment: center;
@@ -3157,6 +3163,8 @@ component AbilityPage inherits Rectangle {
     /// (id, op)：op ∈ enable / disable / install / uninstall / group-on / group-off /
     ///   assign:<组id> / group-add:<名> / group-rename:<名> / group-remove / group-desc:<描述>
     callback op(string, string);
+    /// 复位某组下所有插件的熔断状态（组管理页「复位熔断」）
+    callback group-reset(string);
     callback pick-path(string, bool);
     /// 主动扫描发现（自举 → 扫描 → 对账 → 落盘 → 重新装配）
     callback scan-plugins();
@@ -3284,6 +3292,15 @@ component AbilityPage inherits Rectangle {
                                 clicked => { root.op(root.cur-group, "group-rename:" + root.new-group-name); } }
                             Button { text: "删组"; height: 24px; width: 48px; outlined: true;
                                 clicked => { root.op(root.cur-group, "group-remove"); } }
+                        }
+                        // 熔断复位：插件连续失败 3 次会被禁用（冷却后半开自动探测），
+                        // 这里给一个「现在就试」的入口，不必等冷却或重启。
+                        Button {
+                            text: "复位熔断";
+                            height: 24px;
+                            outlined: true;
+                            disabled: root.cur-group == "";
+                            clicked => { root.group-reset(root.cur-group); }
                         }
                         Input {
                             placeholder-text: "组描述（说明本组工具类别，便于模型调用）";
@@ -4108,6 +4125,7 @@ export component AppWindow inherits Window {
     callback ability-pick(string);
     // 能力页注册表操作：(id, op) —— op ∈ enable/disable/install/uninstall/group-on/group-off/assign:/group-add:/group-rename:/group-remove:/group-desc:
     callback reg-op(string, string);
+    callback group-reset(string);
     // 主动扫描发现 / 打开插件目录（组管理里的两个按钮）
     callback scan-plugins();
     callback open-plugins-dir();
@@ -4120,6 +4138,7 @@ export component AppWindow inherits Window {
     callback model-select(string);
     callback copy-message(string);
     callback show-detail(string, string);
+    callback stop-requested();
     // 任务看板（#11）
     callback task-add(string);
     callback task-move(string, int);
@@ -4343,6 +4362,7 @@ export component AppWindow inherits Window {
                         model-select(n) => { root.model-select(n); }
                         copy-message(t) => { root.copy-message(t); }
                         show-detail(title, text) => { root.show-detail(title, text); }
+                        stop-requested() => { root.stop-requested(); }
                         jump-space() => { root.page = 5; }
                         jump-model() => { root.page = 6; }
                         jump-config() => { root.page = 7; }
@@ -4429,6 +4449,7 @@ export component AppWindow inherits Window {
                         scan-detail: root.ab-scan-detail;
                         pick-entry(n) => { root.ability-pick(n); }
                         op(id, what) => { root.reg-op(id, what); }
+                        group-reset(id) => { root.group-reset(id); }
                         scan-plugins => { root.scan-plugins(); }
                         open-plugins-dir => { root.open-plugins-dir(); }
                     }
@@ -4664,12 +4685,15 @@ export component AppWindow inherits Window {
                                     horizontal-stretch: 1;
                                 }
                                 Button {
-                                    text: root.busy ? "处理中" : "发送";
-                                    disabled: root.busy || root.draft == "";
+                                    // busy 时变成「停止」：点击直接置位取消令牌，
+                                    // 不用等被 block_on 占住的命令队列。
+                                    text: root.busy ? "停止" : "发送";
                                     width: 76px;
                                     height: 32px;
                                     clicked => {
-                                        if (root.draft != "") {
+                                        if (root.busy) {
+                                            root.stop-requested();
+                                        } else if (root.draft != "") {
                                             root.send(root.draft);
                                             root.draft = "";
                                         }
