@@ -1,0 +1,32 @@
+[package]
+name = "todo-component"
+version = "0.1.0"
+edition = "2021"
+
+# 独立于主 workspace：组件必须能单独交给第三方编译，不共享主仓依赖图。
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen = { version = "0.57.1", default-features = false, features = [
+    "macros",
+    "realloc",
+    "bitflags",
+    "macro-string",
+] }
+# no_std + alloc：不用 std 也能解 JSON。这不是妥协，而是证明"组件作者
+# 可以用真实工程栈"——若连 JSON 都要手写字符串匹配，没人愿意写组件。
+serde = { version = "1", default-features = false, features = ["alloc"] }
+serde_json = { version = "1", default-features = false, features = ["alloc"] }
+
+[features]
+default = []
+std = []
+
+[profile.release]
+opt-level = "s"
+strip = true
+lto = true
+panic = "abort"

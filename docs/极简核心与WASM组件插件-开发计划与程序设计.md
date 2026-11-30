@@ -1,8 +1,8 @@
 # windpencilagent 极简核心与 WASM 组件插件 — 开发计划与程序设计
 
-> 版本：v0.7（Phase 1 第二段收口：`wpa-core` 极简内核 + 四内置工具 + 组件工具适配）· 日期：2026-11-30
-> 状态：**Phase 1 完成**——WIT 契约 + 三层 world 宿主 + 能力闸门 + 超时隔离 + 极简内核，129 项测试全绿。
-> 下一步：Phase 2（首个组件迁移：`todo` / `guard` 双组件端到端）+ P0-4 characterization 基线抄写。
+> 版本：v0.8（Phase 2 起步：P0-4 行为基线 + 首个业务组件 `todo` 端到端）· 日期：2026-11-30
+> 状态：**Phase 2 首项完成**——旧内核 48 项断言已判定去向，4 处内核缺口已修，`todo` 组件证明"内核不认识该能力也能完整运行"，142 项测试全绿。
+> 下一步：`guard` 与 `todo` 组合场景（拦截 + 待办联动）、`full` world 接真实服务、`wpa-engine` 切换入口（P4）。
 > 目标：把基座收敛为「pi 式极简内核」，全部专业能力以 WASM 组件插件外挂。
 
 ### 已确认的四项决策（2026-11-30）
@@ -860,8 +860,51 @@ S2 与 S4 必须写进 `wasm-host` 的 `HostConfig`，并在对应阶段做成**
 - **超时与恢复已覆盖**：`fixtures/loop-component` 按载荷进入死循环，`e2e_timeout.rs` 断言三件事——工具调用返回 `HostError::Timeout` 且耗时可预期、钩子超时按 `pass` 处理、trap 后实例被重建且后续调用正常。
 - **D2（hook 与工具分 Store）没有走"分 Store"路线**：改为"禁止重入"——`in_hook` 标志拒绝钩子内 `tools.invoke`，全局 `DepthGuard` 把回调深度锁在 1，两者叠加后不可能在同一把 Store 锁上重入。代价是零额外内存（不用每组件两个实例），已由 `hook_cannot_invoke_tools` 覆盖。
 - **`kv` 每次 set 全量重写整个 JSON**：字段多了会抖（一次 set = 一次全量序列化 + 写盘）。当前规模（几十个键）可接受，等组件真正高频读写再改成"追加日志 + 周期压缩"。
-- **`wpa-core` 已建，但只到"能跑"的程度**：ReAct 循环、四内置工具、事件总线、组件工具适配、薄 façade 都已落地并有测试；**未做**的是——取消（`CancelToken`）、流式输出（`LlmStreaming` 已存在但内核只用 `complete`）、`spill` 大输出落盘（当前只有截断）、以及把 `http/process/tools` 三个能力闸门接到真实服务实现（`ComponentServices` 仍默认全拒）。
+- **`wpa-core` 已建**：ReAct 循环、四内置工具、事件总线、组件工具适配、薄 façade、取消令牌都已落地并有测试；**未做**的是——流式输出（`LlmStreaming` 已存在但内核只用 `complete`）、`spill` 大输出落盘（当前只有截断）、以及把 `http/process/tools` 三个能力闸门接到真实服务实现（`ComponentServices` 仍默认全拒）。
 - **旧内核仍在**：`agent-core`（3.7k 行 `chat.rs`）与 `wpa-engine` 的大量旧模块照常编译运行，桌面/CLI 目前走的还是旧链路。新内核通过 `wpa_engine::minimal_agent` 可独立装配，**切换入口留到 P4**（否则 UI 与内核同时改，问题无法归因）。
-- **characterization 基线仍未抄**：P0-4 要求的"删 crate 前先固化行为断言"还没做。`agent-core` 的 181 项测试目前是唯一行为参照，删它之前必须先抄。
+- **characterization 基线已完成（P0-4）**：见 §11.4。旧内核 48 项断言已逐条判定去向，其中 4 项发现新内核缺失并已修。
+
+### 11.4 Phase 2：行为基线沉淀 + 首个业务组件
+
+#### P0-4 基线（`docs/行为基线-旧内核48项对照.md`）
+
+48 项判定：**KEEP 11 / FIXED 4 / MOVE 28 / DROP 5**。要点：
+
+| 判定 | 代表项 | 结论 |
+|---|---|---|
+| KEEP | ReAct 循环、审批、钩子 deny、schema 必填、sanitize、按组压缩 | 内核必须自己守，均已有断言 |
+| FIXED | 截断只留头、无取消、未知工具归因错、缺参未拦 | 本轮修 + 加断言 |
+| MOVE | 经验库、技能目录、`/recall`、网络目标范围校验（8 项）、plan（5 项） | 外移组件；文档逐项标注靠哪个契约表达 |
+| DROP | 关键词降级模式、帮助文本、token 估算、摘要式压缩 | 写明理由，避免日后被"补回来" |
+
+四条 FIXED 的具体问题（都是真实缺陷，不是风格问题）：
+
+1. **截断只留头部**：shell 报错、编译失败、栈顶都在输出末尾，只留头等于把诊断信息砍掉。改为头 2/3 + 尾 1/3。
+2. **没有取消**：UI 点"停止"无处可去。`Agent::cancel_token()` + `turn()` 包装 `run_turn()` 做回滚（history 截断 + `turn_no` 回退）。
+3. **未知工具归因错**：按 `Critical` 风险走审批，用户看到"未获审批"而非"工具不存在"。改为先查注册表直接报错。
+4. **缺必填参数未拦**：工具各自报错导致同一错误 N 种说法。`registry::missing_required()` 统一在组件改写之后、审批之前拦。
+
+#### 首个业务组件：`todo`（`tests/fixtures/todo-component`）
+
+验证目标不是"todo 能跑"，而是**内核里没有 todo 这个词也能跑**：
+
+| 能力 | 落点 | 断言 |
+|---|---|---|
+| 工具注册 | 组件 `tools()` → `ToolSpec` → `ComponentTool` | `component_tool_reaches_the_model_without_kernel_help` |
+| 跨回合状态 | `turn-context.get/set`（宿主 kv） | `todo_written_by_tool_is_injected_next_turn` |
+| 上下文注入 | `context` 检查点返回 `modify` | `context_checkpoint_reads_back_what_the_tool_wrote` |
+| 错误回传 | `ToolError::InvalidArgs` → tool 消息 | `invalid_status_is_reported_back_to_the_model` |
+| 收尾提醒 | `turn-end` 返回 `follow-up` | `doing_item_produces_follow_up_next_turn` |
+
+组件 62KB（含 no_std `serde_json`），零 `wasi:` import。清单**不常驻**提示词：只在 `context` 检查点按需注入，没有待办时一个 token 不花。
+
+#### 本轮新发现的两个宿主缺陷
+
+1. **`call()` 路径不刷回合号**：`emit()` 会 `begin_turn(ev.turn, ...)`，但工具调用走 `call(id, req)`，签名里没有回合号。结果是组件在工具里读 `turn-context` 拿到**上一回合的号或 0**——依赖回合号做增量状态的组件会静默算错。修法：宿主新增 `turn: RwLock<u64>` 与 `begin_turn(turn, scope, denied)`，`call()` 进入前刷新；`ComponentTool` 改调 `begin_turn` 而非 `set_scope`。
+2. **存储格式 ≠ 参数格式**：组件自己写的 kv 是裸数组，工具参数是 `{"items": [...]}`。第一版用同一个解析函数读两者，表现是"写入成功、读回全空、不报错"。组件侧已拆成 `parse_items` / `parse_stored`，并加"写后回读"不变量。
+
+#### 测试规模
+
+`wasm-host` 61 + `wpa-api` 30 + `wpa-core` 51（15 lib + 8 baseline + 9 react + 14 tools + 5 todo）= **142 项**全绿。
 
 

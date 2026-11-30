@@ -1038,6 +1038,13 @@ pub struct ComponentHost {
     /// 本回合授权范围 / 拒绝清单的只读快照，投递给 `turn-context`。
     /// 由核心在回合开始时设置；插件读到的永远是宿主给的，不是自己声明的。
     scope: RwLock<(Vec<String>, Vec<String>)>,
+    /// 当前回合号，供**工具调用**路径上的 `turn-context` 使用。
+    ///
+    /// 为什么单独存一份：钩子路径由 `emit()` 携带回合号，但工具调用走的是
+    /// `call(id, req)`，签名里没有回合号。若不在调用前刷新，组件读到的
+    /// `session.current()` 会是上一次钩子留下的旧回合（或 0），
+    /// 表现就是"组件在工具里存的状态写到了别人的回合"。
+    turn: RwLock<u64>,
     stop_epoch: Arc<AtomicBool>,
     epoch_handle: Option<std::thread::JoinHandle<()>>,
     started: Instant,
@@ -1088,6 +1095,7 @@ impl ComponentHost {
             services,
             depth: Arc::new(AtomicU32::new(0)),
             scope: RwLock::new((Vec::new(), Vec::new())),
+            turn: RwLock::new(0),
             stop_epoch: stop,
             epoch_handle: Some(handle),
             started: Instant::now(),
@@ -1100,6 +1108,16 @@ impl ComponentHost {
     /// 真正的拦截由宿主在调用工具前做，插件读快照只是为了提示或分流。
     pub fn set_scope(&self, scope: Vec<String>, denied: Vec<String>) {
         *self.scope.write().unwrap() = (scope, denied);
+    }
+
+    /// 进入一个新的回合：同时刷新回合号与授权面。
+    ///
+    /// 核心应当在**每次调用组件工具之前**调用它。只用 `set_scope` 而不刷回合号，
+    /// 组件里的 `turn-context.turn()` 就会停在上一回合——依赖回合号做增量状态
+    /// 的组件（如"本回合新增的待办"）会静默算错，而且不会报任何错。
+    pub fn begin_turn(&self, turn: u64, scope: Vec<String>, denied: Vec<String>) {
+        *self.scope.write().unwrap() = (scope, denied);
+        *self.turn.write().unwrap() = turn;
     }
 
     pub fn limits(&self) -> Limits {
@@ -1354,6 +1372,12 @@ impl ComponentHost {
             .set_epoch_deadline(self.epoch_ticks(self.cfg.limits.call_timeout_ms));
         // 工具调用不在钩子内：清掉标志，否则上一次钩子留下的 true 会误伤本次回调。
         inner.store.data_mut().in_hook = false;
+        // 与钩子路径对齐：工具里也要能读到本回合的回合号与授权面。
+        {
+            let (scope, denied) = self.scope.read().unwrap().clone();
+            let turn = *self.turn.read().unwrap();
+            inner.store.data_mut().begin_turn(turn, &scope, &denied);
+        }
 
         loaded.calls.fetch_add(1, Ordering::Relaxed);
         loaded

@@ -88,9 +88,10 @@ impl Tool for ComponentTool {
         let tool = self.spec.name.clone();
         let args = serde_json::to_string(&args).unwrap_or_else(|_| "{}".into());
 
-        // 把本回合的授权面同步给宿主：组件读到的 `turn-context.scope`
-        // 必须来自内核，而不是组件自己声明的东西。
-        host.set_scope(ctx.scope.clone(), ctx.denylist.clone());
+        // 把本回合的回合号与授权面同步给宿主：组件读到的 `turn-context`
+        // 必须来自内核，而不是组件自己声明的东西。回合号也要刷，
+        // 否则组件在工具里存的状态会挂到上一回合。
+        host.begin_turn(ctx.turn, ctx.scope.clone(), ctx.denylist.clone());
 
         let joined = tokio::task::spawn_blocking(move || {
             host.call(&id, ComponentRequest { tool, args })
