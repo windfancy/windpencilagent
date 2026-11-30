@@ -445,6 +445,66 @@ impl bindings_full::windpencil::wpa::session::HostTurnContext for ComponentState
 }
 
 // ---------------------------------------------------------------------------
+// 业务错误 → 人话
+// ---------------------------------------------------------------------------
+//
+// 组件返回的 `tool-error` 有三个带文本的变体，外加一个无载荷的 `timeout`。
+// 直接把 Debug 形式（`InvalidArgs("…")`）抄给模型有两个问题：
+// 1. 模型看到的是 Rust 变体名，读不出"我哪里传错了"；
+// 2. UI 与审计里冒出内部类型名，用户无法据此行动。
+// 三套 world 生成的类型名义不同（`bindings` / `bindings_std` / `bindings_full`），
+// 但措辞只能有一份——否则同一个错误换个 sandbox 就变说法，模型学不到规律。
+// 做法：把变体折叠成宿主自己的 `ErrorKind`，文案只在 `render` 里写一次。
+// （枚举变体的限定路径模式 `<T>::V` 目前在 stable 上不可用，所以不能用一个宏
+//   直接匹配三种类型。）
+
+enum ErrorKind<'a> {
+    InvalidArgs(&'a str),
+    PermissionDenied(&'a str),
+    Timeout,
+    Runtime(&'a str),
+}
+
+fn render(kind: ErrorKind<'_>) -> String {
+    match kind {
+        ErrorKind::InvalidArgs(m) => format!("参数错误：{m}"),
+        ErrorKind::PermissionDenied(m) => format!("权限不足：{m}"),
+        ErrorKind::Timeout => "组件内部超时，未在时限内返回".to_string(),
+        ErrorKind::Runtime(m) => format!("组件运行失败：{m}"),
+    }
+}
+
+fn render_base_error(e: &bindings::exports::windpencil::wpa::core::ToolError) -> String {
+    use bindings::exports::windpencil::wpa::core::ToolError as E;
+    match e {
+        E::InvalidArgs(m) => render(ErrorKind::InvalidArgs(m)),
+        E::PermissionDenied(m) => render(ErrorKind::PermissionDenied(m)),
+        E::Timeout => render(ErrorKind::Timeout),
+        E::Runtime(m) => render(ErrorKind::Runtime(m)),
+    }
+}
+
+fn render_std_error(e: &bindings_std::exports::windpencil::wpa::core::ToolError) -> String {
+    use bindings_std::exports::windpencil::wpa::core::ToolError as E;
+    match e {
+        E::InvalidArgs(m) => render(ErrorKind::InvalidArgs(m)),
+        E::PermissionDenied(m) => render(ErrorKind::PermissionDenied(m)),
+        E::Timeout => render(ErrorKind::Timeout),
+        E::Runtime(m) => render(ErrorKind::Runtime(m)),
+    }
+}
+
+fn render_full_error(e: &bindings_full::exports::windpencil::wpa::core::ToolError) -> String {
+    use bindings_full::exports::windpencil::wpa::core::ToolError as E;
+    match e {
+        E::InvalidArgs(m) => render(ErrorKind::InvalidArgs(m)),
+        E::PermissionDenied(m) => render(ErrorKind::PermissionDenied(m)),
+        E::Timeout => render(ErrorKind::Timeout),
+        E::Runtime(m) => render(ErrorKind::Runtime(m)),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // full world 的六个能力 import
 // ---------------------------------------------------------------------------
 //
@@ -1402,7 +1462,7 @@ impl ComponentHost {
                             e,
                             bindings::exports::windpencil::wpa::core::ToolError::PermissionDenied(_)
                         ),
-                        msg: format!("{e:?}"),
+                        msg: render_base_error(&e),
                     },
                     Err(t) => Dispatch::Trap(t),
                 }
@@ -1419,7 +1479,7 @@ impl ComponentHost {
                             e,
                             bindings_std::exports::windpencil::wpa::core::ToolError::PermissionDenied(_)
                         ),
-                        msg: format!("{e:?}"),
+                        msg: render_std_error(&e),
                     },
                     Err(t) => Dispatch::Trap(t),
                 }
@@ -1436,7 +1496,7 @@ impl ComponentHost {
                             e,
                             bindings_full::exports::windpencil::wpa::core::ToolError::PermissionDenied(_)
                         ),
-                        msg: format!("{e:?}"),
+                        msg: render_full_error(&e),
                     },
                     Err(t) => Dispatch::Trap(t),
                 }
@@ -2082,5 +2142,33 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert!(items[0].outcome.is_ok());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn business_errors_are_rendered_as_readable_text() {
+        use bindings::exports::windpencil::wpa::core::ToolError as E;
+        assert_eq!(
+            render_base_error(&E::InvalidArgs("缺少 text".into())),
+            "参数错误：缺少 text"
+        );
+        assert_eq!(
+            render_base_error(&E::PermissionDenied("越界".into())),
+            "权限不足：越界"
+        );
+        assert!(render_base_error(&E::Timeout).contains("超时"));
+        assert_eq!(
+            render_base_error(&E::Runtime("boom".into())),
+            "组件运行失败：boom"
+        );
+
+        // 三套 world 的措辞必须一致：同一个错误换个 sandbox 就变说法，模型学不到规律。
+        let s = render_std_error(
+            &bindings_std::exports::windpencil::wpa::core::ToolError::InvalidArgs("x".into()),
+        );
+        let f = render_full_error(
+            &bindings_full::exports::windpencil::wpa::core::ToolError::InvalidArgs("x".into()),
+        );
+        assert_eq!(s, "参数错误：x");
+        assert_eq!(f, "参数错误：x");
     }
 }

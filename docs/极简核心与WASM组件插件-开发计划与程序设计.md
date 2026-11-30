@@ -1,8 +1,8 @@
 # windpencilagent 极简核心与 WASM 组件插件 — 开发计划与程序设计
 
-> 版本：v0.10（Phase 2 前三项：行为基线 + `todo` / `plan` 两个业务组件 + 三组件组合场景）· 日期：2026-11-30
-> 状态：**Phase 2 前三项完成**——旧内核 48 项断言已判定去向，4 处内核缺口已修；`todo`（线性清单）、`plan`（任务 DAG，承接基线 #44–#48）、`guard + todo + plan`（注入顺序 / 组件工具被拦截 / follow-up 并存 / 状态隔离）均已端到端验证，153 项测试全绿。
-> 下一步：`guard` 与 `todo` 组合场景（拦截 + 待办联动）、`full` world 接真实服务、`wpa-engine` 切换入口（P4）。
+> 版本：v0.11（Phase 2 前四项：行为基线 + `todo` / `plan` + 三组件组合 + 业务错误可读化）· 日期：2026-11-30
+> 状态：**Phase 2 前四项完成**——旧内核 48 项断言已判定去向，4 处内核缺口已修；`todo`（线性清单）、`plan`（任务 DAG，承接基线 #44–#48）、`guard + todo + plan`（注入顺序 / 组件工具被拦截 / follow-up 并存 / 状态隔离）均已端到端验证；组件业务错误统一渲染成人话（不再把 `InvalidArgs("…")` 抄给模型），155 项测试全绿。
+> 下一步：`full` world 接真实服务（http/process/tools 仍默认全拒）、`wpa-engine` 切换入口（P4）。
 > 目标：把基座收敛为「pi 式极简内核」，全部专业能力以 WASM 组件插件外挂。
 
 ### 已确认的四项决策（2026-11-30）
@@ -829,7 +829,7 @@ S2 与 S4 必须写进 `wasm-host` 的 `HostConfig`，并在对应阶段做成**
 | **组件工具适配** | `wpa-core/src/component.rs`：`ToolSpec → Tool`，`spawn_blocking` 隔离同步调用 | 由组件 deny e2e 间接覆盖 |
 | **薄 façade** | `wpa-engine/src/minimal.rs`：`minimal_agent(&AppConfig, opts)` | 1 单测（无模型 → 显式报错） |
 
-**测试总数：153**（wasm-host 61 = 45 lib + 16 e2e；wpa-api 30；wpa-core 62 = 15 lib + 8 baseline + 9 ReAct e2e + 14 工具 e2e + 5 todo + 7 plan + 4 combo）。
+**测试总数：155**（wasm-host 62 = 46 lib + 16 e2e；wpa-api 30；wpa-core 63 = 15 lib + 8 baseline + 9 ReAct e2e + 14 工具 e2e + 5 todo + 8 plan + 4 combo）。
 `cargo clippy -p wpa-core -p wpa-api -p wpa-engine --all-targets -D warnings` 无告警；`cargo check --workspace` 通过。
 
 ### 11.2 实现中发现的约束（写契约时必须知道）
@@ -945,8 +945,34 @@ S2 与 S4 必须写进 `wasm-host` 的 `HostConfig`，并在对应阶段做成**
 1. **`call()` 路径不刷回合号**：`emit()` 会 `begin_turn(ev.turn, ...)`，但工具调用走 `call(id, req)`，签名里没有回合号。结果是组件在工具里读 `turn-context` 拿到**上一回合的号或 0**——依赖回合号做增量状态的组件会静默算错。修法：宿主新增 `turn: RwLock<u64>` 与 `begin_turn(turn, scope, denied)`，`call()` 进入前刷新；`ComponentTool` 改调 `begin_turn` 而非 `set_scope`。
 2. **存储格式 ≠ 参数格式**：组件自己写的 kv 是裸数组，工具参数是 `{"items": [...]}`。第一版用同一个解析函数读两者，表现是"写入成功、读回全空、不报错"。组件侧已拆成 `parse_items` / `parse_stored`，并加"写后回读"不变量。
 
+#### 业务错误：给人话，不给变体名（`host.rs::render_*_error`）
+
+组件返回的 `tool-error` 原本以 Debug 形式回传，模型看到的是
+`组件调用失败：InvalidArgs("status 只能是 todo/doing/done/blocked")`——
+中文原因能读，但外面裹着 Rust 变体名，UI 与审计里也照抄进日志。现在统一渲染：
+
+| WIT 变体 | 回传文本 |
+|---|---|
+| `invalid-args(m)` | `参数错误：{m}` |
+| `permission-denied(m)` | `权限不足：{m}` |
+| `timeout` | `组件内部超时，未在时限内返回` |
+| `runtime(m)` | `组件运行失败：{m}` |
+
+两个实现要点：
+
+1. **措辞只有一份**：三套 world 生成的类型名义不同，先把变体折叠成宿主自己的
+   `ErrorKind`，文案只在 `render()` 里写一次。不能用宏直接匹配三种类型——
+   枚举变体的限定路径模式 `<T>::V` 在 stable Rust 上仍不可用（issue #86935）。
+2. **`wpa-core` 不再二次包壳**：`HostError::Call` 已经是人话，`ComponentTool`
+   只补组件名前缀（`` `core.plan` 参数错误：… ``），否则会出现
+   "组件 `x` 调用失败：组件调用失败：…" 这种像两次故障的句子。
+
+断言：`host.rs::business_errors_are_rendered_as_readable_text`（四个变体 + 三套 world
+措辞一致）、`e2e_component.rs`（不再出现 `InvalidArgs`）、
+`component_plan.rs::invalid_status_error_is_readable_for_the_model`（端到端到模型可见的 tool 消息）。
+
 #### 测试规模
 
-`wasm-host` 61 + `wpa-api` 30 + `wpa-core` 62（15 lib + 8 baseline + 9 react + 14 tools + 5 todo + 7 plan + 4 combo）= **153 项**全绿。
+`wasm-host` 62 + `wpa-api` 30 + `wpa-core` 63（15 lib + 8 baseline + 9 react + 14 tools + 5 todo + 8 plan + 4 combo）= **155 项**全绿。
 
 

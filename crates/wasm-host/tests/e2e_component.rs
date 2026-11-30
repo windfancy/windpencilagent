@@ -134,7 +134,12 @@ fn real_component_loads_calls_and_reports() {
             },
         )
         .expect_err("缺参数必须报错");
-    assert!(format!("{err}").contains("InvalidArgs"), "实际：{err}");
+    // 回传给人/模型的是"哪里错了"，不是 Rust 变体名：`InvalidArgs(...)` 这种
+    // 内部形式对模型没有增量信息，对用户更是噪音。
+    let text = format!("{err}");
+    assert!(text.contains("参数错误"), "实际：{text}");
+    assert!(text.contains("缺少 text 字段"), "实际：{text}");
+    assert!(!text.contains("InvalidArgs"), "不得泄露内部变体名：{text}");
 
     // 6) 健康度与审计
     let health = host.health();

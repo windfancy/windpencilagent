@@ -117,6 +117,12 @@ impl Tool for ComponentTool {
                 r.duration_ms = reply.duration_ms;
                 r
             }
+            // 业务错误（参数错/越权）在宿主层已经是人话（`参数错误：…`），
+            // 这里只补组件名前缀；再套一层"组件调用失败"会变成
+            // "组件 `x` 调用失败：组件调用失败：…"，读起来像两次故障。
+            Ok(Err(wasm_host::HostError::Call(msg))) => {
+                ToolResult::failure(format!("`{}` {msg}", self.component))
+            }
             Ok(Err(e)) => ToolResult::failure(format!("组件 `{}` 调用失败：{e}", self.component)),
             Err(e) => ToolResult::failure(format!(
                 "组件 `{}` 调用被中断（阻塞任务失败）：{e}",

@@ -437,6 +437,36 @@ async fn plan_is_injected_into_next_turn() {
 }
 
 // ---------------------------------------------------------------------------
+// 业务错误要给人话，不给 Rust 变体名
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn invalid_status_error_is_readable_for_the_model() {
+    let (mut agent, script) = setup(
+        "human",
+        vec![
+            calls(vec![
+                (
+                    "plan.create",
+                    json!({"objective":"x","tasks":[{"id":"a","title":"A"}]}),
+                ),
+                // 同一回合里紧接着用一个非法状态：组件返回 InvalidArgs。
+                ("plan.update", json!({"id":"a","status":"bogus"})),
+            ]),
+            text("收到。"),
+        ],
+    );
+    agent.turn("建计划再乱标").await.expect("回合应能继续");
+
+    let errs = script.tool_texts(1);
+    let e = errs.last().expect("应有错误回传");
+    assert!(e.contains("参数错误"), "错误应是人话：{e}");
+    assert!(e.contains("status 只能是"), "要保留具体原因：{e}");
+    assert!(e.contains("core.plan"), "要能归因到组件：{e}");
+    assert!(!e.contains("InvalidArgs"), "不得泄露内部变体名：{e}");
+}
+
+// ---------------------------------------------------------------------------
 // 工具面：三个工具都要出现在模型可见的工具表里
 // ---------------------------------------------------------------------------
 
