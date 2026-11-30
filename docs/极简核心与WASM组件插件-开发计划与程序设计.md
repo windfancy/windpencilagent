@@ -1,7 +1,7 @@
 # windpencilagent 极简核心与 WASM 组件插件 — 开发计划与程序设计
 
-> 版本：v0.9（Phase 2 前两项：P0-4 行为基线 + `todo` / `plan` 两个业务组件端到端）· 日期：2026-11-30
-> 状态：**Phase 2 前两项完成**——旧内核 48 项断言已判定去向，4 处内核缺口已修；`todo`（线性清单）与 `plan`（任务 DAG，承接基线 #44–#48）证明"内核不认识该能力也能完整运行"，149 项测试全绿。
+> 版本：v0.10（Phase 2 前三项：行为基线 + `todo` / `plan` 两个业务组件 + 三组件组合场景）· 日期：2026-11-30
+> 状态：**Phase 2 前三项完成**——旧内核 48 项断言已判定去向，4 处内核缺口已修；`todo`（线性清单）、`plan`（任务 DAG，承接基线 #44–#48）、`guard + todo + plan`（注入顺序 / 组件工具被拦截 / follow-up 并存 / 状态隔离）均已端到端验证，153 项测试全绿。
 > 下一步：`guard` 与 `todo` 组合场景（拦截 + 待办联动）、`full` world 接真实服务、`wpa-engine` 切换入口（P4）。
 > 目标：把基座收敛为「pi 式极简内核」，全部专业能力以 WASM 组件插件外挂。
 
@@ -829,7 +829,7 @@ S2 与 S4 必须写进 `wasm-host` 的 `HostConfig`，并在对应阶段做成**
 | **组件工具适配** | `wpa-core/src/component.rs`：`ToolSpec → Tool`，`spawn_blocking` 隔离同步调用 | 由组件 deny e2e 间接覆盖 |
 | **薄 façade** | `wpa-engine/src/minimal.rs`：`minimal_agent(&AppConfig, opts)` | 1 单测（无模型 → 显式报错） |
 
-**测试总数：149**（wasm-host 61 = 45 lib + 16 e2e；wpa-api 30；wpa-core 58 = 15 lib + 8 baseline + 9 ReAct e2e + 14 工具 e2e + 5 todo + 7 plan）。
+**测试总数：153**（wasm-host 61 = 45 lib + 16 e2e；wpa-api 30；wpa-core 62 = 15 lib + 8 baseline + 9 ReAct e2e + 14 工具 e2e + 5 todo + 7 plan + 4 combo）。
 `cargo clippy -p wpa-core -p wpa-api -p wpa-engine --all-targets -D warnings` 无告警；`cargo check --workspace` 通过。
 
 ### 11.2 实现中发现的约束（写契约时必须知道）
@@ -925,13 +925,28 @@ S2 与 S4 必须写进 `wasm-host` 的 `HostConfig`，并在对应阶段做成**
    内核与组件都不需要知道这个转换。
 
 
-#### 本轮新发现的两个宿主缺陷
+#### 组件组合：`guard` + `todo` + `plan`（`wpa-core/tests/component_combo.rs`）
+
+单组件各自能跑，不等于组合起来还对。这一组盯的是**接缝**，四条都不会被单组件测试覆盖：
+
+| 接缝 | 断言 | 结论 |
+|---|---|---|
+| `context` 多条 `modify` | `context_notes_from_three_components_are_chained_in_priority_order` | 按 `hook-priority` 升序链式注入（todo 5 → plan 6 → guard 10），互不覆盖；三条注记同时出现在系统提示词里 |
+| `before-tool` 的 `deny` 覆盖面 | `guard_denies_component_tool_and_its_state_stays_clean` | deny 同样管到**组件工具**（`plan.create` 被拦），且拒绝发生在组件写状态之前，事后 `plan.view` 为空 |
+| `turn-end` 多条 `follow-up` | `follow_ups_from_todo_and_guard_both_reach_next_turn` | 两条各自成为独立 user 消息，顺序仍按优先级（todo 的催办在前、guard 的收尾在后） |
+| 状态隔离 | `plan_progress_does_not_clobber_todo_state` | 两个组件各存各的键；`plan.update` 推进到 1/2 后，待办仍完整出现在下一回合 |
+
+组合轮发现的一处可用性缺陷：`guard` 的拒绝文案原来只说"拒绝破坏性命令（工具 X）"，
+模型与用户都看不出是哪段参数触发。现改为**只回报命中的关键字**（`rm -rf` / `format c:`），
+不回显整段 payload——拒绝原因要能定位，但把参数原文抄进 UI 与审计等于泄密。
+
+#### 宿主缺陷（`todo` 轮发现）
 
 1. **`call()` 路径不刷回合号**：`emit()` 会 `begin_turn(ev.turn, ...)`，但工具调用走 `call(id, req)`，签名里没有回合号。结果是组件在工具里读 `turn-context` 拿到**上一回合的号或 0**——依赖回合号做增量状态的组件会静默算错。修法：宿主新增 `turn: RwLock<u64>` 与 `begin_turn(turn, scope, denied)`，`call()` 进入前刷新；`ComponentTool` 改调 `begin_turn` 而非 `set_scope`。
 2. **存储格式 ≠ 参数格式**：组件自己写的 kv 是裸数组，工具参数是 `{"items": [...]}`。第一版用同一个解析函数读两者，表现是"写入成功、读回全空、不报错"。组件侧已拆成 `parse_items` / `parse_stored`，并加"写后回读"不变量。
 
 #### 测试规模
 
-`wasm-host` 61 + `wpa-api` 30 + `wpa-core` 58（15 lib + 8 baseline + 9 react + 14 tools + 5 todo + 7 plan）= **149 项**全绿。
+`wasm-host` 61 + `wpa-api` 30 + `wpa-core` 62（15 lib + 8 baseline + 9 react + 14 tools + 5 todo + 7 plan + 4 combo）= **153 项**全绿。
 
 

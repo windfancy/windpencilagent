@@ -251,8 +251,17 @@ impl HooksGuest for Guard {
             EventKind::BeforeTool => {
                 let tool = ev.tool.unwrap_or_default();
                 // 参数在 payload 里（宿主已把 args 序列化成 JSON）。
-                if ev.payload.contains("rm -rf") || ev.payload.contains("format c:") {
-                    return Verdict::Deny(format!("guard: 拒绝破坏性命令（工具 {tool}）"));
+                // 只回报**命中的片段**而不是整段 payload：拒绝原因要能定位，
+                // 但把整个参数（可能含口令/内网地址）抄进 UI 与审计是泄密。
+                let hit = if ev.payload.contains("rm -rf") {
+                    Some("rm -rf")
+                } else if ev.payload.contains("format c:") {
+                    Some("format c:")
+                } else {
+                    None
+                };
+                if let Some(hit) = hit {
+                    return Verdict::Deny(format!("guard: 拒绝破坏性命令 `{hit}`（工具 {tool}）"));
                 }
                 if tool == "write" || tool == "edit" {
                     return Verdict::Ask(format!("guard: {tool} 会改文件，需人工确认"));
