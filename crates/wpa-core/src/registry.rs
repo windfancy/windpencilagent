@@ -93,6 +93,32 @@ impl ToolRegistry {
             .map(|t| t.risk_for(args))
             .unwrap_or(RiskTier::Critical)
     }
+
+    /// 按 schema 的 `required` 检查缺参，返回缺失的字段名。
+    ///
+    /// 为什么统一在这里拦：让工具各自报"缺少 path / 缺少 url"会导致同一个
+    /// 错误有 N 种说法，模型学不到统一规律；而且工具实现一旦漏检，缺参就会
+    /// 变成"用默认值跑一遍"——静默执行比报错危险得多。
+    ///
+    /// `null` 视为缺失（模型常用 `null` 表示"这个字段我不给"）。
+    /// 未知工具返回空：那是"不在可见工具面"的问题，由调用方单独报错。
+    pub fn missing_required(&self, name: &str, args: &serde_json::Value) -> Vec<String> {
+        let Some(tool) = self.tools.get(name) else {
+            return Vec::new();
+        };
+        let schema = tool.input_schema();
+        let Some(req) = schema.get("required").and_then(|v| v.as_array()) else {
+            return Vec::new();
+        };
+        req.iter()
+            .filter_map(|v| v.as_str())
+            .filter(|k| match args.get(*k) {
+                Some(v) => v.is_null(),
+                None => true,
+            })
+            .map(str::to_string)
+            .collect()
+    }
 }
 
 #[cfg(test)]

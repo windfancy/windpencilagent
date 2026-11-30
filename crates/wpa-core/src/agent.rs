@@ -18,6 +18,7 @@
 //! 这些都在组件里；内核一旦内置其中任何一项，就又会变成"改不动的胖核心"。
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use base_llm::{
@@ -46,6 +47,9 @@ pub enum AgentError {
     Component(String),
     #[error("已达到 {0} 步上限仍未结束，回合中止（可能是工具反复失败或提示词不足）")]
     StepBudget(usize),
+    /// 用户主动停止。**不是失败**：不写历史、不占轮次，UI 应显示"已取消"而非报错。
+    #[error("已取消本轮生成")]
+    Cancelled,
 }
 
 #[derive(Debug, Clone)]
@@ -99,6 +103,12 @@ pub struct Agent {
     turn_no: u64,
     started: bool,
     compacted_groups: u64,
+    /// 取消标志。UI 点"停止"置 `true`，本回合在下一个检查点退出。
+    ///
+    /// 用 `Arc<AtomicBool>` 而不是 channel：停止是幂等**状态**而非消息，
+    /// 置位多次与置位一次等价；channel 还需要额外一次调度才能被看到，
+    /// 而工具是同步阻塞的，慢一步就意味着白等一次工具执行。
+    cancel: Arc<AtomicBool>,
 }
 
 impl Agent {
@@ -121,6 +131,39 @@ impl Agent {
             turn_no: 0,
             started: false,
             compacted_groups: 0,
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// 取消令牌。UI 持有这个句柄，置 `true` 即请求停止当前回合。
+    ///
+    /// 语义边界：停止**等到**下一个检查点才生效。正在跑的 LLM 请求与正在跑的
+    /// 工具不会被打断（那需要贯穿 provider 与子进程的取消能力），但之后不会
+    /// 再发起新的调用——对用户来说"点了停止就不再往下走"是可接受的，
+    /// 而"点了停止还继续调三次工具"是不可接受的。
+    pub fn cancel_token(&self) -> Arc<AtomicBool> {
+        self.cancel.clone()
+    }
+
+    /// 换成一个外部提供的取消令牌。
+    ///
+    /// 为什么需要：UI 层通常先创建令牌、把它交给停止按钮，再创建 Agent；
+    /// 若 Agent 总是自造令牌，按钮拿到的就是另一个原子量——点了没反应，
+    /// 而这种"没反应"在测试里也不会报错，只会在真机上表现为"停止失效"。
+    pub fn with_cancel_token(mut self, token: Arc<AtomicBool>) -> Self {
+        self.cancel = token;
+        self
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+
+    fn check_cancel(&self) -> Result<(), AgentError> {
+        if self.cancelled() {
+            Err(AgentError::Cancelled)
+        } else {
+            Ok(())
         }
     }
 
@@ -384,6 +427,24 @@ impl Agent {
     // -- 主循环 ------------------------------------------------------------
 
     pub async fn turn(&mut self, input: &str) -> Result<TurnOutcome, AgentError> {
+        // 取消必须"不写历史、不占轮次"：进入前拍快照，取消时原样回滚。
+        // 用包装函数而不是在每个 `?` 前各写一次回滚，是因为回滚点会随主循环
+        // 增删而漂移——集中一处才不会出现"某个新加的检查点忘了回滚"。
+        let mark = (self.history.len(), self.turn_no);
+        match self.run_turn(input).await {
+            Err(AgentError::Cancelled) => {
+                self.history.truncate(mark.0);
+                self.turn_no = mark.1;
+                self.emit(AgentEvent::Notice("已取消本轮生成。".into()));
+                Err(AgentError::Cancelled)
+            }
+            other => other,
+        }
+    }
+
+    async fn run_turn(&mut self, input: &str) -> Result<TurnOutcome, AgentError> {
+        // 上一回合遗留的取消标志在这里拦下：否则"停止"会把下一回合一起吞掉。
+        self.check_cancel()?;
         self.turn_no += 1;
         let turn = self.turn_no;
         self.history.push(user_message(input));
@@ -445,6 +506,7 @@ impl Agent {
         let text;
 
         loop {
+            self.check_cancel()?;
             if steps >= self.cfg.max_steps {
                 return Err(AgentError::StepBudget(self.cfg.max_steps));
             }
@@ -476,6 +538,10 @@ impl Agent {
                 .map_err(|e| AgentError::Llm(e.to_string()))?;
             usage.prompt_tokens += completion.usage.prompt_tokens;
             usage.completion_tokens += completion.usage.completion_tokens;
+
+            // 请求期间用户可能已经点了停止：结果照收（token 已花掉），
+            // 但不再据此发起任何工具调用，直接退回给 UI 显示"已取消"。
+            self.check_cancel()?;
 
             let content = completion.content.clone().unwrap_or_default();
             let calls = completion.tool_calls.clone();
@@ -559,6 +625,27 @@ impl Agent {
             tool_call_id: Some(id.to_string()),
         };
 
+        // 一次响应里可能带多个工具调用，用户可能在中间点了停止：
+        // 剩下的不再执行。这条消息会随整回合回滚，只用于让 UI 轨迹有交代。
+        if self.cancelled() {
+            return tool_msg(&call.id, "（用户已停止，本次调用未执行）".to_string());
+        }
+
+        // 工具不存在必须**先报**，不能交给风险判定兜底。
+        // 旧路径把未知工具当 `Critical` 去走审批，用户看到的是"未获审批"——
+        // 一个"根本没这个工具"的问题被说成"风险太高被拒"，归因完全错位。
+        let Some(tool) = self.registry.get(&call.name) else {
+            let msg = format!("工具 `{}` 不存在（可能在装配后被卸载）", call.name);
+            self.emit(AgentEvent::ToolEnd {
+                turn,
+                tool: call.name.clone(),
+                ok: false,
+                preview: msg.clone(),
+                duration_ms: 0,
+            });
+            return tool_msg(&call.id, msg);
+        };
+
         let mut args: Value = match serde_json::from_str(&call.arguments) {
             Ok(v) => v,
             Err(e) => {
@@ -615,6 +702,18 @@ impl Agent {
 
         let mut blocked: Option<String> = d.deny.clone().map(|r| format!("被组件拒绝：{r}"));
 
+        // 参数校验放在组件改写之后：让 modify 补参数算数（这正是它的用途）。
+        // 放在审批之前：缺参的调用注定失败，不该再打断用户要一次点击。
+        if blocked.is_none() {
+            let missing = self.registry.missing_required(&call.name, &args);
+            if !missing.is_empty() {
+                blocked = Some(format!(
+                    "缺少必填参数：{}（本次未执行）",
+                    missing.join("、")
+                ));
+            }
+        }
+
         if blocked.is_none() && (d.requires_approval() || risk.needs_approval()) {
             let req = ApprovalRequest {
                 tool: call.name.clone(),
@@ -630,16 +729,10 @@ impl Agent {
 
         let result = match blocked {
             Some(reason) => ToolResult::failure(reason),
-            None => match self.registry.get(&call.name) {
-                Some(tool) => {
-                    let ctx = self.tool_ctx(turn);
-                    tool.call(&ctx, args).await
-                }
-                None => ToolResult::failure(format!(
-                    "工具 `{}` 不存在（可能在装配后被卸载）",
-                    call.name
-                )),
-            },
+            None => {
+                let ctx = self.tool_ctx(turn);
+                tool.call(&ctx, args).await
+            }
         };
 
         let result = self.cap_output(result);
