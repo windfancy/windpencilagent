@@ -33,6 +33,7 @@ pub mod group;
 pub mod manifest;
 pub mod registry;
 pub mod runtime;
+pub mod tool;
 pub mod version;
 
 pub use group::{
@@ -46,6 +47,7 @@ pub use manifest::{
 };
 pub use registry::{RegisterError, ToolSchemaLite, GroupRegistry};
 pub use runtime::{GroupRuntime, HttpClient, HttpRequest, HttpResponse};
+pub use tool::{Tool, ToolCtx, ToolResult};
 pub use version::SemVer;
 
 /// 契约层统一错误类型。

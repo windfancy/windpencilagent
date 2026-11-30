@@ -7,6 +7,7 @@ license.workspace = true
 description = "基座装配引擎：配置 / 契约宿主 / 工具装配 / 会话构建 / UI 快照"
 
 [dependencies]
+wpa-core = { path = "../wpa-core" }
 wpa-api = { path = "../wpa-api" }
 kern-core = { path = "../kern-core" }
 base-llm = { path = "../base-llm" }

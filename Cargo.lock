@@ -7399,6 +7399,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "wpa-core"
+version = "0.1.5"
+dependencies = [
+ "async-trait",
+ "base-llm",
+ "kern-core",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+ "tokio",
+ "wasm-host",
+ "wpa-api",
+]
+
+[[package]]
 name = "wpa-desktop"
 version = "0.1.5"
 dependencies = [
@@ -7451,6 +7466,7 @@ dependencies = [
  "tree-core",
  "workspace-core",
  "wpa-api",
+ "wpa-core",
  "wpa-kit",
  "x509-parser",
 ]

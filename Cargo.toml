@@ -22,6 +22,7 @@ members = [
     "crates/wpa-desktop",
     "crates/wpa-cli",
     "crates/wasm-host",
+    "crates/wpa-core",
 ]
 
 # 依赖方向铁律（CI 检查）：

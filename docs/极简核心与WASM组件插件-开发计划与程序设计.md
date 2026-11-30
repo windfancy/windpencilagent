@@ -1,8 +1,8 @@
 # windpencilagent 极简核心与 WASM 组件插件 — 开发计划与程序设计
 
-> 版本：v0.6（Phase 1 第一段收口：超时夹具 + 覆盖式能力配置 + trap 后重建）· 日期：2026-11-30
-> 状态：**Phase 1 第一段完成**——WIT 契约 + 三层 world 宿主 + 能力闸门 + 超时隔离 + 61 项测试全绿。
-> 下一步：`wpa-core`（ReAct 主循环 + 4 内置工具 + 事件总线）。
+> 版本：v0.7（Phase 1 第二段收口：`wpa-core` 极简内核 + 四内置工具 + 组件工具适配）· 日期：2026-11-30
+> 状态：**Phase 1 完成**——WIT 契约 + 三层 world 宿主 + 能力闸门 + 超时隔离 + 极简内核，129 项测试全绿。
+> 下一步：Phase 2（首个组件迁移：`todo` / `guard` 双组件端到端）+ P0-4 characterization 基线抄写。
 > 目标：把基座收敛为「pi 式极简内核」，全部专业能力以 WASM 组件插件外挂。
 
 ### 已确认的四项决策（2026-11-30）
@@ -802,7 +802,7 @@ S2 与 S4 必须写进 `wasm-host` 的 `HostConfig`，并在对应阶段做成**
 
 ---
 
-## 11. 实现进展（Phase 0 / Phase 1 第一段）
+## 11. 实现进展（Phase 1 第一段 + 第二段）
 
 > 本节记录**已经写进代码并被测试覆盖**的部分，与上文设计稿区分开：上文是目标，本节是现状。
 
@@ -823,8 +823,14 @@ S2 与 S4 必须写进 `wasm-host` 的 `HostConfig`，并在对应阶段做成**
 | **覆盖式能力配置** | `policy.rs` `resolve(world, Option<&[String]>)` + `optional_ceiling()` + 六个 import 逐调用查 `caps` | 11 lib 单测 + e2e `capability_config_narrows_full_world` |
 | **epoch 超时夹具** | `fixtures/loop-component`（`loop.wasm`，按载荷死循环） | e2e：`tests/e2e_timeout.rs` 3 项 |
 | **trap 后实例重建** | `host.rs` `Inner`/`acquire()`/`poisoned` + `AuditKind::Reload` | e2e `instance_still_works_after_timeout` |
+| **工具契约** | `wpa-api/src/tool.rs`：`Tool` / `ToolCtx` / `ToolResult`（纯数据，不依赖运行时句柄） | 与 `ApiTool` 语义一致，装配期单向适配 |
+| **极简内核** | `crates/wpa-core`：`agent.rs`（ReAct）+ `prompt.rs` + `registry.rs` + `events.rs` + `approval.rs` + `policy.rs` | 15 lib + 9 e2e |
+| **内置四工具** | `wpa-core/src/tools/{fs,bash}.rs`：`read/write/edit/bash` | 14 项行为断言（越界 / 只读 / 唯一匹配 / 超时真杀进程 / 高危命令） |
+| **组件工具适配** | `wpa-core/src/component.rs`：`ToolSpec → Tool`，`spawn_blocking` 隔离同步调用 | 由组件 deny e2e 间接覆盖 |
+| **薄 façade** | `wpa-engine/src/minimal.rs`：`minimal_agent(&AppConfig, opts)` | 1 单测（无模型 → 显式报错） |
 
-**测试总数：61**（45 lib + 2 base e2e + 5 hook e2e + 6 full e2e + 3 timeout e2e）。`cargo clippy -p wasm-host --all-targets -D warnings` 无告警。
+**测试总数：129**（wasm-host 61 + wpa-api 30 + wpa-core 24 + wpa-engine 14；wpa-api/wpa-engine 为原有测试）。
+`cargo clippy -p wpa-core -p wpa-api -p wpa-engine --all-targets -D warnings` 无告警；`cargo check --workspace` 通过。
 
 ### 11.2 实现中发现的约束（写契约时必须知道）
 
@@ -843,13 +849,19 @@ S2 与 S4 必须写进 `wasm-host` 的 `HostConfig`，并在对应阶段做成**
 11. **`classify_trap` 必须遍历 source 链**。`wasmtime::Error` 顶层 Display 只有 `error while executing at wasm backtrace: ...`，`wasm trap: interrupt` 在最底层；只看 `to_string()` 会把所有超时误判成普通崩溃（第一版就是这么写的，被 `e2e_timeout` 抓出来）。现按 `Error::source()` 逐层匹配 `interrupt` / `epoch` / `fuel`。
 12. **能力配置必须是覆盖式，否则"只开一项"无法表达**。`None`（未配置）= world 默认全给；`Some([])` = 除结构件全关；`Some([...])` = 列表 ∩ 上限。同时 `session` 是结构件（standard/full 组件必然 import 它，关掉等于关掉整个组件），配置里写不写都会被补齐。
 13. **"注册 ≠ 授权"必须在调用路径上兑现**。full world 的六个 import 必须全部注册（少一个就实例化失败），所以能力开关不能靠 linker 裁剪，只能每个 import 入口先查 `ComponentState::caps`。`log` 的 WIT 返回值是 void、无从回报，未授权时静默丢弃（装载审计里已写明生效集）；`tools.list_tools` 未授权返回空列表而不是给一份调不动的清单。
+14. **组件工具调用必须离开 async worker**。`ComponentHost::call` 是同步的（Store 需要 `&mut` 且已加锁），直接在 async 里调用会占住一个 runtime worker 长达组件超时时间（默认 30s），期间取消、UI 心跳全部停摆。适配层一律 `tokio::task::spawn_blocking`。
+15. **内置工具的 `ToolCtx` 必须是纯数据**。若把 `GroupRuntime`（HTTP/存储句柄）塞进工具上下文，`read`/`bash` 就被迫依赖装配层，`wpa-api` 也再无法被独立 workspace 的树引用。因此 `wpa-api::Tool` 与 `ApiTool` **并列而非合并**，由 `wpa-core` 做单向适配。
+16. **上下文压缩必须按"组"丢**。一条 user 消息 + 其后的 assistant/tool 消息是一组；按条丢会留下孤立的 `tool` 结果，provider 直接 400。压缩前还要过 `before-compact` 检查点——组件可能正是靠历史工作的（deny 即放弃压缩）。
+17. **审批默认必须是 DenyAll**。内核对高危工具（`bash`）无条件走审批，而审批通道默认不存在 ⇒ 默认不可用。"忘了配审批"的后果必须是"高危工具不可用"，不能是"整台机器随便跑"。`AllowAll` 只在 `auto_approve` 显式开启时装配，并在 warnings 里写明。
 
 ### 11.3 尚未实现的部分
 
 - **能力提供者尚未接入**：`http` / `process` / `tools` 三个闸门已就位但默认拒绝，真正实现（net-core 的 HTTP、shell-core 的进程、toolkit-core 的工具表）要由 `wpa-core` 注入；`log` 已转发到审计总线，`kv` 已落盘，`filesystem` 由宿主自带 `FsPolicy` 直接执行。
 - **超时与恢复已覆盖**：`fixtures/loop-component` 按载荷进入死循环，`e2e_timeout.rs` 断言三件事——工具调用返回 `HostError::Timeout` 且耗时可预期、钩子超时按 `pass` 处理、trap 后实例被重建且后续调用正常。
 - **D2（hook 与工具分 Store）没有走"分 Store"路线**：改为"禁止重入"——`in_hook` 标志拒绝钩子内 `tools.invoke`，全局 `DepthGuard` 把回调深度锁在 1，两者叠加后不可能在同一把 Store 锁上重入。代价是零额外内存（不用每组件两个实例），已由 `hook_cannot_invoke_tools` 覆盖。
-- **`kv` 每次 set 全量重写整个 JSON**：字段多了会抖（一次 set = 一次全量序列化 + 写盘）。当前规模（几十个键）可接受，等 `wpa-core` 真用起来再改成"追加日志 + 周期压缩"。
-- **`wpa-core` 未建**：ReAct 主循环、4 个内置工具（read/write/edit/bash）、事件总线、`wpa-engine` 薄 façade 都还没开始，属于 Phase 1 第二段。
+- **`kv` 每次 set 全量重写整个 JSON**：字段多了会抖（一次 set = 一次全量序列化 + 写盘）。当前规模（几十个键）可接受，等组件真正高频读写再改成"追加日志 + 周期压缩"。
+- **`wpa-core` 已建，但只到"能跑"的程度**：ReAct 循环、四内置工具、事件总线、组件工具适配、薄 façade 都已落地并有测试；**未做**的是——取消（`CancelToken`）、流式输出（`LlmStreaming` 已存在但内核只用 `complete`）、`spill` 大输出落盘（当前只有截断）、以及把 `http/process/tools` 三个能力闸门接到真实服务实现（`ComponentServices` 仍默认全拒）。
+- **旧内核仍在**：`agent-core`（3.7k 行 `chat.rs`）与 `wpa-engine` 的大量旧模块照常编译运行，桌面/CLI 目前走的还是旧链路。新内核通过 `wpa_engine::minimal_agent` 可独立装配，**切换入口留到 P4**（否则 UI 与内核同时改，问题无法归因）。
+- **characterization 基线仍未抄**：P0-4 要求的"删 crate 前先固化行为断言"还没做。`agent-core` 的 181 项测试目前是唯一行为参照，删它之前必须先抄。
 
 

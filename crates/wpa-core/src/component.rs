@@ -1,0 +1,126 @@
+//! 组件工具适配：把 `wasm-host` 的 [`ToolSpec`] 接成 [`wpa_api::Tool`]。
+//!
+//! 内核只认识 `Tool`，不认识组件；这层适配是**唯一**把二者粘起来的地方。
+//!
+//! ## 为什么要 `spawn_blocking`
+//!
+//! `ComponentHost::call` 是同步的（Store 需要 `&mut`，且已由宿主加锁）。
+//! 直接在 async 上下文里调用会占住一个 runtime worker 长达组件超时时间，
+//! 期间其它任务（含取消、UI 心跳）全部停摆。所以每次调用都甩到阻塞线程池。
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use serde_json::{json, Value};
+use wasm_host::{ComponentHost, ComponentRequest, DetailBody, ToolSpec};
+use wpa_api::{RiskTier, Tool, ToolCtx, ToolResult};
+
+use crate::approval::parse_risk;
+
+pub struct ComponentTool {
+    host: Arc<ComponentHost>,
+    component: String,
+    spec: ToolSpec,
+    schema: Value,
+}
+
+impl ComponentTool {
+    /// 构造失败 = schema 不是合法 JSON。装载期就报错，不留到调用时才炸。
+    pub fn new(host: Arc<ComponentHost>, component: &str, spec: ToolSpec) -> Result<Self, String> {
+        let schema: Value = serde_json::from_str(&spec.input_schema).map_err(|e| {
+            format!(
+                "组件 `{component}` 的工具 `{}` 的 input-schema 不是合法 JSON：{e}",
+                spec.name
+            )
+        })?;
+        if !schema.is_object() {
+            return Err(format!(
+                "组件 `{component}` 的工具 `{}` 的 input-schema 必须是 JSON 对象",
+                spec.name
+            ));
+        }
+        Ok(Self {
+            host,
+            component: component.to_string(),
+            spec,
+            schema,
+        })
+    }
+
+    pub fn component_id(&self) -> &str {
+        &self.component
+    }
+}
+
+#[async_trait]
+impl Tool for ComponentTool {
+    fn name(&self) -> &str {
+        &self.spec.name
+    }
+
+    fn brief(&self) -> String {
+        if self.spec.brief.trim().is_empty() {
+            self.spec.description.clone()
+        } else {
+            self.spec.brief.clone()
+        }
+    }
+
+    fn description(&self) -> String {
+        if self.spec.description.trim().is_empty() {
+            self.spec.brief.clone()
+        } else {
+            self.spec.description.clone()
+        }
+    }
+
+    fn input_schema(&self) -> Value {
+        self.schema.clone()
+    }
+
+    fn risk(&self) -> RiskTier {
+        parse_risk(&self.spec.risk)
+    }
+
+    async fn call(&self, ctx: &ToolCtx, args: Value) -> ToolResult {
+        let host = self.host.clone();
+        let id = self.component.clone();
+        let tool = self.spec.name.clone();
+        let args = serde_json::to_string(&args).unwrap_or_else(|_| "{}".into());
+
+        // 把本回合的授权面同步给宿主：组件读到的 `turn-context.scope`
+        // 必须来自内核，而不是组件自己声明的东西。
+        host.set_scope(ctx.scope.clone(), ctx.denylist.clone());
+
+        let joined = tokio::task::spawn_blocking(move || {
+            host.call(&id, ComponentRequest { tool, args })
+        })
+        .await;
+
+        match joined {
+            Ok(Ok(reply)) => {
+                let detail = match reply.detail {
+                    Some(DetailBody::Json(s)) => serde_json::from_str(&s).ok(),
+                    Some(DetailBody::Text(s)) => Some(json!({ "text": s })),
+                    Some(DetailBody::FileRef(f)) => Some(json!({
+                        "path": f.path, "mime": f.mime, "bytes": f.bytes
+                    })),
+                    None => None,
+                };
+                let mut r = if reply.ok {
+                    ToolResult::success(reply.summary)
+                } else {
+                    ToolResult::failure(reply.summary)
+                };
+                r.detail = detail;
+                r.duration_ms = reply.duration_ms;
+                r
+            }
+            Ok(Err(e)) => ToolResult::failure(format!("组件 `{}` 调用失败：{e}", self.component)),
+            Err(e) => ToolResult::failure(format!(
+                "组件 `{}` 调用被中断（阻塞任务失败）：{e}",
+                self.component
+            )),
+        }
+    }
+}

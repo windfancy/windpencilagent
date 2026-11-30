@@ -1672,6 +1672,21 @@ impl ComponentHost {
         core::mem::take(&mut guard.store.data_mut().notes)
     }
 
+    /// 取走**所有**组件在本回合注入的注记，按组件 id 排序拼接。
+    ///
+    /// 核心不应该知道有哪些组件（否则每装一个组件就得同步改核心），
+    /// 所以提供一个"全取"入口；单个组件仍可用 [`Self::take_notes`]。
+    pub fn drain_notes(&self) -> Vec<String> {
+        let loaded: Vec<Arc<Loaded>> = self.loaded.read().unwrap().values().cloned().collect();
+        let mut out = Vec::new();
+        for l in loaded {
+            if let Ok(mut guard) = self.acquire(&l) {
+                out.extend(core::mem::take(&mut guard.store.data_mut().notes));
+            }
+        }
+        out
+    }
+
     /// 健康度快照，供 UI「组件」页展示。
     pub fn health(&self) -> Vec<Health> {
         let loaded = self.loaded.read().unwrap();

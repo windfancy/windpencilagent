@@ -21,6 +21,7 @@ pub mod task_tool;
 pub mod tools;
 pub mod domain;
 pub mod embedder;
+pub mod minimal;
 
 pub use base::{
     apply_net_settings, assemble, build_session, Base, SessionInfo, SessionOpts,
@@ -29,6 +30,7 @@ pub use config::{AppConfig, ChangeSet, ConfigSection};
 pub use config_schema::{cards, field, fields, Card, ConfigPage, Field, FieldKind};
 pub use context::{fit_text, Budget, ContextPlan};
 pub use host::{BaseRuntime, TreeReport};
+pub use minimal::{attach, minimal_agent, MinimalOpts};
 pub use registry::{EntryRecord, GroupRecord, ToolRegistry};
 pub use plugin_rt::{factory as plugin_host_factory, PluginEnv};
 pub use snapshot::{CapGroupRow, DomainCardRow, ModelRow, SkillRow, Snapshot, SpaceRow, ToolRow};
