@@ -20,6 +20,20 @@ pub enum AgentEvent {
         turn: u64,
         text: String,
     },
+    /// 流式增量（仅支持 SSE 的 provider 会发）。
+    ///
+    /// 与 [`AgentEvent::AssistantText`] **不是**二选一：增量用于逐字上屏，
+    /// 最终文本在流结束后照常发一次。前端若用增量拼气泡，收到最终文本时
+    /// 应当**替换**而不是追加——否则同一段话会出现两遍。
+    AssistantDelta {
+        turn: u64,
+        delta: String,
+    },
+    /// 模型原生推理（reasoning / thinking）。只用于展示，不回注历史。
+    Reasoning {
+        turn: u64,
+        text: String,
+    },
     /// 工具即将执行（已过策略与审批，或即将进入审批）。
     ToolStart {
         turn: u64,
@@ -48,6 +62,8 @@ impl AgentEvent {
         match self {
             Self::TurnStart { turn }
             | Self::AssistantText { turn, .. }
+            | Self::AssistantDelta { turn, .. }
+            | Self::Reasoning { turn, .. }
             | Self::ToolStart { turn, .. }
             | Self::ToolEnd { turn, .. }
             | Self::TurnEnd { turn, .. } => *turn,

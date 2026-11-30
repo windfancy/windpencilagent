@@ -1,12 +1,11 @@
 # windpencilagent 极简核心与 WASM 组件插件 — 开发计划与程序设计
 
-> 版本：v0.13（Phase 2 第六项：P4 首步——组件目录装配进产品入口）· 日期：2026-11-30
-> 状态：**P4 首步完成**——`[components]` 配置分区（8 个可调项全部进设置卡片）、
-> `load_components` / `install_components` 装配路径、`windpencilagent-cli components`
-> 自检入口均已落地并用真实组件验证；期间修掉两个**产品级**缺陷：
-> 清单只扫顶层（真组件全被误判"没写清单"）与 session 状态不落盘（重启即丢）。
-> 194 项测试通过（含本轮新增 6 项装配 e2e + 2 项清单单测）。
-> 下一步：把 `wpa-desktop` 的会话链路切到 `minimal_agent`（P4 第二步）。
+> 版本：v0.14（Phase 2 第七项：P4 第二步之一——会话外壳五件套 + 迁移对照表）· 日期：2026-11-30
+> 状态：**P4 第二步已拆解**——旧会话 26 项能力逐条判定去向（8 项已具备 / 6 项内核必须补 /
+> 3 项部分 / 5 项转组件 / 4 项砍或延后），见 `docs/会话链路迁移对照-P4第二步.md`；
+> 其中"会话外壳"五件套（提示词注入、占用估算、会话快照、流式增量、推理展示）已在内核落地，
+> 204 项测试通过。`engine_thread` **未动**——先补齐剩余三件（审批桥/工具面过滤/工作区解析器）。
+> 下一步：P4-2a 剩余三项，之后才是切 UI 会话链路。
 > 目标：把基座收敛为「pi 式极简内核」，全部专业能力以 WASM 组件插件外挂。
 
 ### 已确认的四项决策（2026-11-30）
@@ -1044,12 +1043,30 @@ S2 与 S4 必须写进 `wasm-host` 的 `HostConfig`，并在对应阶段做成**
    与 full world 的 `kv.set` 走同一条 `kv_persist`；`set` 在 WIT 里没有错误通道，
    落盘失败只能记审计，这一点写在代码注释里。
 
+#### P4 第二步之一：会话外壳五件套
+
+切换 UI 会话链路前，内核必须补的不是"工具"，而是**会话外壳**——它们都涉及主循环
+或事件语义，组件替不了。逐条判定见 `docs/会话链路迁移对照-P4第二步.md`（26 项能力）。
+
+本轮先做掉其中五件（`wpa-core/tests/shell.rs` 6 项断言）：
+
+| 能力 | 落点 | 关键决定 |
+|---|---|---|
+| 提示词注入 | `with_persona` / `with_prompt_sections` | 顺序 = persona → 骨架 → 注入段 → 工具表；内核不排序，顺序由装配层定（内核不知道哪段是红线） |
+| 占用估算 | `context_tokens()` | 与旧口径一致（中文 2、ASCII 1/4）。与 `usage` 严格分开：一个是"占用"，一个是"花费" |
+| 会话快照 | `snapshot` / `export_session` / `restore_session` | 内核只管形状；恢复是**整体替换**，且校验孤立 tool 消息（provider 唯一会直接 400 的形状错误） |
+| 流式增量 | `AgentEvent::AssistantDelta` | provider 侧 `as_streamer()` 一直存在但从未被调用；增量与最终文本**都发**，前端收到最终文本应替换而非追加 |
+| 推理展示 | `AgentEvent::Reasoning` | 只展示、不回注历史（回注会让模型复述自己的草稿，且各家格式不兼容） |
+
+一个刻意的边界：**内核不落盘**。`export_session()` 只给 JSON 文本，写到哪、什么时候清，
+由装配层决定；内核一旦认识"会话目录"，就又要为一个产品形态背一份 IO 逻辑。
+
 #### 测试规模
 
-`wasm-host` 67（51 lib + 16 e2e）+ `wpa-api` 30 + `wpa-core` 71
-（20 lib + 8 baseline + 9 react + 14 tools + 5 todo + 8 plan + 4 combo + 3 backflow）
+`wasm-host` 67（51 lib + 16 e2e）+ `wpa-api` 30 + `wpa-core` 81
+（24 lib + 8 baseline + 9 react + 14 tools + 5 todo + 8 plan + 4 combo + 3 backflow + 6 shell）
 + `wpa-engine` 本轮相关 26（13 策略/装配 + 7 出站 e2e + 6 组件装配 e2e）
-= **194 项**通过。
+= **204 项**通过（本轮新增 10 项：4 项 token 估算 + 6 项会话外壳）。
 （`wpa-engine` 的旧模块单测 103 项、其中 30 项在本机沙箱内失败：它们写 `%APPDATA%`
 下的配置目录被拒（os error 5），与本轮改动无关，属于既有环境问题。）
 

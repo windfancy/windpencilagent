@@ -24,6 +24,7 @@ use std::sync::Arc;
 use base_llm::{
     system_message, user_message, ChatMessage, ChatRole, CompletionUsage, LlmProvider, ToolCall,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use wasm_host::{ComponentHost, Decision, EventKind, PluginEvent};
 use wpa_api::{RiskTier, ToolCtx, ToolResult};
@@ -50,6 +51,55 @@ pub enum AgentError {
     /// 用户主动停止。**不是失败**：不写历史、不占轮次，UI 应显示"已取消"而非报错。
     #[error("已取消本轮生成")]
     Cancelled,
+    /// 会话快照的序列化/校验失败。
+    #[error("{0}")]
+    Session(String),
+}
+
+/// 会话快照。字段刻意少：只保留"重放这一轮对话必须知道的东西"。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionSnapshot {
+    pub session_id: String,
+    /// 已完成的回合数。恢复后下一回合从这里继续加一，
+    /// 否则组件看到的回合号会从头开始，"本回合新增"这类增量逻辑会算错。
+    pub turn: u64,
+    pub history: Vec<ChatMessage>,
+}
+
+/// 校验历史形状：`tool` 消息必须能对应到前面某个 `assistant.tool_calls` 的 id。
+///
+/// 只做这一条——它是 provider 唯一会直接判 400 的形状错误，其余（空内容、
+/// 角色交替）各家宽容度不同，内核不该替 provider 定规矩。
+fn validate_history(history: &[ChatMessage]) -> Result<(), AgentError> {
+    let mut open: Vec<&str> = Vec::new();
+    for (i, m) in history.iter().enumerate() {
+        match m.role {
+            ChatRole::Assistant => {
+                if let Some(calls) = &m.tool_calls {
+                    for c in calls {
+                        open.push(c.id.as_str());
+                    }
+                }
+            }
+            ChatRole::Tool => {
+                let id = m.tool_call_id.as_deref().unwrap_or_default();
+                if id.is_empty() {
+                    return Err(AgentError::Session(format!(
+                        "第 {i} 条 tool 消息缺少 tool_call_id"
+                    )));
+                }
+                if let Some(pos) = open.iter().position(|x| *x == id) {
+                    open.remove(pos);
+                } else {
+                    return Err(AgentError::Session(format!(
+                        "第 {i} 条 tool 消息的 id `{id}` 没有对应的 assistant 调用"
+                    )));
+                }
+            }
+            ChatRole::System | ChatRole::User => {}
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -97,6 +147,13 @@ pub struct Agent {
     read_only: bool,
 
     history: Vec<ChatMessage>,
+    /// 角色设定（领域 persona）。装配期定，回合内不变。
+    persona: String,
+    /// 装配层注入的提示词段（领域工作范式/红线、空间记忆、阶段状态……）。
+    ///
+    /// 内核只负责**摆放位置**，不理解段的含义，也不认识产生它们的子系统；
+    /// 这样领域包/记忆/技能都能换成组件，提示词骨架不用跟着改。
+    prompt_sections: Vec<String>,
     /// 本回合组件注入的上下文注记（跨检查点累积，回合结束清空）。
     notes: Vec<String>,
     /// `turn-end` 给出的后续消息，下一回合开头作为用户消息注入。
@@ -127,6 +184,8 @@ impl Agent {
             denylist: Vec::new(),
             read_only: false,
             history: Vec::new(),
+            persona: String::new(),
+            prompt_sections: Vec::new(),
             notes: Vec::new(),
             pending_follow_ups: Vec::new(),
             turn_no: 0,
@@ -214,6 +273,24 @@ impl Agent {
 
     pub fn with_host(mut self, host: Arc<ComponentHost>) -> Self {
         self.host = Some(host);
+        self
+    }
+
+    /// 角色设定（领域 persona）。放在骨架**之前**：先定"你是谁"，再讲"怎么做"。
+    ///
+    /// 传空串等于不设，骨架会顶上——不要让领域包用一句"你是助手"覆盖掉
+    /// 骨架里的工作方式，那会把 ReAct 约束一起抹掉。
+    pub fn with_persona(mut self, persona: impl Into<String>) -> Self {
+        self.persona = persona.into();
+        self
+    }
+
+    /// 追加提示词段（领域工作范式/红线、空间记忆、阶段状态、知识目录……）。
+    ///
+    /// 顺序即优先级：装配层按"先约束、后素材"排好再传进来，内核不再排序——
+    /// 内核不知道哪段是约束、哪段是素材，猜错就会把红线排到工作范式后面。
+    pub fn with_prompt_sections(mut self, sections: impl IntoIterator<Item = String>) -> Self {
+        self.prompt_sections = sections.into_iter().collect();
         self
     }
 
@@ -348,13 +425,34 @@ impl Agent {
     // -- 上下文 ------------------------------------------------------------
 
     fn system_text(&self) -> String {
+        let mut s = String::new();
+        let persona = self.persona.trim();
+        if !persona.is_empty() {
+            s.push_str(persona);
+            s.push_str("\n\n");
+        }
+        s.push_str(&prompt::system_prompt());
+
+        // 注入段排在骨架之后、工具表之前：工具表是"能做什么"的索引，
+        // 放最后便于模型在读完约束/素材后立刻看到可用手段。
+        for section in &self.prompt_sections {
+            let t = section.trim();
+            if t.is_empty() {
+                continue;
+            }
+            s.push_str("\n\n");
+            s.push_str(t);
+        }
+
         let briefs = self.registry.briefs();
         let list = prompt::render_tool_list(
             briefs
                 .iter()
                 .map(|(n, b, r)| (n.as_str(), b.as_str(), r.as_str())),
         );
-        let mut s = format!("{}\n\n{list}", prompt::system_prompt());
+        s.push_str("\n\n");
+        s.push_str(&list);
+
         if !self.notes.is_empty() {
             s.push_str("\n## 本回合上下文注记\n");
             for n in &self.notes {
@@ -362,6 +460,72 @@ impl Agent {
             }
         }
         s
+    }
+
+    /// 当前上下文占用估算（token）。UI 进度条用。
+    ///
+    /// 口径：系统提示词（含工具表与注入段）+ 全部历史。**不是**累计消耗——
+    /// 累计消耗由 `TurnOutcome.usage` 给出。两者混用会让进度条显示 200%，
+    /// 而用户看到的是"上下文要爆了"的假警报。
+    pub fn context_tokens(&self) -> u64 {
+        let system = crate::tokens::estimate(&self.system_text());
+        let history: usize = self
+            .history
+            .iter()
+            .map(|m| {
+                crate::tokens::estimate(&m.content)
+                    + m.tool_calls
+                        .as_ref()
+                        .map(|cs| cs.iter().map(|c| crate::tokens::estimate(&c.arguments)).sum())
+                        .unwrap_or(0)
+            })
+            .sum();
+        (system + history) as u64
+    }
+
+    // -- 会话快照 ----------------------------------------------------------
+
+    /// 导出当前会话（会话号 + 回合号 + 全部历史）。
+    ///
+    /// 内核**只管形状，不管落盘**：写到哪个文件、用 json 还是 sqlite、什么时候
+    /// 清旧记录，全由装配层决定。内核一旦认识"会话目录"，就又要为一个产品形态
+    /// 背一份 IO 逻辑。
+    pub fn snapshot(&self) -> SessionSnapshot {
+        SessionSnapshot {
+            session_id: self.session_id.clone(),
+            turn: self.turn_no,
+            history: self.history.clone(),
+        }
+    }
+
+    /// 导出成 JSON 文本（落盘/跨进程传递用）。
+    pub fn export_session(&self) -> Result<String, AgentError> {
+        serde_json::to_string(&self.snapshot())
+            .map_err(|e| AgentError::Session(format!("会话序列化失败：{e}")))
+    }
+
+    /// 从 [`Agent::export_session`] 的产物恢复。
+    ///
+    /// 恢复是**整体替换**而非合并：会话号、回合号、历史一起换掉。
+    /// 合并会让"打开旧会话"变成"把旧会话接到当前对话后面"，
+    /// 历史里出现两段互不相关的 tool 链，provider 会直接判 400。
+    ///
+    /// 恢复前会校验历史形状（tool 消息必须紧跟带 `tool_call_id` 的调用），
+    /// 因为一份被手工编辑过的会话文件若带着孤立 tool 消息，错误会迟到一个
+    /// 完整回合之后才由 provider 报出来，届时归因已经很难。
+    pub fn restore_session(&mut self, json: &str) -> Result<(), AgentError> {
+        let snap: SessionSnapshot = serde_json::from_str(json)
+            .map_err(|e| AgentError::Session(format!("会话反序列化失败：{e}")))?;
+        validate_history(&snap.history)?;
+        self.session_id = snap.session_id;
+        self.turn_no = snap.turn;
+        self.history = snap.history;
+        // 恢复后不再补发 agent-start：那是"新会话开始"的语义，
+        // 旧会话恢复时组件不该被要求重新初始化（它们的状态本来就还在 kv 里）。
+        self.started = true;
+        self.notes.clear();
+        self.pending_follow_ups.clear();
+        Ok(())
     }
 
     fn build_messages(&self) -> Vec<ChatMessage> {
@@ -545,11 +709,30 @@ impl Agent {
             // before-llm 的 steer 已经进历史；重新构建一次，保证模型看到的就是最新上下文。
             let messages = self.build_messages();
             let schemas = self.registry.schemas();
-            let completion = self
-                .provider
-                .complete(&messages, &schemas)
-                .await
-                .map_err(|e| AgentError::Llm(e.to_string()))?;
+            // 流式优先：provider 支持 SSE 就逐字上屏（UI 才有"正在打字"的反馈），
+            // 不支持则退回一次返回。两条路径产出同一个 `Completion`，后续逻辑不分叉。
+            //
+            // 为什么把 provider / sink 先 clone 出来：`as_streamer()` 借的是 provider，
+            // 而 await 期间不能同时持有 `&mut self`。克隆 Arc 是为了让借用在本地结束。
+            let provider = self.provider.clone();
+            let sink = self.sink.clone();
+            let completion = match provider.as_streamer() {
+                Some(streamer) => {
+                    let on_delta = move |d: &str| {
+                        if let Some(sink) = &sink {
+                            sink(&AgentEvent::AssistantDelta {
+                                turn,
+                                delta: d.to_string(),
+                            });
+                        }
+                    };
+                    streamer
+                        .stream_complete(&messages, &schemas, &on_delta)
+                        .await
+                }
+                None => provider.complete(&messages, &schemas).await,
+            }
+            .map_err(|e| AgentError::Llm(e.to_string()))?;
             usage.prompt_tokens += completion.usage.prompt_tokens;
             usage.completion_tokens += completion.usage.completion_tokens;
 
@@ -559,6 +742,14 @@ impl Agent {
 
             let content = completion.content.clone().unwrap_or_default();
             let calls = completion.tool_calls.clone();
+
+            // 原生推理只用于展示，不回注历史——回注会让下一轮模型把自己
+            // 上一次的草稿当成事实复述，且各家的 reasoning 格式互不兼容。
+            if let Some(r) = completion.reasoning.clone() {
+                if !r.trim().is_empty() {
+                    self.emit(AgentEvent::Reasoning { turn, text: r });
+                }
+            }
 
             let d = self.checkpoint(
                 EventKind::AfterLlm,

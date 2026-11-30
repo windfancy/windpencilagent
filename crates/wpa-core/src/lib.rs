@@ -26,14 +26,16 @@ pub mod policy;
 pub mod prompt;
 pub mod registry;
 pub mod services;
+pub mod tokens;
 pub mod tools;
 
-pub use agent::{Agent, AgentConfig, AgentError, TurnOutcome};
+pub use agent::{Agent, AgentConfig, AgentError, SessionSnapshot, TurnOutcome};
 pub use approval::{AllowAll, AllowList, Approval, ApprovalOutcome, ApprovalRequest, DenyAll};
 pub use component::ComponentTool;
 pub use events::{AgentEvent, EventSink};
 pub use policy::Policy;
 pub use prompt::{system_prompt, PROMPT_VERSION};
+pub use tokens::estimate as estimate_tokens;
 pub use registry::ToolRegistry;
 pub use services::{InvokePolicy, RegistryServices};
 pub use tools::{BashTool, EditTool, ReadTool, WriteTool};
