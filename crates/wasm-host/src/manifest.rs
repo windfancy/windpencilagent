@@ -1,0 +1,322 @@
+//! 组件清单：发现阶段**纯静态**读取 wasm custom section，绝不实例化组件。
+//!
+//! 这是去掉 `pnc-probe.exe` 外部探测进程的前提：组件没有 `DllMain`，清单又是
+//! 编译期写进二进制的一段 JSON，读它不需要跑任何初始化代码。
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+/// 清单所在的 custom section 名（SDK 构建时写入）。
+pub const MANIFEST_SECTION: &str = "wpa.manifest";
+
+/// 稳定层 ABI 前缀：只有 `wpa@1.x` 能被本宿主接受。
+pub const SUPPORTED_ABI_PREFIX: &str = "wpa@1.";
+
+/// 组件清单。字段逐项对齐 `wpa_api::GroupManifest`，少一个就会丢一类装配能力：
+/// `capabilities` 供能力解析、`depends_on` 供拓扑启停、`phases` 供阶段收敛、
+/// `min_host_version` 作版本闸、`hook_priority` 决定钩子在审批链中的位置。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub struct PluginManifest {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub abi: String,
+    #[serde(default)]
+    pub sandbox: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+    #[serde(default)]
+    pub phases: Vec<String>,
+    #[serde(default)]
+    pub min_host_version: Option<String>,
+    #[serde(default)]
+    pub hook_priority: i32,
+}
+
+/// 组件所处的沙箱层。决定 import 面与默认权限集。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum World {
+    /// 零 import：纯计算 / 纯工具。
+    Base,
+    /// 可读写回合上下文、订阅事件。
+    Standard,
+    /// 额外可联网 / 读写文件 / 起进程 / 回调核心工具。
+    Full,
+}
+
+impl World {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim() {
+            "base" => Some(Self::Base),
+            "standard" => Some(Self::Standard),
+            "full" => Some(Self::Full),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Base => "base",
+            Self::Standard => "standard",
+            Self::Full => "full",
+        }
+    }
+
+    /// 降级：清单声明不可识别时按最严处理，绝不"猜一个宽松的"。
+    pub fn most_restrictive() -> Self {
+        Self::Base
+    }
+}
+
+#[derive(Debug, Clone, thiserror::Error)]
+pub enum ManifestError {
+    #[error("缺少 {MANIFEST_SECTION} custom section（不是 wpa 组件或 SDK 未写入清单）")]
+    Missing,
+    #[error("清单 JSON 解析失败：{0}")]
+    Decode(String),
+    #[error("清单字段非法：{0}")]
+    Invalid(String),
+}
+
+/// 从 wasm 字节里读清单。只解析 section 头，不校验也不实例化组件。
+pub fn read_manifest(bytes: &[u8]) -> Result<PluginManifest, ManifestError> {
+    use wasmparser::{Parser, Payload};
+
+    for payload in Parser::new(0).parse_all(bytes) {
+        let payload = match payload {
+            Ok(p) => p,
+            // 二进制损坏不是"没有清单"，但发现阶段不该因一个坏文件中断整轮扫描：
+            // 交给上层的 ScanItem 记成错误态展示。
+            Err(e) => return Err(ManifestError::Decode(format!("wasm 解析失败：{e}"))),
+        };
+        if let Payload::CustomSection(c) = payload {
+            if c.name() == MANIFEST_SECTION {
+                return serde_json::from_slice::<PluginManifest>(c.data())
+                    .map_err(|e| ManifestError::Decode(e.to_string()));
+            }
+        }
+    }
+    Err(ManifestError::Missing)
+}
+
+/// 校验清单并给出该组件的沙箱层。非法即拒绝，不做"尽力而为"的宽容解析。
+pub fn validate(m: &PluginManifest) -> Result<World, ManifestError> {
+    if m.id.trim().is_empty() {
+        return Err(ManifestError::Invalid("id 为空".into()));
+    }
+    if !m.id.contains('.') {
+        return Err(ManifestError::Invalid(format!(
+            "id `{}` 必须带命名空间（形如 file.path_info）",
+            m.id
+        )));
+    }
+    if m.version.trim().is_empty() {
+        return Err(ManifestError::Invalid("version 为空".into()));
+    }
+    if !m.abi.starts_with(SUPPORTED_ABI_PREFIX) {
+        return Err(ManifestError::Invalid(format!(
+            "abi `{}` 不受支持（本宿主只接受 {SUPPORTED_ABI_PREFIX}x）",
+            m.abi
+        )));
+    }
+    let world = World::parse(&m.sandbox).ok_or_else(|| {
+        ManifestError::Invalid(format!(
+            "world `{}` 不可识别（只能是 base / standard / full）",
+            m.sandbox
+        ))
+    })?;
+    if !(-1000..=1000).contains(&m.hook_priority) {
+        return Err(ManifestError::Invalid(format!(
+            "hook-priority {} 越界（-1000..=1000）",
+            m.hook_priority
+        )));
+    }
+    Ok(world)
+}
+
+/// 扫描结果：单个组件可能是好的，也可能是坏的——坏的要能展示出来，不能静默丢。
+#[derive(Debug, Clone)]
+pub struct ScanItem {
+    pub path: PathBuf,
+    pub outcome: Result<PluginManifest, ManifestError>,
+}
+
+/// 递归扫描目录下的 `*.wasm`（不跟随符号链接，避免扫描被引到盘符根）。
+pub fn scan_dir(dir: &Path) -> std::io::Result<Vec<ScanItem>> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let rd = match std::fs::read_dir(&cur) {
+            Ok(rd) => rd,
+            Err(e) if cur != dir => {
+                // 子目录无权限：跳过并继续，不让一个坏目录废掉整轮扫描。
+                let _ = e;
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            let ft = match entry.file_type() {
+                Ok(ft) => ft,
+                Err(_) => continue,
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                stack.push(path);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("wasm") {
+                let outcome = std::fs::read(&path)
+                    .map_err(|e| ManifestError::Decode(e.to_string()))
+                    .and_then(|bytes| read_manifest(&bytes));
+                out.push(ScanItem { path, outcome });
+            }
+        }
+    }
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(out)
+}
+
+/// 文件指纹：与清单一起入账，用于热重载时判断"是否换过二进制"。
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(bytes);
+    // sha2 0.11 的 digest 输出不再实现 LowerHex，手动转十六进制。
+    let raw: &[u8] = digest.as_ref();
+    let mut out = String::with_capacity(raw.len() * 2);
+    for b in raw {
+        use std::fmt::Write;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 构造一个只含 custom section 的合法 core module，用于测试静态读取。
+    fn fake_wasm(section: &str, data: &[u8]) -> Vec<u8> {
+        let mut name = section.as_bytes().to_vec();
+        let mut payload = Vec::new();
+        // LEB128：section 名长度（测试里都 < 128 字节）
+        assert!(name.len() < 128, "测试用 section 名过长");
+        payload.push(name.len() as u8);
+        payload.append(&mut name);
+        payload.extend_from_slice(data);
+
+        let mut out = b"\0asm\x01\x00\x00\x00".to_vec();
+        out.push(0x00); // custom section id
+        // LEB128 长度
+        let mut len = payload.len();
+        loop {
+            let mut byte = (len & 0x7f) as u8;
+            len >>= 7;
+            if len != 0 {
+                byte |= 0x80;
+            }
+            out.push(byte);
+            if len == 0 {
+                break;
+            }
+        }
+        out.extend_from_slice(&payload);
+        out
+    }
+
+    fn manifest_json(id: &str) -> Vec<u8> {
+        format!(
+            r#"{{"id":"{id}","name":"演示","version":"0.1.0","abi":"wpa@1.0.0",
+               "sandbox":"standard","description":"测试","capabilities":["file_read"],
+               "depends-on":[],"phases":[],"hook-priority":10}}"#
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn reads_manifest_from_custom_section() {
+        let wasm = fake_wasm(MANIFEST_SECTION, &manifest_json("file.path_info"));
+        let m = read_manifest(&wasm).expect("应能读到清单");
+        assert_eq!(m.id, "file.path_info");
+        assert_eq!(m.hook_priority, 10);
+        assert_eq!(m.capabilities, vec!["file_read".to_string()]);
+        assert_eq!(validate(&m).unwrap(), World::Standard);
+    }
+
+    #[test]
+    fn missing_section_is_error_not_panic() {
+        let wasm = b"\0asm\x01\x00\x00\x00".to_vec();
+        assert!(matches!(
+            read_manifest(&wasm),
+            Err(ManifestError::Missing)
+        ));
+    }
+
+    #[test]
+    fn validate_rejects_bad_id_abi_and_world() {
+        let mut m = PluginManifest {
+            id: "noslash".into(),
+            version: "0.1.0".into(),
+            abi: "wpa@1.0.0".into(),
+            sandbox: "base".into(),
+            ..Default::default()
+        };
+        assert!(validate(&m).is_err(), "id 缺命名空间必须拒绝");
+
+        m.id = "file.demo".into();
+        m.abi = "wpa@2.0.0".into();
+        assert!(validate(&m).is_err(), "abi 主版本不符必须拒绝");
+
+        m.abi = "wpa@1.0.0".into();
+        m.sandbox = "god".into();
+        assert!(validate(&m).is_err(), "未知 world 必须拒绝（不得猜测）");
+    }
+
+    /// 测试用临时目录：落在 target/ 下（系统 temp 在受限环境可能不可写）。
+    fn tmp_dir(tag: &str) -> std::path::PathBuf {
+        let base = std::env::var("CARGO_TARGET_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| {
+                std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target")
+            });
+        base.join("test-tmp").join(tag)
+    }
+
+    #[test]
+    fn scan_ignores_non_wasm_and_reports_broken() {
+        let dir = tmp_dir("scan-basic");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("good.wasm"), fake_wasm(MANIFEST_SECTION, &manifest_json("a.b")))
+            .unwrap();
+        std::fs::write(dir.join("bad.wasm"), b"not wasm").unwrap();
+        std::fs::write(dir.join("readme.txt"), b"x").unwrap();
+
+        let items = scan_dir(&dir).unwrap();
+        assert_eq!(items.len(), 2, "只扫 .wasm，txt 不算组件");
+        let good = items.iter().find(|i| i.path.ends_with("good.wasm")).unwrap();
+        assert!(good.outcome.is_ok());
+        let bad = items.iter().find(|i| i.path.ends_with("bad.wasm")).unwrap();
+        assert!(bad.outcome.is_err(), "坏组件要保留错误态供 UI 展示");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sha256_is_stable() {
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+}

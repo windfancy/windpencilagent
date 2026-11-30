@@ -1,0 +1,33 @@
+[package]
+name = "wasm-host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "WASM 组件宿主：发现/权限/限额/熔断/调用（不认识任何业务词汇）"
+
+[lib]
+name = "wasm_host"
+path = "src/lib.rs"
+
+[dependencies]
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+sha2 = "0.11.2"
+thiserror.workspace = true
+wasmparser = "0.263.0"
+
+# 刻意收窄 feature：默认集会拉入 cache(zstd-sys，需要本地 C 编译) / async / wat，
+# 三者本宿主都用不上，且直接推高 release 体积（见设计文档 §10.4 E5 体积预算）。
+#
+# 绝不引入 wasmtime-wasi：它的 p2 feature 硬绑 `wasmtime/async`，而 async 依赖
+# wasmtime-internal-fiber（含 C 文件，必须 MSVC 编译）。base world 是零 import 的，
+# 组件能力一律走自定义 WIT 接口（wpa:host/*），不需要 WASI。
+# 这样宿主依赖图里没有任何 C 构建脚本，任何机器都能直接编译。
+wasmtime = { version = "44.0.3", default-features = false, features = [
+    "std",
+    "runtime",
+    "cranelift",
+    "component-model",
+] }

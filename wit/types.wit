@@ -1,0 +1,142 @@
+package windpencil:wpa@1.0.0;
+
+// 稳定层类型：wpa@1.x 承诺向后兼容。
+// 改动规则：只能加字段/加变体，不得改名或删除；破坏性变更走 wpa@2.0.0。
+
+interface types {
+  /// 风险档位。`none` 与 `kern_core::RiskLevel::None` 对齐，避免映射时丢档。
+  /// 只有 high/critical 触发人工审批（fail-closed：其余明确免审）。
+  enum risk-tier {
+    none,
+    low,
+    medium,
+    high,
+    critical,
+  }
+
+  record tool-spec {
+    /// 全局唯一工具名，`命名空间.动作`（如 file.read）。
+    name: string,
+    /// 一行摘要，只给 UI 工具列表用，不占模型 token。
+    brief: string,
+    /// 给模型的完整语义描述（何时用、何时不用）。
+    description: string,
+    /// JSON Schema 字符串。WIT 无法表达动态 schema，这里保留为字符串是刻意选择。
+    input-schema: string,
+    /// 能力标签（受控词表），供装配期 resolve-needs 把"要什么"翻译成"用哪个"。
+    capabilities: list<string>,
+    /// 静态典型档位：UI 展示与缺省判定用，真实审批走 risk-for 的参数级判定。
+    risk: risk-tier,
+    /// 是否可与其他工具并行。按参数动态判定时实现方自行保守返回 false。
+    concurrency-safe: bool,
+  }
+
+  record tool-request {
+    tool: string,
+    /// JSON 业务参数：宿主不解析，保持透明。
+    args: string,
+  }
+
+  record file-ref {
+    path: string,
+    mime: string,
+    bytes: u64,
+  }
+
+  /// 结果载荷分流：文本/结构化/文件引用，避免把大文件塞进字符串。
+  variant detail-body {
+    text(string),
+    json(string),
+    file-ref(file-ref),
+  }
+
+  record tool-reply {
+    ok: bool,
+    /// 给模型的精简回显（实现方负责截断）。
+    summary: string,
+    /// 结构化明细（供报告/审计/UI 复核卡片），可空。
+    detail: option<detail-body>,
+    duration-ms: u64,
+  }
+
+  /// 结构化错误，替代裸 string，便于宿主区分"参数错"与"越权"。
+  variant tool-error {
+    invalid-args(string),
+    permission-denied(string),
+    timeout,
+    runtime(string),
+  }
+
+  /// 注入 system prompt 的分段（领域角色/工作范式/技能指引）。
+  /// 组件化后内核提示词不再硬编码任何工具名，靠这里注入。
+  record prompt-section {
+    title: string,
+    body: string,
+    order: u32,
+  }
+
+  /// 配置控件类型。对照 `wpa_engine::config_schema::FieldKind`。
+  /// 注意：现有实现的 Pick/Action（动态候选源）在插件态不存在，一律降级为 enum。
+  /// 区间参数用 tuple，因为 WIT 的 variant case 不能带具名字段。
+  variant field-kind {
+    text,
+    secret,
+    boolean,
+    /// 字符串列表（原 FieldKind::List）。
+    items,
+    path(bool),
+    int(tuple<s64, s64>),
+    float(tuple<f64, f64>),
+    slider(tuple<s64, s64>),
+    /// 静态枚举（原 FieldKind::Enum）。case 名避开关键字 `enum`。
+    choice(list<string>),
+  }
+
+  record field {
+    /// 点分键，组件命名空间下唯一。
+    key: string,
+    label: string,
+    /// 一句话说明"改了会怎样"，显示在控件下方。
+    help: string,
+    kind: field-kind,
+    /// 归属卡片分组（保存回执用）。
+    section: string,
+    /// 改完是否需要重启该组件。
+    restart: bool,
+  }
+
+  record card {
+    id: string,
+    title: string,
+    desc: string,
+    /// 归属页面 id（模型/能力/组件/空间），由宿主校验是否合法。
+    page: string,
+    fields: list<field>,
+  }
+
+  record settings-schema {
+    cards: list<card>,
+  }
+
+  /// 组件清单。字段逐项对齐 `wpa_api::GroupManifest`：
+  /// capabilities 供能力解析、depends-on 供拓扑启停、phases 供阶段收敛、
+  /// min-host-version 作版本闸、hook-priority 决定钩子在审批链中的位置。
+  record plugin-manifest {
+    /// 命名空间.id，必须含 '.'。
+    id: string,
+    name: string,
+    version: string,
+    /// 契约版本，如 "wpa@1.0.0"；宿主据此拒绝不兼容组件。
+    abi: string,
+    /// base | standard | full，决定 import 面与权限面。
+    /// 字段名用 sandbox 而非 world：`world` 是 WIT 关键字。
+    sandbox: string,
+    description: string,
+    capabilities: list<string>,
+    depends-on: list<string>,
+    phases: list<string>,
+    min-host-version: option<string>,
+    /// 小者先跑。宿主硬闸（denylist）永远在最前，钩子在其后、审批之前。
+    hook-priority: s32,
+  }
+}

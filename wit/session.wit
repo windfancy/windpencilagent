@@ -1,0 +1,26 @@
+package windpencil:wpa@1.0.0;
+
+// 有状态上下文：宿主持有，插件只借用。
+//
+// 这是"插件近乎无状态"的实现基础——状态不进组件内存，会话分叉/压缩/持久化
+// 全部由宿主统一处理，组件不用写任何存储代码。
+
+interface session {
+  /// 回合上下文句柄。生命周期由宿主控制，跨回合不保留句柄（每回合重新取）。
+  resource turn-context {
+    /// 读组件自己的 kv（命名空间已按组件隔离，看不到别的组件）。
+    get: func(key: string) -> option<string>;
+    set: func(key: string, value: string);
+    /// 注入一条上下文注记：宿主决定放进本轮上下文的哪个位置。
+    note: func(text: string);
+    /// 授权范围只读快照（宿主强制拦截，不是与插件协商）。
+    scope: func() -> list<string>;
+    /// 拒绝清单只读快照，优先级高于 scope。
+    denied: func() -> list<string>;
+    /// 当前回合序号（从 1 计）。
+    turn: func() -> u64;
+  }
+
+  /// 取当前回合上下文。不在回合内（如 describe/settings 阶段）返回 none。
+  current: func() -> option<turn-context>;
+}

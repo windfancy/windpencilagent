@@ -1,0 +1,37 @@
+package windpencil:wpa@1.0.0;
+
+// 核心接口：所有组件都必须实现（base world 的全部导出面）。
+
+interface core {
+  use types.{
+    plugin-manifest,
+    tool-spec,
+    tool-request,
+    tool-reply,
+    tool-error,
+    prompt-section,
+    settings-schema,
+    risk-tier,
+  };
+
+  /// 纯静态元信息，禁止副作用：宿主的发现阶段不实例化，只在激活后调一次并与
+  /// custom section 里的清单对账（不一致以 custom section 为准并告警）。
+  describe: func() -> plugin-manifest;
+
+  /// 本组件注册的工具。空列表 = 纯钩子组件（只订阅事件，不提供工具）。
+  tools: func() -> list<tool-spec>;
+
+  /// 参数级风险判定：宿主在审批前必调。
+  /// 丢失此函数会让 `ls` 与 `rm -rf` 同档，审批只能全弹或全放。
+  risk-for: func(tool: string, args: string) -> risk-tier;
+
+  call: func(req: tool-request) -> result<tool-reply, tool-error>;
+
+  /// 注入 system prompt 的分段。内核骨架不再写死工具名，靠这里补具体指引。
+  prompt-sections: func() -> list<prompt-section>;
+
+  /// 配置卡片。宿主按 field-kind 渲染现有控件，取值存组件命名空间的 kv。
+  settings: func() -> settings-schema;
+
+  shutdown: func();
+}

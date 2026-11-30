@@ -1,0 +1,31 @@
+[package]
+name = "hello-component"
+version = "0.1.0"
+edition = "2021"
+
+# 独立于主 workspace：组件必须能单独交给第三方编译，不共享主仓依赖图。
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+# 关掉 std：产物不会 import 任何 wasi:* 接口，宿主用空 linker 即可实例化。
+# 业务逻辑仍可正常写（String/Vec/serde_json 都支持 no_std + alloc）。
+wit-bindgen = { version = "0.57.1", default-features = false, features = [
+    "macros",
+    "realloc",
+    "bitflags",
+    "macro-string",
+] }
+
+[features]
+# 仅供 wit-bindgen 生成代码里的 #[cfg(feature = "std")] 使用，刻意永不启用。
+default = []
+std = []
+
+[profile.release]
+opt-level = "s"
+strip = true
+lto = true
+panic = "abort"
