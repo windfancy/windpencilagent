@@ -22,7 +22,7 @@ pub use wpa_core::{
 };
 
 /// 装配参数。字段都显式，避免"默认值里藏着提权"。
-#[derive(Debug, Clone, Default)]
+#[derive(Default)]
 pub struct MinimalOpts {
     /// 工作区根目录。`None` = 文件/命令类工具全部拒绝（fail-closed）。
     pub workspace_root: Option<PathBuf>,
@@ -30,6 +30,15 @@ pub struct MinimalOpts {
     pub read_only: bool,
     /// 是否放行高危工具。`false` 时 `bash` 一律需要审批，而默认没有审批通道 ⇒ 不可用。
     pub auto_approve: bool,
+    /// 显式审批通道（桌面端的 [`crate::ApprovalBridge`]）。
+    ///
+    /// 优先级高于 `auto_approve`：UI 明确给了桥，就以桥的判定为准，
+    /// 不能再被配置里的"自动批准"覆盖过去。
+    pub approval: Option<Arc<dyn Approval>>,
+    /// 每轮可见工具面（空间/领域组/阶段）。
+    pub tool_filter: Option<Arc<dyn wpa_core::ToolFilter>>,
+    /// 每回合重解析工作区根（`ws.switch` 之后下一回合生效）。
+    pub root_resolver: Option<Arc<dyn wpa_core::WorkspaceRoot>>,
 }
 
 /// 从应用配置装配一个极简 Agent。
@@ -60,10 +69,20 @@ pub fn minimal_agent(cfg: &AppConfig, opts: MinimalOpts) -> Result<(Agent, Vec<S
     } else {
         warnings.push("未指定工作区根目录：read/write/edit/bash 将全部拒绝执行".into());
     }
+    if let Some(resolver) = opts.root_resolver.clone() {
+        agent = agent.with_root_resolver(resolver);
+    }
+    if let Some(filter) = opts.tool_filter.clone() {
+        agent = agent.with_tool_filter(filter);
+    }
 
-    // 审批：只有显式开启才放行。`auto_approve` 是"我知道自己在做什么"的开关，
-    // 不能因为某个默认值恰好是 true 就悄悄生效。
-    if opts.auto_approve || cfg.run.auto_approve {
+    // 审批：显式桥 > 自动批准 > 全拒。
+    //
+    // 顺序不可颠倒：UI 给了桥说明"我要逐个确认"，此时配置里的 `auto_approve`
+    // 若还能生效，用户点过一次"自动批准"就再也收不到卡片，而 UI 上也没有任何变化。
+    if let Some(bridge) = opts.approval.clone() {
+        agent = agent.with_approval(bridge);
+    } else if opts.auto_approve || cfg.run.auto_approve {
         agent = agent.with_approval(std::sync::Arc::new(AllowAll));
         warnings.push("已启用自动批准：高危工具（bash）不会再询问".into());
     } else {
@@ -114,6 +133,13 @@ pub fn attach(agent: &mut Agent, tool: std::sync::Arc<dyn Tool>) -> Result<(), S
 #[derive(Debug, Clone)]
 pub struct LoadedComponent {
     pub id: String,
+    /// 组件显示名（清单里的 `name`；空则退回 id）。
+    pub name: String,
+    pub version: String,
+    /// 自身声明的风险档（空 = 跟随组的 `default-risk`）。
+    pub risk: String,
+    /// 所属组（`None` = 未归组）。
+    pub group: Option<wasm_host::GroupSpec>,
     /// 组件注册的工具名（已进注册表，模型可见）。
     pub tools: Vec<String>,
 }
@@ -124,7 +150,10 @@ pub struct Components {
     pub host: Arc<ComponentHost>,
     /// 实际扫描的目录。
     pub dir: PathBuf,
+    /// 实际装载的组件（只含启用组的成员）。
     pub loaded: Vec<LoadedComponent>,
+    /// 组视图（含被关闭的组，UI 要能显示"装了什么 + 哪些关了"）。
+    pub groups: crate::components::GroupIndex,
     /// 装载期问题（坏组件被跳过、白名单为空等）。调用方应当展示，不要静默吞掉。
     pub warnings: Vec<String>,
 }
@@ -231,17 +260,77 @@ pub fn load_components(
         .discover(&dir)
         .map_err(|e| format!("扫描组件目录失败 {}：{e}", dir.display()))?;
 
-    let mut loaded = Vec::new();
+    // 第一遍：只读清单，不装载。
+    //
+    // 必须先拿到**全部**清单才能算组启用状态：一个组的成员可能散落在多个文件里，
+    // 边扫边装会导致"先装到的成员装了、后装到的成员因为组被禁用而跳过"——
+    // 同一个组装了一半，这是最难查的一类不一致。
+    let mut scanned: Vec<(PathBuf, wasm_host::PluginManifest)> = Vec::new();
     for item in items {
         // 清单坏的组件不阻断整轮装载：一个坏文件不该让 Agent 起不来。
-        let manifest = match item.outcome {
-            Ok(m) => m,
-            Err(e) => {
-                warnings.push(format!("跳过无法解析的组件 {}：{e}", item.path.display()));
-                continue;
-            }
-        };
-        match host.load(&item.path) {
+        match item.outcome {
+            Ok(m) => match wasm_host::validate(&m) {
+                Ok(_) => scanned.push((item.path, m)),
+                Err(e) => warnings.push(format!(
+                    "跳过清单非法的组件 {}：{e}",
+                    item.path.display()
+                )),
+            },
+            Err(e) => warnings.push(format!("跳过无法解析的组件 {}：{e}", item.path.display())),
+        }
+    }
+
+    // 第二遍：聚合组 → 算谁能装。
+    let disabled: std::collections::BTreeSet<String> = cfg
+        .components
+        .disabled_groups
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut groups = {
+        let members: Vec<crate::components::GroupMemberRow<'_>> = scanned
+            .iter()
+            .map(|(_, m)| {
+                // 组件清单没有成员级风险字段：成员的风险就是组的 `default-risk`。
+                // 传空串会让 UI 显示成"（）"，看起来像缺数据，实则是有值没读。
+                (
+                    m.id.as_str(),
+                    m.name.as_str(),
+                    m.version.as_str(),
+                    m.group
+                        .as_ref()
+                        .map(|g| g.default_risk.as_str())
+                        .unwrap_or(""),
+                    &[][..],
+                    m.group.as_ref(),
+                )
+            })
+            .collect();
+        crate::components::GroupIndex::build(members, &disabled)
+    };
+    warnings.extend(groups.problems.clone());
+    let wanted = groups.enabled_component_ids();
+    if !groups.is_empty() && wanted.is_empty() {
+        warnings.push(format!(
+            "组件组的成员全部被关闭（检查 [components].disabled_groups）：{}",
+            groups
+                .views()
+                .iter()
+                .map(|g| g.id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+
+    // 第三遍：装载启用组的成员。
+    let mut loaded = Vec::new();
+    let mut tools_by_component = std::collections::BTreeMap::new();
+    for (path, manifest) in scanned {
+        if !wanted.contains(&manifest.id) {
+            continue;
+        }
+        match host.load(&path) {
             Ok(id) => {
                 let tools = host
                     .tools(&id)
@@ -250,20 +339,31 @@ pub fn load_components(
                         warnings.push(format!("组件 `{id}` 的工具面读取失败：{e}"));
                         Vec::new()
                     });
-                loaded.push(LoadedComponent { id, tools });
+                tools_by_component.insert(id.clone(), tools.clone());
+                loaded.push(LoadedComponent {
+                    name: if manifest.name.trim().is_empty() {
+                        manifest.id.clone()
+                    } else {
+                        manifest.name.clone()
+                    },
+                    id,
+                    version: manifest.version.clone(),
+                    risk: manifest.group.as_ref().map(|g| g.default_risk.clone()).unwrap_or_default(),
+                    group: manifest.group.clone(),
+                    tools,
+                });
             }
-            Err(e) => warnings.push(format!(
-                "组件 `{}` 装载失败（已跳过）：{e}",
-                manifest.id
-            )),
+            Err(e) => warnings.push(format!("组件 `{}` 装载失败（已跳过）：{e}", manifest.id)),
         }
     }
 
     loaded.sort_by(|a, b| a.id.cmp(&b.id));
+    groups.fill_tools(&tools_by_component);
     Ok(Some(Components {
         host: Arc::new(host),
         dir,
         loaded,
+        groups,
         warnings,
     }))
 }
@@ -274,6 +374,8 @@ pub struct InstallReport {
     pub dir: Option<PathBuf>,
     pub components: Vec<String>,
     pub tool_count: usize,
+    /// 组视图（UI 插件页读这个）。`None` = 组件系统未启用/目录不存在。
+    pub groups: Option<crate::components::GroupIndex>,
     pub warnings: Vec<String>,
 }
 
@@ -296,6 +398,7 @@ pub fn install_components(
     let mut report = InstallReport {
         dir: Some(c.dir.clone()),
         warnings: c.warnings.clone(),
+        groups: Some(c.groups.clone()),
         ..Default::default()
     };
 

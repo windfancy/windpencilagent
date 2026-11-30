@@ -41,7 +41,6 @@ pub struct AppConfig {
     pub scope: ScopeSection,
     pub run: RunSection,
     pub sandbox: SandboxSection,
-    /// 树清单指针（`trees/registry.toml` 的入口；也支持单文件 `tree.json`）。
     /// 外观与窗口（UI 主入口，无需手写配置）。
     pub app: AppSection,
     /// 记忆注入策略（L2 空间记忆 / L3 经验库）。
@@ -87,6 +86,11 @@ pub struct ComponentsSection {
     pub exec_programs: Vec<String>,
     /// 允许组件回调的核心工具名（空 = 全拒）。组件调不动自己注册的工具。
     pub invoke_allow: Vec<String>,
+    /// 关闭的组件组（覆盖式：只有列出来的才关；其余按清单 `default-enabled`，缺省为开）。
+    ///
+    /// 与 `enabled` 的分工：`enabled` 是整个组件系统的总闸，这里是**按组**开关。
+    /// 组由成员的清单聚合而成，没有中心组清单文件——写这里就是唯一的账。
+    pub disabled_groups: Vec<String>,
 }
 
 impl Default for ComponentsSection {
@@ -101,6 +105,7 @@ impl Default for ComponentsSection {
             http_methods: vec!["GET".into(), "HEAD".into()],
             exec_programs: Vec::new(),
             invoke_allow: Vec::new(),
+            disabled_groups: Vec::new(),
         }
     }
 }
@@ -618,13 +623,11 @@ pub enum ConfigSection {
     Logging,
     /// 领域（描述包）选择。
     Domain,
-    /// 树包选择与版本要求（兼容保留）。
-    Tree,
 }
 
 impl ConfigSection {
     /// 全部配置域（「保存配置」按钮用：全量校验 + 全量写盘）。
-    pub const ALL: [ConfigSection; 15] = [
+    pub const ALL: [ConfigSection; 14] = [
         ConfigSection::App,
         ConfigSection::Theme,
         ConfigSection::Llm,
@@ -639,7 +642,6 @@ impl ConfigSection {
         ConfigSection::Net,
         ConfigSection::Logging,
         ConfigSection::Domain,
-        ConfigSection::Tree,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -658,7 +660,6 @@ impl ConfigSection {
             ConfigSection::Net => "net",
             ConfigSection::Logging => "logging",
             ConfigSection::Domain => "domain",
-            ConfigSection::Tree => "tree",
         }
     }
 
@@ -996,6 +997,12 @@ impl AppConfig {
                 errs.push(format!("[components].fs_roots 不是目录：{r}"));
             }
         }
+        // 空组名会让"关哪个组"变成一个看不见的动作：用户写了 `[""]` 以为关了点什么。
+        for g in &self.components.disabled_groups {
+            if g.trim().is_empty() {
+                errs.push("[components].disabled_groups 存在空条目".into());
+            }
+        }
         // 拒绝清单：写错的条目会让 ScopeGuard fail-closed 拒绝**一切**带目标操作
         // （见 kern-core::ScopeGuard::check_target 的第一道判定），落盘等于把用户锁死：
         // 之后无论怎么加授权范围、怎么在界面上点审批，工具调用都过不去。
@@ -1181,15 +1188,6 @@ impl AppConfig {
         direct
     }
 
-    /// 旧插件状态文件（`<data>/plugins.toml`）。
-    ///
-    /// **已退役**：组启用状态只存在于全局注册表 `<data>/registry.toml`。
-    /// 保留这个路径只为了两件事：迁移时识别旧文件、需要时提示用户"可以删了"。
-    /// 新代码不要读写它——两套账正是"UI 关了组、插件还在加载"的根因。
-    pub fn plugins_state_path(&self) -> PathBuf {
-        self.data_root().join("plugins.toml")
-    }
-
     /// WASM 组件目录。
     ///
     /// 顺序：配置项 → exe 同级 `components/` → 向上 1~3 级（开发态 exe 在
@@ -1357,10 +1355,7 @@ http_hosts = []            # 出站主机；空 = 全拒（只写主机名，如
 http_methods = ["GET", "HEAD"]
 exec_programs = []         # 可执行程序绝对路径；空 = 组件不能起进程
 invoke_allow = []          # 组件可回调的核心工具（如 read）；空 = 全拒
-
-[tree]
-# 单文件树清单（兼容保留）；新项目用 [domain] 表达领域
-path = "tree.json"
+disabled_groups = []       # 关闭的组件组（如 ["file"]）；空 = 全部按清单缺省启用
 "#;
 
 #[cfg(test)]

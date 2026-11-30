@@ -11,7 +11,7 @@
 #[cfg(target_os = "windows")]
 mod win {
     use std::ffi::c_void;
-    use std::os::raw::{c_char, c_int};
+    use std::os::raw::c_int;
 
     const CF_UNICODETEXT: u32 = 13;
     const GMEM_MOVEABLE: u32 = 0x0002;
@@ -68,10 +68,6 @@ mod win {
             Ok(())
         }
     }
-
-    // 消除未使用导入告警（c_char 在部分平台签名里没用到）
-    #[allow(dead_code)]
-    type _Char = c_char;
 }
 
 #[cfg(target_os = "windows")]

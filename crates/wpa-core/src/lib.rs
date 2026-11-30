@@ -22,6 +22,7 @@ pub mod agent;
 pub mod approval;
 pub mod component;
 pub mod events;
+pub mod filter;
 pub mod policy;
 pub mod prompt;
 pub mod registry;
@@ -33,6 +34,9 @@ pub use agent::{Agent, AgentConfig, AgentError, SessionSnapshot, TurnOutcome};
 pub use approval::{AllowAll, AllowList, Approval, ApprovalOutcome, ApprovalRequest, DenyAll};
 pub use component::ComponentTool;
 pub use events::{AgentEvent, EventSink};
+pub use filter::{
+    AllowSet, FixedRoot, SwitchableRoot, SwitchableSet, ToolFilter, WorkspaceRoot,
+};
 pub use policy::Policy;
 pub use prompt::{system_prompt, PROMPT_VERSION};
 pub use tokens::estimate as estimate_tokens;

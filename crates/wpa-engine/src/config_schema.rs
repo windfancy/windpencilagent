@@ -709,6 +709,14 @@ pub fn cards() -> Vec<Card> {
                     FieldKind::List,
                     ConfigSection::Components,
                 ),
+                f(
+                    "components.disabled_groups",
+                    "关闭的组件组",
+                    "一行一个组 id（如 file）。空 = 全部按组件清单的 default-enabled 走（缺省启用）。\
+                     关闭一个组会连带关闭依赖它的组，被依赖的组也会拒绝它单独启用。",
+                    FieldKind::List,
+                    ConfigSection::Components,
+                ),
             ],
         },
         Card {
@@ -959,6 +967,7 @@ impl AppConfig {
             "components.http_methods" => self.components.http_methods.join("\n"),
             "components.exec_programs" => self.components.exec_programs.join("\n"),
             "components.invoke_allow" => self.components.invoke_allow.join("\n"),
+            "components.disabled_groups" => self.components.disabled_groups.join("\n"),
             "logging.level" => self.logging.level.clone(),
             "logging.dir" => self.logging.dir.clone().unwrap_or_default(),
             "logging.keep_days" => self.logging.keep_days.to_string(),
@@ -1110,6 +1119,7 @@ impl AppConfig {
             }
             "components.exec_programs" => self.components.exec_programs = parse_list(v),
             "components.invoke_allow" => self.components.invoke_allow = parse_list(v),
+            "components.disabled_groups" => self.components.disabled_groups = parse_list(v),
             "logging.level" => self.logging.level = v.to_string(),
             "logging.dir" => self.logging.dir = opt_text(v),
             "logging.keep_days" => self.logging.keep_days = uint(v)? as u32,

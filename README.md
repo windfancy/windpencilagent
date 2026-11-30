@@ -380,9 +380,9 @@ cargo build --release         # 发布构建
 - **权限只做减法**：全局 → 领域 → 空间 → 阶段，每一级只能收窄。
 - **失败要可见**：缺文件记 `broken` 而不是让条目消失；探测失败报原因而不是静默跳过。
 
-插件开发规范：完整版见 `docs/插件开发规范.md`（与 SDK 包内同一份，含 ABI 表、PnC.toml 字段表、调用契约与验证清单）；用 `new-plugin` 生成骨架，写 `run()`，编译成 cdylib，把 dll 放进 `plugins/<组>/<条目>/`。
+插件开发规范：完整版见 `docs/插件开发规范.md`。**当前处于架构迁移期**：插件体系正从 dll（C ABI）迁往 no_std WASM 组件，新能力一律做组件（`components/` + `wit/` + `components-src/`），dll 路径只维护不再扩展，详见 `docs/后续开发路线.md`。
 
-> **本仓库只发布源代码**：设计文档、内部记录与编译产物（旧 `docs/` 文档、`*.dll`）不随仓库分发，在 `.git/info/exclude` 里做了本地排除；例外是 `docs/插件开发规范.md`（随 SDK 包同步发布）与 `sdk/` 下的 SDK 包。真相优先级：源码 > 插件开发规范 > README > 自动生成的 `toolkit.toml`。
+> **本仓库只发布源代码**：设计文档、内部记录与编译产物（旧 `docs/` 文档、`*.wasm`）不随仓库分发，在 `.git/info/exclude` 里做了本地排除。真相优先级：源码 > 插件开发规范 > README > 自动生成的 `toolkit.toml`。
 
 ---
 

@@ -32,6 +32,7 @@ use wpa_api::{RiskTier, ToolCtx, ToolResult};
 use crate::approval::{risk_name, Approval, ApprovalOutcome, ApprovalRequest, DenyAll};
 use crate::component::ComponentTool;
 use crate::events::{AgentEvent, EventSink};
+use crate::filter::{ToolFilter, WorkspaceRoot};
 use crate::prompt;
 use crate::registry::{RegistryError, ToolRegistry};
 use crate::tools::{truncate, BashTool, EditTool, ReadTool, WriteTool};
@@ -142,6 +143,13 @@ pub struct Agent {
 
     session_id: String,
     root: Option<PathBuf>,
+    /// 每回合重解析工作区根。`None` = 用构造期给死的 `root`。
+    ///
+    /// 分开存而不是替换 `root`：resolver 每回合可能返回 `None`（用户切到"无空间"），
+    /// 这时必须**清空** root 让文件工具 fail-closed，而不是悄悄退回上一次的根。
+    root_resolver: Option<Arc<dyn WorkspaceRoot>>,
+    /// 每轮可见的工具面。`None` = 不过滤。
+    filter: Option<Arc<dyn ToolFilter>>,
     scope: Vec<String>,
     denylist: Vec<String>,
     read_only: bool,
@@ -180,6 +188,8 @@ impl Agent {
             sink: None,
             session_id: "default".to_string(),
             root: None,
+            root_resolver: None,
+            filter: None,
             scope: Vec::new(),
             denylist: Vec::new(),
             read_only: false,
@@ -244,6 +254,58 @@ impl Agent {
         let p = root.into();
         self.root = Some(std::fs::canonicalize(&p).unwrap_or(p));
         self
+    }
+
+    /// 每回合重解析工作区根（`ws.switch` 之后下一回合自动生效）。
+    ///
+    /// 与 `with_root` 可同时存在：resolver 优先，且它返回 `None` 时 root 会被清空
+    /// ——"切到没有空间"必须真的变成"没有空间"，不能退回旧值。
+    pub fn with_root_resolver(mut self, resolver: Arc<dyn WorkspaceRoot>) -> Self {
+        self.root_resolver = Some(resolver);
+        self
+    }
+
+    /// 每轮可见工具面（阶段/空间/领域组约束）。
+    ///
+    /// 只在"取工具表"与"调用现场"两处生效，不影响注册表本身：组件回调面用的是
+    /// 另一套（`InvokePolicy`），两者刻意分开——模型的可见面与组件的能力面不是一回事。
+    pub fn with_tool_filter(mut self, filter: Arc<dyn ToolFilter>) -> Self {
+        self.filter = Some(filter);
+        self
+    }
+
+    /// 当前一轮的可见工具名集合。`None` = 全部可见。
+    fn visible_names(&self) -> Option<std::collections::BTreeSet<String>> {
+        self.filter.as_ref().and_then(|f| f.visible())
+    }
+
+    fn is_visible(&self, name: &str) -> bool {
+        match self.visible_names() {
+            Some(set) => set.contains(name),
+            None => true,
+        }
+    }
+
+    /// 按 resolver 刷新本回合的工作区根。
+    fn refresh_root(&mut self) {
+        let Some(resolver) = &self.root_resolver else {
+            return;
+        };
+        match resolver.resolve() {
+            Some(p) => {
+                let p = std::fs::canonicalize(&p).unwrap_or(p);
+                if self.root.as_deref() != Some(p.as_path()) {
+                    self.root = Some(p);
+                }
+            }
+            // 显式无根：清空，让 `Policy` 按 fail-closed 拒绝文件访问。
+            None => self.root = None,
+        }
+    }
+
+    /// 本回合的工作区根（UI 展示 / 轨迹核对用）。
+    pub fn workspace_root(&self) -> Option<&std::path::Path> {
+        self.root.as_deref()
     }
 
     pub fn with_scope(mut self, scope: Vec<String>) -> Self {
@@ -445,6 +507,10 @@ impl Agent {
         }
 
         let briefs = self.registry.briefs();
+        let briefs = match self.visible_names() {
+            Some(set) => briefs.into_iter().filter(|(n, _, _)| set.contains(n)).collect(),
+            None => briefs,
+        };
         let list = prompt::render_tool_list(
             briefs
                 .iter()
@@ -623,6 +689,9 @@ impl Agent {
     async fn run_turn(&mut self, input: &str) -> Result<TurnOutcome, AgentError> {
         // 上一回合遗留的取消标志在这里拦下：否则"停止"会把下一回合一起吞掉。
         self.check_cancel()?;
+        // 工作区根每回合重解析：`ws.switch` 之后下一回合自动生效。
+        // 放在 turn_no 自增之前：本回合所有工具与检查点看到的是同一个根。
+        self.refresh_root();
         self.turn_no += 1;
         let turn = self.turn_no;
         self.history.push(user_message(input));
@@ -708,7 +777,17 @@ impl Agent {
 
             // before-llm 的 steer 已经进历史；重新构建一次，保证模型看到的就是最新上下文。
             let messages = self.build_messages();
-            let schemas = self.registry.schemas();
+            // 工具面在这里现算，而不是装配期裁死：阶段推进/空间切换之后，
+            // 下一轮就该看到新的工具集（旧链路只能单向收缩，是个真实缺陷）。
+            let schemas = match self.visible_names() {
+                Some(set) => self
+                    .registry
+                    .schemas()
+                    .into_iter()
+                    .filter(|s| set.contains(&s.name))
+                    .collect(),
+                None => self.registry.schemas(),
+            };
             // 流式优先：provider 支持 SSE 就逐字上屏（UI 才有"正在打字"的反馈），
             // 不支持则退回一次返回。两条路径产出同一个 `Completion`，后续逻辑不分叉。
             //
@@ -834,6 +913,25 @@ impl Agent {
         // 剩下的不再执行。这条消息会随整回合回滚，只用于让 UI 轨迹有交代。
         if self.cancelled() {
             return tool_msg(&call.id, "（用户已停止，本次调用未执行）".to_string());
+        }
+
+        // 不可见 = 不可调。这条必须在"工具是否存在"之前判：
+        // 模型可能从上一轮的上下文里记住了一个已被阶段裁掉的工具名，
+        // 那种调用不该报"工具不存在"（它会以为是自己写错了名字），
+        // 而应报"本轮工具面里没有它"（它会知道要换个办法）。
+        if !self.is_visible(&call.name) {
+            let msg = format!(
+                "工具 `{}` 不在本轮可用工具面内（阶段或空间限制），本次未执行",
+                call.name
+            );
+            self.emit(AgentEvent::ToolEnd {
+                turn,
+                tool: call.name.clone(),
+                ok: false,
+                preview: msg.clone(),
+                duration_ms: 0,
+            });
+            return tool_msg(&call.id, msg);
         }
 
         // 工具不存在必须**先报**，不能交给风险判定兜底。

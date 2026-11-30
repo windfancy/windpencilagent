@@ -33,9 +33,10 @@ mod export;
     long_about = None
 )]
 struct Cli {
-    /// 配置文件路径（缺省 ./config.toml；不存在则用默认配置）
-    #[arg(long, global = true, default_value = "config.toml")]
-    config: PathBuf,
+    /// 配置文件路径（缺省 exe 同级的 config.toml，与 data/、components/ 同处；
+    /// 从任意目录启动都不受 CWD 影响）
+    #[arg(long, global = true)]
+    config: Option<PathBuf>,
     /// 自动批准所有高风险工具（自动化场景；默认逐次询问）
     #[arg(long, global = true)]
     yes: bool,
@@ -107,6 +108,40 @@ enum Cmd {
     Check,
     /// 组件自检：扫描 components/、装载、列出工具面与出站策略（不跑模型）
     Components,
+    /// 给裸组件烧入清单（打包链路最后一步）：产出可直接放进 components/ 的 .wasm
+    Pack {
+        /// 组件 wasm 路径（`cargo build --target wasm32-wasip2 --release` 的产物）
+        wasm: PathBuf,
+        /// 组件 id（`命名空间.名称`）。缺省取文件名主干
+        #[arg(long)]
+        id: Option<String>,
+        /// 组 id。缺省取组件 id 的命名空间部分（`file.tools` → `file`）
+        #[arg(long)]
+        group: Option<String>,
+        /// 组显示名。缺省与组 id 相同
+        #[arg(long)]
+        group_name: Option<String>,
+        /// 组件显示名。缺省与组件 id 相同
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long, default_value = "0.1.0")]
+        version: String,
+        /// base | standard | full
+        #[arg(long, default_value = "base")]
+        sandbox: String,
+        /// 组内成员缺省风险档：none|low|medium|high|critical
+        #[arg(long, default_value = "low")]
+        risk: String,
+        /// 组优先级（小者先）
+        #[arg(long, default_value_t = 100)]
+        priority: i32,
+        /// 依赖的其它组（逗号分隔）
+        #[arg(long)]
+        requires: Option<String>,
+        /// 输出路径；缺省为同目录 `<stem>.packed.wasm`
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -670,12 +705,147 @@ fn domain_show(cfg: &AppConfig, id: Option<&str>) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `pack` 的参数。用结构体收，避免 11 个位置参数排错（顺序错了不会报错，只会写错清单）。
+struct PackOpts {
+    id: Option<String>,
+    group: Option<String>,
+    group_name: Option<String>,
+    name: Option<String>,
+    version: String,
+    sandbox: String,
+    risk: String,
+    priority: i32,
+    requires: Option<String>,
+    out: Option<PathBuf>,
+}
+
+/// 给裸组件烧入清单。
+///
+/// 为什么要这一步：`cargo build --target wasm32-wasip2` 的产物是**裸组件**，
+/// 没有 `wpa.manifest` custom section，宿主扫描时会判"缺清单"。清单必须在
+/// 打包期写入，而不是运行期靠组件自报——发现阶段不实例化组件，正是为了让
+/// "装了什么"这件事可以在不执行任何第三方代码的前提下回答。
+fn pack_component(wasm: &std::path::Path, opts: PackOpts) -> anyhow::Result<()> {
+    let bytes = std::fs::read(wasm)
+        .map_err(|e| anyhow::anyhow!("读取组件失败 {}：{e}", wasm.display()))?;
+
+    // 幂等闸：已有清单就报错。两处清单不一致时谁也说不清以哪个为准，
+    // 所以宁可让打包失败，也不静默覆盖。
+    if wpa_engine::read_manifest(&bytes).is_ok() {
+        anyhow::bail!(
+            "{} 已经带清单；要改清单请先重新编译裸组件（不要覆盖已有清单）",
+            wasm.display()
+        );
+    }
+
+    let stem = wasm
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("component");
+    let id = opts
+        .id
+        .or_else(|| infer_id_from_stem(stem))
+        .ok_or_else(|| {
+            anyhow::anyhow!("无法从文件名 `{stem}` 推断组件 id（需要 `命名空间.名称`），请用 --id 指定")
+        })?;
+    if !id.contains('.') {
+        anyhow::bail!("组件 id 要带命名空间（例：`file.tools`），收到 `{id}`");
+    }
+    let group = opts
+        .group
+        .unwrap_or_else(|| id.split('.').next().unwrap_or("unassigned").to_string());
+    if group.trim().is_empty() {
+        anyhow::bail!("组 id 不能为空");
+    }
+
+    let requires: Vec<String> = opts
+        .requires
+        .map(|s| {
+            s.split(',')
+                .map(|x| x.trim().to_string())
+                .filter(|x| !x.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let risk = opts.risk.to_ascii_lowercase();
+    if !["none", "low", "medium", "high", "critical"].contains(&risk.as_str()) {
+        anyhow::bail!("--risk 只能是 none/low/medium/high/critical，收到 {risk}");
+    }
+
+    let manifest = wpa_engine::ComponentManifest {
+        id: id.clone(),
+        name: opts.name.clone().unwrap_or_else(|| id.clone()),
+        version: opts.version.clone(),
+        abi: "wpa@1.0.0".into(),
+        sandbox: opts.sandbox.clone(),
+        description: String::new(),
+        capabilities: Vec::new(),
+        depends_on: Vec::new(),
+        phases: Vec::new(),
+        min_host_version: None,
+        hook_priority: 100,
+        group: Some(wpa_engine::ComponentGroupSpec {
+            id: group.clone(),
+            name: opts.group_name.clone().unwrap_or_else(|| group.clone()),
+            priority: opts.priority,
+            description: String::new(),
+            default_risk: risk,
+            default_enabled: None,
+            requires,
+            tags: Vec::new(),
+        }),
+    };
+    // 先校验再写盘：写出去的清单必须是宿主一定接受的，否则用户要到装载时才发现。
+    wasm_host_validate(&manifest)?;
+
+    let packed = wpa_engine::attach_manifest(&bytes, &manifest)
+        .map_err(|e| anyhow::anyhow!("写入清单失败：{e}"))?;
+
+    let out = opts
+        .out
+        .unwrap_or_else(|| wasm.with_file_name(format!("{stem}.packed.wasm")));
+    std::fs::write(&out, &packed)
+        .map_err(|e| anyhow::anyhow!("写出 {} 失败：{e}", out.display()))?;
+
+    println!("已写入清单：{}", out.display());
+    println!("  组件：{id}（{}，world={}）", manifest.name, manifest.sandbox);
+    println!(
+        "  组：{group}（{}，priority={}，risk={}）",
+        manifest.group.as_ref().map(|g| g.name.as_str()).unwrap_or(""),
+        opts.priority,
+        manifest.group.as_ref().map(|g| g.default_risk.as_str()).unwrap_or("")
+    );
+    println!("  原始：{} 字节 → 打包后：{} 字节", bytes.len(), packed.len());
+    println!();
+    println!("下一步：把产物放到 `components/`，再跑 `windpencilagent-cli components` 自检。");
+    Ok(())
+}
+
+/// 从文件名推断组件 id：`file_tools` → `file.tools`。
+///
+/// 只处理"一个下划线"的情况；多段或没有下划线都让用户显式给 `--id`
+/// ——猜错了会得到一个能装载但组名很奇怪的组件，比直接报错更难发现。
+fn infer_id_from_stem(stem: &str) -> Option<String> {
+    let (ns, rest) = stem.split_once('_')?;
+    if ns.is_empty() || rest.is_empty() {
+        return None;
+    }
+    Some(format!("{ns}.{rest}"))
+}
+
+fn wasm_host_validate(m: &wpa_engine::ComponentManifest) -> anyhow::Result<()> {
+    // `validate` 返回 world；这里只关心"接受/拒绝"。
+    wpa_engine::validate_component_manifest(m)
+        .map(|_| ())
+        .map_err(|e| anyhow::anyhow!("清单校验失败：{e}"))
+}
+
 /// 新建插件骨架（P0-8）：3 分钟从零到"工具出现在能力页"。
 ///
 /// 只生成三个文件 + 往 `plugins/Cargo.toml` 的 members 里加一行；
 /// 编译与复制 dll 交给 build 脚本（或用户手动两步），刻意不在向导里偷偷起 cargo。
-fn new_plugin(
-    cfg: &AppConfig,
+fn new_plugin(    cfg: &AppConfig,
     id: &str,
     group: &str,
     name: Option<&str>,
@@ -1134,11 +1304,17 @@ fn init_tracing() {
 async fn main() -> anyhow::Result<()> {
     init_tracing();
     let cli = Cli::parse();
+    // 缺省落在 exe 同级：与 data/、components/、logs/ 同一处，
+    // 「整体搬移目录即可迁移」对 CLI 同样成立，且不受启动时 CWD 影响。
+    let config_path = cli
+        .config
+        .clone()
+        .unwrap_or_else(|| config::app_root().join("config.toml"));
 
     match cli.cmd {
         Some(Cmd::Init) => {
             // 写到 --config 指定的位置；已存在则不动（避免覆盖用户改过的档案）
-            let p = &cli.config;
+            let p = &config_path;
             if p.exists() {
                 println!("配置已存在，未覆盖：{}", p.display());
                 println!("（需要示例模板：删除该文件后重跑 `windpencilagent init`，或 `windpencilagent check` 看当前问题）");
@@ -1169,7 +1345,7 @@ async fn main() -> anyhow::Result<()> {
             return Ok(());
         }
         Some(Cmd::Check) => {
-            let cfg = AppConfig::load(&cli.config).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let cfg = AppConfig::load(&config_path).map_err(|e| anyhow::anyhow!("{e}"))?;
             let errs = cfg.validate();
             // 授权范围/拒绝清单条目自检：写错的条目在装配期会被安全处理（见 ScopeGuard），
             // 但用户需要在"改配置"这一步就看到问题，而不是等调工具时被拒。
@@ -1184,7 +1360,7 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
             if errs.is_empty() {
-                println!("配置有效：{}", cli.config.display());
+                println!("配置有效：{}", config_path.display());
                 return Ok(());
             }
             println!("配置存在 {} 个问题：", errs.len());
@@ -1196,7 +1372,7 @@ async fn main() -> anyhow::Result<()> {
         _ => {}
     }
 
-    let cfg = AppConfig::load(&cli.config).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let cfg = AppConfig::load(&config_path).map_err(|e| anyhow::anyhow!("{e}"))?;
 
     match cli.cmd {
         Some(Cmd::Init) | Some(Cmd::Check) => unreachable!("已前置处理"),
@@ -1231,6 +1407,30 @@ async fn main() -> anyhow::Result<()> {
                             println!("  - {}：{}", l.id, l.tools.join(", "));
                         }
                     }
+                    // 组视图：等价于旧 dll 插件树的"组卡片"。
+                    // 装了什么、哪些组被关了、组依赖谁，一次看全。
+                    if !c.groups.is_empty() {
+                        println!();
+                        println!("组件组（{}）：", c.groups.len());
+                        for g in c.groups.views() {
+                            println!(
+                                "  [{}] {}（priority={}，{}个组件/{}个工具）{}",
+                                if g.enabled { "启用" } else { "关闭" },
+                                g.name,
+                                g.priority,
+                                g.members.len(),
+                                g.tool_count(),
+                                if g.requires.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(" requires={}", g.requires.join(","))
+                                }
+                            );
+                            for m in &g.members {
+                                println!("      · {} {}（{}）", m.id, m.version, m.risk);
+                            }
+                        }
+                    }
                     println!();
                     println!("出站能力（空 = 全拒）：");
                     println!("  http 主机：{}", list_or_none(&cfg.components.http_hosts));
@@ -1253,6 +1453,33 @@ async fn main() -> anyhow::Result<()> {
             }
             Ok(())
         }
+        Some(Cmd::Pack {
+            wasm,
+            id,
+            group,
+            group_name,
+            name,
+            version,
+            sandbox,
+            risk,
+            priority,
+            requires,
+            out,
+        }) => pack_component(
+            &wasm,
+            PackOpts {
+                id,
+                group,
+                group_name,
+                name,
+                version,
+                sandbox,
+                risk,
+                priority,
+                requires,
+                out,
+            },
+        ),
         Some(Cmd::NewPlugin { id, group, name, summary, risk, root }) => {
             new_plugin(&cfg, &id, &group, name.as_deref(), &summary, &risk, root)
         }

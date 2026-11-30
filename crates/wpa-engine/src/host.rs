@@ -209,12 +209,6 @@ impl ApiToolAdapter {
     ) -> Self {
         Self { inner, runtime, denylist }
     }
-
-    /// 被包装的契约工具（热卸载定位 / 外部审计用；当前主链路不读）。
-    #[allow(dead_code)]
-    pub fn inner(&self) -> &Arc<dyn ApiTool> {
-        &self.inner
-    }
 }
 
 #[async_trait]
