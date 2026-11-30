@@ -7,13 +7,14 @@
 //! 钩子里回调工具必须被拒（否则重入同一 Store 死锁）；
 //! 组件 panic 必须被当作 pass，主循环照常。
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use wasm_host::{
-    AuditEvent, AuditKind, AuditSink, ComponentHost, ComponentReply, ComponentRequest,
-    ComponentServices, ExecRequest, ExecResult, EventKind, FsPolicy, HostConfig, HttpRequest,
-    HttpResponse, NullAudit, PluginEvent, ToolSpec,
+    AuditEvent, AuditKind, AuditSink, Capability, CapabilitySet, ComponentHost, ComponentReply,
+    ComponentRequest, ComponentServices, ExecRequest, ExecResult, EventKind, FsPolicy, HostConfig,
+    HttpRequest, HttpResponse, NullAudit, PluginEvent, ToolSpec,
 };
 
 const MANIFEST_SECTION: &str = "wpa.manifest";
@@ -270,8 +271,7 @@ fn hook_trap_is_treated_as_pass() {
 }
 
 #[test]
-fn full_component_exposes_its_tool() {
-    let (host, id, _dir) = setup(
+fn full_component_exposes_its_tool() {    let (host, id, _dir) = setup(
         "e2e-full-tools",
         HostConfig::default(),
         Arc::new(wasm_host::NoServices),
@@ -285,4 +285,73 @@ fn full_component_exposes_its_tool() {
     let h = host.health();
     assert_eq!(h[0].world, "full");
     assert!(h[0].detail.contains("kv"), "能力集应包含 kv：{}", h[0].detail);
+}
+
+/// 覆盖式语义的端到端证明：**装 full，但只开 http**。
+///
+/// 这条用例与 `full_component_without_services_is_denied` 的区别在于——
+/// 服务全都注入了、fs 授权根也给了，唯一挡路的是能力配置本身。
+/// 如果这里仍然全通，说明"配置"只是审计上的装饰，没有真的落到调用路径上。
+#[test]
+fn capability_config_narrows_full_world() {
+    let dir = tmp("e2e-full-narrow");
+    let work = dir.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let target = work.join("blocked.txt");
+
+    let mut grants = BTreeMap::new();
+    grants.insert("full.probe".to_string(), vec!["http".to_string()]);
+
+    let cfg = HostConfig {
+        fs: FsPolicy::rooted(vec![work.clone()], true),
+        kv_dir: Some(dir.join("kv")),
+        grants,
+        ..Default::default()
+    };
+    let (host, id, _dir) = setup(
+        "e2e-full-narrow-run",
+        cfg,
+        Arc::new(MockServices),
+        Arc::new(NullAudit),
+    );
+
+    // 生效集必须被裁剪：只剩结构件 session 与显式列出的 http。
+    let caps = host.capabilities(&id).expect("组件应已装载");
+    assert!(caps.contains(Capability::Session), "结构件必须保留：{caps}");
+    assert!(caps.contains(Capability::Http));
+    for c in [
+        Capability::Log,
+        Capability::Kv,
+        Capability::Fs,
+        Capability::Process,
+        Capability::Tools,
+    ] {
+        assert!(!caps.contains(c), "{} 未配置却出现在生效集：{caps}", c.as_str());
+    }
+    // 同一份集合可以直接反推"可配置清单"，UI 据此渲染开关。
+    let optional = CapabilitySet::optional_ceiling(wasm_host::World::Full);
+    assert!(optional.contains(Capability::Http));
+    // Health 要能直接给出开关状态，别让 UI 去解析字符串。
+    let h = host.health();
+    let me = h.iter().find(|x| x.id == "full.probe").expect("应能查到组件");
+    assert_eq!(me.caps, vec!["session".to_string(), "http".to_string()]);
+
+    let reply = host
+        .call(
+            &id,
+            ComponentRequest {
+                tool: "full.probe".into(),
+                args: target.to_string_lossy().into_owned(),
+            },
+        )
+        .expect("能力被裁不等于组件崩，调用本身应成功");
+
+    let s = &reply.summary;
+    assert!(s.contains("http=204"), "唯一开着的 http 必须照常可用：{s}");
+    assert!(s.contains("fs=denied"), "没配置的 fs 必须被拦：{s}");
+    assert!(s.contains("kv=denied"), "没配置的 kv 必须被拦：{s}");
+    assert!(s.contains("proc=denied"), "没配置的 process 必须被拦：{s}");
+    assert!(s.contains("tools=denied"), "没配置的 tools 必须被拦：{s}");
+    assert!(s.contains("list=0"), "tools 关闭时工具列表必须为空：{s}");
+    assert!(!target.exists(), "被拦下的写入不能在磁盘上留下痕迹");
 }

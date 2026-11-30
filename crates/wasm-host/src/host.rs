@@ -18,7 +18,7 @@ use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder};
 use crate::breaker::{Breaker, BreakerConfig, BreakerState};
 use crate::hook::{Decision, EventKind, PluginEvent, Verdict};
 use crate::manifest::{self, PluginManifest, ScanItem, World};
-use crate::policy::CapabilitySet;
+use crate::policy::{Capability, CapabilitySet};
 use crate::services::{ComponentServices, ExecRequest, FsPolicy, HttpRequest, NoServices};
 use crate::{HostError, Limits};
 
@@ -113,6 +113,8 @@ pub enum AuditKind {
     Log,
     /// 组件通过 `host/tools.invoke` 回调核心工具。
     Invoke,
+    /// trap 之后实例被重建（wasmtime 不允许再次进入已 trap 的实例）。
+    Reload,
 }
 
 #[derive(Debug, Clone)]
@@ -143,7 +145,14 @@ pub struct HostConfig {
     pub breaker: BreakerConfig,
     /// epoch 递增间隔。超时精度 ≈ 该值；越小越精确、CPU 唤醒越多。
     pub epoch_tick: Duration,
-    /// 用户侧额外授权（组件 id -> 能力名）。只能在 world 上限内生效。
+    /// 用户侧能力**裁剪**配置（组件 id -> 要保留的能力名）。
+    ///
+    /// 语义是覆盖式，不是叠加式：
+    /// - 键不存在 → 按 world 默认（等于上限，向后兼容）；
+    /// - 键存在 → 生效集 = 该列表 ∩ world 上限，**没列出的就是关闭**；
+    /// - 空列表 → 除结构件（`session`）外全关。
+    ///
+    /// 写 world 不允许的能力不会提权，只会进审计的"配置被忽略"。
     pub grants: BTreeMap<String, Vec<String>>,
     /// 文件访问策略。默认零授权根 = 拒绝全部文件访问（fail-closed）。
     pub fs: FsPolicy,
@@ -172,6 +181,12 @@ impl Default for HostConfig {
 
 pub struct ComponentState {
     limits: StoreLimits,
+    /// 本组件**实际生效**的能力集（world 上限 ∩ 用户配置）。
+    ///
+    /// linker 必须把 world 声明的 import 全部注册（少一个就实例化失败），
+    /// 所以"注册"不能等于"授权"；真正的开关就是这份集合，每个 import 入口
+    /// 第一件事就是查它。这就是"装 full 但只开 http"能落地的原因。
+    caps: CapabilitySet,
     /// 组件私有 kv（落盘到 `<kv_dir>/<id>.json`，命名空间天然按文件隔离）。
     pub kv: BTreeMap<String, String>,
     /// 组件 id：能力调用要带上去，让服务提供方能按组件做二次白名单。
@@ -209,6 +224,7 @@ pub struct ComponentState {
 /// `ComponentState` 的构造参数：字段太多，用结构体避免位置参数错位。
 struct StateCtx {
     id: String,
+    caps: CapabilitySet,
     services: Arc<dyn ComponentServices>,
     fs: FsPolicy,
     depth: Arc<AtomicU32>,
@@ -234,6 +250,7 @@ impl ComponentState {
             .unwrap_or_default();
         Self {
             limits,
+            caps: ctx.caps,
             kv,
             component_id: ctx.id,
             own_tools: Vec::new(),
@@ -252,8 +269,7 @@ impl ComponentState {
     }
 
     /// kv 落盘。失败要回报给组件——静默丢失会让组件以为设置已生效。
-    fn kv_persist(&self) -> Result<(), String> {
-        let Some(p) = &self.kv_path else {
+    fn kv_persist(&self) -> Result<(), String> {        let Some(p) = &self.kv_path else {
             return Ok(());
         };
         if let Some(dir) = p.parent() {
@@ -261,6 +277,23 @@ impl ComponentState {
         }
         let body = serde_json::to_vec(&self.kv).map_err(|e| format!("kv 序列化失败：{e}"))?;
         std::fs::write(p, body).map_err(|e| format!("kv 落盘失败：{e}"))
+    }
+
+    /// 能力闸门：没配置的能力一律拒绝。
+    ///
+    /// 拒绝理由直接带回给组件（`tool-error::permission-denied`），组件可以选择
+    /// 降级或如实上报；审计侧也会因为"业务错误里带 denied"被记录一条。
+    /// 错误里带上当前生效集，排查时不必再翻审计日志。
+    fn require(&self, c: Capability) -> Result<(), WitToolError> {
+        if self.caps.contains(c) {
+            return Ok(());
+        }
+        Err(WitToolError::PermissionDenied(format!(
+            "{}: 未授予 `{}` 能力（生效集：{}）",
+            self.component_id,
+            c.as_str(),
+            self.caps
+        )))
     }
 
     fn begin_turn(&mut self, turn: u64, scope: &[String], denied: &[String]) {
@@ -439,16 +472,19 @@ fn trap<T>(r: Result<T, WitToolError>) -> Result<Result<T, WitToolError>, wasmti
 
 impl ComponentState {
     fn fs_read(&mut self, path: &str) -> Result<Vec<u8>, WitToolError> {
+        self.require(Capability::Fs)?;
         let real = self.fs.resolve_read(path).map_err(denied)?;
         std::fs::read(&real).map_err(|e| WitToolError::Runtime(e.to_string()))
     }
 
     fn fs_write(&mut self, path: &str, data: &[u8]) -> Result<(), WitToolError> {
+        self.require(Capability::Fs)?;
         let real = self.fs.resolve_write(path).map_err(denied)?;
         std::fs::write(&real, data).map_err(|e| WitToolError::Runtime(e.to_string()))
     }
 
     fn fs_list_dir(&mut self, dir: &str) -> Result<Vec<String>, WitToolError> {
+        self.require(Capability::Fs)?;
         let real = self.fs.resolve_dir(dir).map_err(denied)?;
         let mut out = Vec::new();
         let rd = std::fs::read_dir(&real).map_err(|e| WitToolError::Runtime(e.to_string()))?;
@@ -462,6 +498,8 @@ impl ComponentState {
     }
 
     fn fs_stat(&mut self, path: &str) -> Result<Option<u64>, WitToolError> {
+        // 先查权限再判存在：否则未授权的组件能靠"存在/不存在"的差异探测宿主文件系统。
+        self.require(Capability::Fs)?;
         // 不存在就如实返回 none，而不是把"不存在"报成越权。
         if !Path::new(path).exists() {
             return Ok(None);
@@ -479,6 +517,11 @@ impl bindings_full::windpencil::wpa::log::Host for ComponentState {
         message: String,
     ) -> Result<(), wasmtime::Error> {
         use bindings_full::windpencil::wpa::log::Level as L;
+        // log 的 WIT 返回值是 void，没有地方回错误：未授权就静默丢弃。
+        // 这不算"藏起来"——装载时的审计已经写明生效能力集，组件侧看不到回执而已。
+        if !self.caps.contains(Capability::Log) {
+            return Ok(());
+        }
         let lv = match level {
             L::Debug => "debug",
             L::Info => "info",
@@ -500,21 +543,33 @@ impl bindings_full::windpencil::wpa::kv::Host for ComponentState {
         &mut self,
         key: String,
     ) -> Result<Result<Option<String>, WitToolError>, wasmtime::Error> {
+        if let Err(e) = self.require(Capability::Kv) {
+            return trap(Err(e));
+        }
         trap(Ok(self.kv.get(&key).cloned()))
     }
 
     fn set(&mut self, key: String, value: String) -> Result<Result<(), WitToolError>, wasmtime::Error> {
+        if let Err(e) = self.require(Capability::Kv) {
+            return trap(Err(e));
+        }
         self.kv.insert(key, value);
         // 落盘失败必须回报：否则组件以为设置生效，重启后才发现丢了。
         trap(self.kv_persist().map_err(WitToolError::Runtime))
     }
 
     fn delete(&mut self, key: String) -> Result<Result<(), WitToolError>, wasmtime::Error> {
+        if let Err(e) = self.require(Capability::Kv) {
+            return trap(Err(e));
+        }
         self.kv.remove(&key);
         trap(self.kv_persist().map_err(WitToolError::Runtime))
     }
 
     fn list_keys(&mut self) -> Result<Result<Vec<String>, WitToolError>, wasmtime::Error> {
+        if let Err(e) = self.require(Capability::Kv) {
+            return trap(Err(e));
+        }
         trap(Ok(self.kv.keys().cloned().collect()))
     }
 }
@@ -527,6 +582,9 @@ impl bindings_full::windpencil::wpa::http::Host for ComponentState {
         Result<bindings_full::windpencil::wpa::http::Response, WitToolError>,
         wasmtime::Error,
     > {
+        if let Err(e) = self.require(Capability::Http) {
+            return trap(Err(e));
+        }
         trap(
             self.services
                 .http(
@@ -589,6 +647,9 @@ impl bindings_full::windpencil::wpa::process::Host for ComponentState {
         Result<bindings_full::windpencil::wpa::process::ExecResult, WitToolError>,
         wasmtime::Error,
     > {
+        if let Err(e) = self.require(Capability::Process) {
+            return trap(Err(e));
+        }
         trap(
             self.services
                 .exec(
@@ -620,10 +681,14 @@ impl bindings_full::windpencil::wpa::tools::Host for ComponentState {
         Result<bindings_full::windpencil::wpa::types::ToolReply, WitToolError>,
         wasmtime::Error,
     > {
-        // 三道闸门，顺序即优先级：
+        // 四道闸门，顺序即优先级：
+        // 0) 未授予 tools 能力——连讨论"能不能回调"的资格都没有；
         // 1) 钩子内不许回调工具——钩子投递时本组件 Store 已持锁，回调必定死锁；
         // 2) 不许调自己的工具——同样会重入同一把锁；
         // 3) 全局深度上限 1——防止 A→B→A 这类跨组件递归。
+        if let Err(e) = self.require(Capability::Tools) {
+            return trap(Err(e));
+        }
         if self.in_hook {
             return trap(Err(denied(format!(
                 "{}: 钩子内禁止回调工具（会重入同一 Store）",
@@ -658,6 +723,11 @@ impl bindings_full::windpencil::wpa::tools::Host for ComponentState {
     fn list_tools(
         &mut self,
     ) -> Result<Vec<bindings_full::windpencil::wpa::types::ToolSpec>, wasmtime::Error> {
+        // 未授予 tools 能力时返回空列表：让组件如实看到"我看不到任何工具"，
+        // 而不是给一份自己调不动的清单。
+        if !self.caps.contains(Capability::Tools) {
+            return Ok(Vec::new());
+        }
         // 过滤掉自己注册的工具：列表里出现自己，等于给递归留了个入口。
         Ok(self
             .services
@@ -836,6 +906,8 @@ fn to_wit_reply_full(reply: ComponentReply) -> bindings_full::windpencil::wpa::t
 pub struct Health {
     pub id: String,
     pub world: String,
+    /// 实际生效的能力名（已排序）。UI 直接据此渲染开关，不必解析 `detail` 字符串。
+    pub caps: Vec<String>,
     pub calls: u64,
     pub failures: u64,
     pub breaker: &'static str,
@@ -919,12 +991,29 @@ struct ComponentToolSpec {
     risk: String,
 }
 
+/// 一个组件的可执行体：Store 与实例必须同生共死。
+///
+/// 分成独立结构是为了**重建**：wasmtime 的组件实例一旦 trap（含 epoch 超时），
+/// 后续任何进入都会被拒（`cannot enter component instance`）。也就是说 trap
+/// 不是"这次调用失败"，而是**这个实例永久报废**。要让它还能被用，只能丢弃
+/// 旧的 Store+Instance、用同一份 Component 重新实例化。两者必须一起换掉，
+/// 否则句柄指向已失效的 Store，所以它们被绑在同一个结构里。
+struct Inner {
+    store: Store<ComponentState>,
+    instance: Instance,
+}
+
 struct Loaded {
     manifest: PluginManifest,
     world: World,
     caps: CapabilitySet,
-    store: Mutex<Store<ComponentState>>,
-    instance: Instance,
+    /// 组件本体：重建实例的依据。`Component` 内部是 Arc，克隆代价极低。
+    component: Component,
+    inner: Mutex<Inner>,
+    /// 装载时缓存的工具名。重建实例后直接回填，不必再调一次 `tools()`。
+    own_tools: Vec<String>,
+    /// 上次调用以 trap 结束 → 实例已报废，下次进入前必须重建。
+    poisoned: AtomicBool,
     /// 钩子投递顺序：升序，越小越先看到事件（因此 deny 越早生效）。
     hook_priority: AtomicI32,
     last_used: AtomicU64,
@@ -1022,38 +1111,21 @@ impl ComponentHost {
         manifest::scan_dir(dir)
     }
 
-    /// 加载并实例化一个组件。
+    /// 构建一份可执行的 `Store + Instance`。
     ///
-    /// 三层 world 全部支持：`base`（零 import）、`standard`（session + hooks）、
-    /// `full`（再加 log/kv/http/filesystem/process/tools）。
-    /// full 的六个能力接口**一律注册**（组件按 full world 编译，少注册就实例化失败），
-    /// 但每个调用都过 `ComponentServices`，默认实现全部拒绝 → 注册≠有权限。
-    pub fn load(&self, path: &Path) -> Result<String, HostError> {
-        let bytes = std::fs::read(path)?;
-        let m = manifest::read_manifest(&bytes)?;
-        let world = manifest::validate(&m)?;
-
-        let (caps, ignored) = CapabilitySet::resolve(world, self.cfg.grants.get(&m.id).map(Vec::as_slice).unwrap_or(&[]));
-        for item in &ignored {
-            self.audit.record(&AuditEvent {
-                component: m.id.clone(),
-                kind: AuditKind::Denied,
-                detail: format!("授权被忽略：{item}"),
-            });
-        }
-
-        let component = Component::new(&self.engine, &bytes)
-            .map_err(|e| HostError::Instantiate(e.to_string()))?;
-
-        // 清单与二进制对账：清单说 full 但组件只 import 了 session 时，
-        // 如果放行，UI/审计会按 full 展示一份"它根本拿不到"的能力面（误导），
-        // 反过来清单说 base 却 import 了能力接口则是在试探越权。
-        // 两种都按清单非法处理，并给出精确到接口名的原因。
-        check_world_imports(&component, &self.engine, world, &m.id)?;
-
+    /// **装载与 trap 后重建共用这一条路径**：两条路径但凡有一点不一致（限额、
+    /// linker 注册面、能力集），重建出来的实例就会跟首次装载行为不同，
+    /// 而这类差异只在"组件崩过一次之后"才出现，几乎无法排查。
+    fn instantiate(
+        &self,
+        component: &Component,
+        id: &str,
+        world: World,
+        caps: CapabilitySet,
+    ) -> Result<Inner, HostError> {
         // 能力面完全由 linker 决定：没注册的 import 在实例化阶段就失败。
         // base 零 import，空 linker 即可；standard 只多一个 session；
-        // full 声明了六个能力接口，必须逐个注册，由上面的 Host impl 提供实现。
+        // full 声明了六个能力接口，必须逐个注册，由 `ComponentState` 的 Host impl 提供实现。
         let mut linker: Linker<ComponentState> = Linker::new(&self.engine);
         match world {
             World::Base => {}
@@ -1077,13 +1149,18 @@ impl ComponentHost {
             .memory_size(self.cfg.limits.max_memory_bytes)
             .build();
 
-        let kv_path = self.cfg.kv_dir.as_ref().map(|d| d.join(format!("{}.json", m.id)));
+        let kv_path = self
+            .cfg
+            .kv_dir
+            .as_ref()
+            .map(|d| d.join(format!("{id}.json")));
         let mut store = Store::new(
             &self.engine,
             ComponentState::new(
                 limits,
                 StateCtx {
-                    id: m.id.clone(),
+                    id: id.to_string(),
+                    caps,
                     services: self.services.clone(),
                     fs: self.cfg.fs.clone(),
                     depth: self.depth.clone(),
@@ -1099,22 +1176,84 @@ impl ComponentHost {
 
         let instance = match world {
             World::Base => Instance::Base(
-                bindings::BasePlugin::instantiate(&mut store, &component, &linker)
+                bindings::BasePlugin::instantiate(&mut store, component, &linker)
                     .map_err(|e| HostError::Instantiate(e.to_string()))?,
             ),
             World::Standard => Instance::Standard(
-                bindings_std::StandardPlugin::instantiate(&mut store, &component, &linker)
+                bindings_std::StandardPlugin::instantiate(&mut store, component, &linker)
                     .map_err(|e| HostError::Instantiate(e.to_string()))?,
             ),
             World::Full => Instance::Full(
-                bindings_full::FullPlugin::instantiate(&mut store, &component, &linker)
+                bindings_full::FullPlugin::instantiate(&mut store, component, &linker)
                     .map_err(|e| HostError::Instantiate(e.to_string()))?,
             ),
         };
 
+        Ok(Inner { store, instance })
+    }
+
+    /// 取到一个"可进入"的实例。
+    ///
+    /// trap 之后 wasmtime 会永久拒绝进入该组件实例，因此这里先把上一次的报废
+    /// 实例换掉。重建失败（比如组件文件被删了）就把错误交给调用方，
+    /// 不要静默返回一个不能用的实例——那会让后续每次调用都报一个莫名其妙的内层错误。
+    fn acquire<'a>(
+        &self,
+        l: &'a Loaded,
+    ) -> Result<std::sync::MutexGuard<'a, Inner>, HostError> {
+        let mut guard = l.inner.lock().unwrap();
+        if l.poisoned.swap(false, Ordering::AcqRel) {
+            let mut fresh = self.instantiate(&l.component, &l.manifest.id, l.world, l.caps)?;
+            // 工具面在装载时已读定，直接回填：重建不该带来第二次组件调用。
+            fresh.store.data_mut().own_tools = l.own_tools.clone();
+            *guard = fresh;
+            self.audit.record(&AuditEvent {
+                component: l.manifest.id.clone(),
+                kind: AuditKind::Reload,
+                detail: "上次调用以 trap 结束，实例已重建".to_string(),
+            });
+        }
+        Ok(guard)
+    }
+
+    /// 加载并实例化一个组件。
+    ///
+    /// 三层 world 全部支持：`base`（零 import）、`standard`（session + hooks）、
+    /// `full`（再加 log/kv/http/filesystem/process/tools）。
+    /// full 的六个能力接口**一律注册**（组件按 full world 编译，少注册就实例化失败），
+    /// 但每个调用都过 `ComponentServices`，默认实现全部拒绝 → 注册≠有权限。
+    pub fn load(&self, path: &Path) -> Result<String, HostError> {
+        let bytes = std::fs::read(path)?;
+        let m = manifest::read_manifest(&bytes)?;
+        let world = manifest::validate(&m)?;
+
+        // 配置语义见 `policy::CapabilitySet::resolve`：
+        // 未配置 → world 默认；配置过 → 配置即全集（可裁剪，不可提权）。
+        let grant = self.cfg.grants.get(&m.id).map(Vec::as_slice);
+        let (caps, ignored) = CapabilitySet::resolve(world, grant);
+        for item in &ignored {
+            self.audit.record(&AuditEvent {
+                component: m.id.clone(),
+                kind: AuditKind::Denied,
+                detail: format!("配置被忽略：{item}"),
+            });
+        }
+
+        let component = Component::new(&self.engine, &bytes)
+            .map_err(|e| HostError::Instantiate(e.to_string()))?;
+
+        // 清单与二进制对账：清单说 full 但组件只 import 了 session 时，
+        // 如果放行，UI/审计会按 full 展示一份"它根本拿不到"的能力面（误导），
+        // 反过来清单说 base 却 import 了能力接口则是在试探越权。
+        // 两种都按清单非法处理，并给出精确到接口名的原因。
+        check_world_imports(&component, &self.engine, world, &m.id)?;
+
+        // 能力面、限额、实例化全部走 `instantiate`：重建与装载共用同一条路径。
+        let mut inner = self.instantiate(&component, &m.id, world, caps)?;
+
         // 装载时就把工具名缓存下来：`tools.invoke` 发生在本组件 Store 已持锁的时刻，
         // 那时再调 `tools()` 会自锁死。这里的额外一次调用换来运行期无锁判定。
-        let own_tools: Vec<String> = match instance.tools(&mut store) {
+        let own_tools: Vec<String> = match inner.instance.tools(&mut inner.store) {
             Ok(list) => list.into_iter().map(|t| t.name).collect(),
             Err(e) => {
                 // 工具面读不出来不阻断装载（纯钩子组件也照常工作），但要留痕。
@@ -1126,7 +1265,7 @@ impl ComponentHost {
                 Vec::new()
             }
         };
-        store.data_mut().own_tools = own_tools;
+        inner.store.data_mut().own_tools = own_tools.clone();
 
         // 与 custom section 对账：describe() 是纯静态的，代价很低。
         // 不一致以 custom section 为准（它不执行代码），只告警。
@@ -1134,7 +1273,12 @@ impl ComponentHost {
         self.audit.record(&AuditEvent {
             component: id.clone(),
             kind: AuditKind::Load,
-            detail: format!("world={} caps={}", world.as_str(), caps),
+            detail: format!(
+                "world={} caps={}（{}）",
+                world.as_str(),
+                caps,
+                if grant.is_some() { "显式配置" } else { "world 默认" }
+            ),
         });
 
         let loaded = Arc::new(Loaded {
@@ -1142,8 +1286,10 @@ impl ComponentHost {
             manifest: m,
             world,
             caps,
-            store: Mutex::new(store),
-            instance,
+            component,
+            inner: Mutex::new(inner),
+            own_tools,
+            poisoned: AtomicBool::new(false),
             last_used: AtomicU64::new(0),
             calls: AtomicU64::new(0),
             failures: AtomicU64::new(0),
@@ -1189,11 +1335,25 @@ impl ComponentHost {
         }
 
         let started = Instant::now();
-        let mut store = loaded.store.lock().unwrap();
-        let _ = store.set_fuel(self.cfg.limits.fuel);
-        store.set_epoch_deadline(self.epoch_ticks(self.cfg.limits.call_timeout_ms));
+        // 上一次 trap 会把实例打成"不可再进入"，`acquire` 负责换一个新的。
+        let mut guard = match self.acquire(&loaded) {
+            Ok(g) => g,
+            Err(e) => {
+                self.audit.record(&AuditEvent {
+                    component: id.to_string(),
+                    kind: AuditKind::Reload,
+                    detail: format!("实例重建失败：{e}"),
+                });
+                return Err(e);
+            }
+        };
+        let inner: &mut Inner = &mut guard;
+        let _ = inner.store.set_fuel(self.cfg.limits.fuel);
+        inner
+            .store
+            .set_epoch_deadline(self.epoch_ticks(self.cfg.limits.call_timeout_ms));
         // 工具调用不在钩子内：清掉标志，否则上一次钩子留下的 true 会误伤本次回调。
-        store.data_mut().in_hook = false;
+        inner.store.data_mut().in_hook = false;
 
         loaded.calls.fetch_add(1, Ordering::Relaxed);
         loaded
@@ -1202,7 +1362,10 @@ impl ComponentHost {
 
         // 两种 world 的导出类型是名义不同的两套结构，不能放进同一个 match 分支类型里，
         // 因此先就地折叠成宿主内部的 Dispatch，再统一走熔断/审计/耗时填充。
-        let dispatch = match &loaded.instance {
+        // 分字段借用：store 可写、instance 只读，两者是 Inner 的不同字段。
+        let store = &mut inner.store;
+        let instance = &inner.instance;
+        let dispatch = match instance {
             Instance::Base(b) => {
                 let req = bindings::exports::windpencil::wpa::core::ToolRequest {
                     tool: req.tool.clone(),
@@ -1255,7 +1418,6 @@ impl ComponentHost {
                 }
             }
         };
-        drop(store);
 
         let elapsed_ms = started.elapsed().as_millis() as u64;
         match dispatch {
@@ -1286,6 +1448,9 @@ impl ComponentHost {
                 Err(HostError::Call(msg))
             }
             Dispatch::Trap(trap) => {
+                // trap 之后这个实例就再也进不去了（wasmtime 的组件语义），
+                // 标记为待重建：下次调用会在 `acquire` 里换一个干净实例。
+                loaded.poisoned.store(true, Ordering::Release);
                 loaded.failures.fetch_add(1, Ordering::Relaxed);
                 self.breakers
                     .lock()
@@ -1293,11 +1458,7 @@ impl ComponentHost {
                     .entry(id.to_string())
                     .and_modify(|b| b.record_failure(Instant::now()));
                 let msg = trap.to_string();
-                let kind = if msg.contains("epoch") || msg.contains("interrupt") {
-                    AuditKind::Timeout
-                } else {
-                    AuditKind::Trap
-                };
+                let kind = classify_trap(&trap);
                 self.audit.record(&AuditEvent {
                     component: id.to_string(),
                     kind,
@@ -1356,16 +1517,33 @@ impl ComponentHost {
                 continue;
             }
 
-            let mut store = l.store.lock().unwrap();
-            let _ = store.set_fuel(self.cfg.limits.fuel);
-            store.set_epoch_deadline(self.epoch_ticks(self.cfg.limits.hook_timeout_ms));
-            store.data_mut().begin_turn(ev.turn, &scope, &denied);
+            // 钩子也可能把实例跑飞（超时/panic）：同样在进入前重建。
+            // 重建失败就跳过这个组件（按 pass），钩子链不能因此断掉。
+            let mut guard = match self.acquire(&l) {
+                Ok(g) => g,
+                Err(e) => {
+                    self.audit.record(&AuditEvent {
+                        component: id.clone(),
+                        kind: AuditKind::Reload,
+                        detail: format!("钩子跳过：实例重建失败 {e}"),
+                    });
+                    continue;
+                }
+            };
+            let inner: &mut Inner = &mut guard;
+            let _ = inner.store.set_fuel(self.cfg.limits.fuel);
+            inner
+                .store
+                .set_epoch_deadline(self.epoch_ticks(self.cfg.limits.hook_timeout_ms));
+            inner.store.data_mut().begin_turn(ev.turn, &scope, &denied);
             // 钩子内禁止回调工具：本组件 Store 已持锁，回调必然重入死锁。
-            store.data_mut().in_hook = true;
+            inner.store.data_mut().in_hook = true;
 
             // base 没有 hooks 导出（过滤时已排除）；两套 world 的 Verdict 名义不同，
             // 就地折叠成宿主自己的 Verdict，统一走后面的合并逻辑。
-            let outcome: Result<Verdict, wasmtime::Error> = match &l.instance {
+            let store = &mut inner.store;
+            let instance = &inner.instance;
+            let outcome: Result<Verdict, wasmtime::Error> = match instance {
                 Instance::Standard(s) => {
                     let wit_ev = bindings_std::exports::windpencil::wpa::hooks::PluginEvent {
                         kind: to_wit_kind(ev.kind),
@@ -1393,7 +1571,7 @@ impl ComponentHost {
                 Instance::Base(_) => Ok(Verdict::Pass),
             };
             store.data_mut().in_hook = false;
-            drop(store);
+            drop(guard);
 
             match outcome {
                 Ok(v) => {
@@ -1418,6 +1596,8 @@ impl ComponentHost {
                 Err(trap) => {
                     // 钩子崩了按 pass 处理，但要让熔断器记账：
                     // 连续崩的插件最终会被熔断，主循环不受影响。
+                    // 同时标记实例报废——trap 之后它进不去了，下个检查点前重建。
+                    l.poisoned.store(true, Ordering::Release);
                     l.failures.fetch_add(1, Ordering::Relaxed);
                     self.breakers
                         .lock()
@@ -1426,8 +1606,11 @@ impl ComponentHost {
                         .and_modify(|b| b.record_failure(Instant::now()));
                     self.audit.record(&AuditEvent {
                         component: id.clone(),
-                        kind: AuditKind::Trap,
-                        detail: format!("钩子 {} 失败（按 pass 处理）：{trap}", ev.kind.as_str()),
+                        kind: classify_trap(&trap),
+                        detail: format!(
+                            "钩子 {} 失败（按 pass 处理）：{trap}",
+                            ev.kind.as_str()
+                        ),
                     });
                 }
             }
@@ -1452,8 +1635,9 @@ impl ComponentHost {
             .get(id)
             .cloned()
             .ok_or_else(|| HostError::NotLoaded(id.to_string()))?;
-        let mut store = loaded.store.lock().unwrap();
-        let list = loaded.instance.tools(&mut store)?;
+        let mut guard = self.acquire(&loaded)?;
+        let inner: &mut Inner = &mut guard;
+        let list = inner.instance.tools(&mut inner.store)?;
         Ok(list
             .into_iter()
             .map(|t| ToolSpec {
@@ -1467,6 +1651,12 @@ impl ComponentHost {
             .collect())
     }
 
+    /// 组件当前生效的能力集。UI「组件」页据此渲染开关状态，
+    /// 也用来解释"为什么这个 full 组件调不动 http"。
+    pub fn capabilities(&self, id: &str) -> Option<CapabilitySet> {
+        self.loaded.read().unwrap().get(id).map(|l| l.caps)
+    }
+
     /// 取走组件在本回合注入的上下文注记。
     ///
     /// 由核心在回合结束前调用，塞进本轮上下文。取走即清空：注记是"本回合一次性"
@@ -1475,8 +1665,11 @@ impl ComponentHost {
         let Some(loaded) = self.loaded.read().unwrap().get(id).cloned() else {
             return Vec::new();
         };
-        let mut store = loaded.store.lock().unwrap();
-        core::mem::take(&mut store.data_mut().notes)
+        let Ok(mut guard) = self.acquire(&loaded) else {
+            // 实例重建不出来（组件文件被删等）：没有实例也就没有注记。
+            return Vec::new();
+        };
+        core::mem::take(&mut guard.store.data_mut().notes)
     }
 
     /// 健康度快照，供 UI「组件」页展示。
@@ -1494,6 +1687,7 @@ impl ComponentHost {
                 Health {
                     id: id.clone(),
                     world: l.world.as_str().to_string(),
+                    caps: l.caps.iter().map(|c| c.as_str().to_string()).collect(),
                     calls: l.calls.load(Ordering::Relaxed),
                     failures: l.failures.load(Ordering::Relaxed),
                     breaker: match state {
@@ -1527,8 +1721,28 @@ impl ComponentHost {
     }
 }
 
-impl Drop for ComponentHost {
-    fn drop(&mut self) {
+/// 把 trap 归类：超时与崩溃必须分开记账。
+///
+/// 动机：两者对用户是完全不同的信号——"插件太慢"要调限额，"插件崩了"要修代码。
+///
+/// 实现上有个坑：wasmtime 的 error 顶层 Display 只有
+/// `error while executing at wasm backtrace: ...`，**真正原因**
+/// （`wasm trap: interrupt` / `all fuel consumed by WebAssembly`）在最底层。
+/// 所以必须遍历整条 source 链——只看 `to_string()` 会把所有超时都误判成崩溃
+/// （这正是第一版写成 `msg.contains("epoch")` 时踩到的）。
+fn classify_trap(err: &wasmtime::Error) -> AuditKind {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err.as_ref());
+    while let Some(e) = cur {
+        let s = e.to_string();
+        if s.contains("interrupt") || s.contains("epoch") || s.contains("fuel") {
+            return AuditKind::Timeout;
+        }
+        cur = e.source();
+    }
+    AuditKind::Trap
+}
+
+impl Drop for ComponentHost {    fn drop(&mut self) {
         self.stop_epoch.store(true, Ordering::Relaxed);
         if let Some(h) = self.epoch_handle.take() {
             let _ = h.join();

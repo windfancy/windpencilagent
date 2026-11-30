@@ -1,7 +1,7 @@
 # windpencilagent 极简核心与 WASM 组件插件 — 开发计划与程序设计
 
-> 版本：v0.5（Phase 1 第一段已落地，见 §11）· 日期：2026-11-30
-> 状态：**Phase 1 第一段完成**——WIT 契约 + 三层 world 宿主 + 能力闸门 + 52 项测试全绿。
+> 版本：v0.6（Phase 1 第一段收口：超时夹具 + 覆盖式能力配置 + trap 后重建）· 日期：2026-11-30
+> 状态：**Phase 1 第一段完成**——WIT 契约 + 三层 world 宿主 + 能力闸门 + 超时隔离 + 61 项测试全绿。
 > 下一步：`wpa-core`（ReAct 主循环 + 4 内置工具 + 事件总线）。
 > 目标：把基座收敛为「pi 式极简内核」，全部专业能力以 WASM 组件插件外挂。
 
@@ -818,10 +818,13 @@ S2 与 S4 必须写进 `wasm-host` 的 `HostConfig`，并在对应阶段做成**
 | **full world 宿主** | `host.rs` `Instance::Full` + `bindings_full` + 六个能力 import 的 Host 实现 | e2e：`tests/e2e_full.rs` 5 项 |
 | **能力闸门（注入式）** | `crates/wasm-host/src/services.rs`：`ComponentServices` + `FsPolicy` + `NoServices` | 8 个单测（路径越界 / `..` / 只读 / 深度闸门） |
 | **清单↔二进制静态对账** | `host.rs` `check_world_imports()` | e2e：base 冒充 full、standard 冒充 full 各 1 项 |
-| 示例组件 | `tests/fixtures/{hello,guard,full}-component` | 19KB / 21KB / 33KB，**零 `wasi:` import** |
+| 示例组件 | `tests/fixtures/{hello,guard,full,loop}-component` | 19KB / 21KB / 33KB / 14KB，**零 `wasi:` import** |
 | 无 WASI 决策 | 无 `wasmtime-wasi` 依赖 | 依赖图无 `wasmtime-wasi` / `fiber` / `zstd` |
+| **覆盖式能力配置** | `policy.rs` `resolve(world, Option<&[String]>)` + `optional_ceiling()` + 六个 import 逐调用查 `caps` | 11 lib 单测 + e2e `capability_config_narrows_full_world` |
+| **epoch 超时夹具** | `fixtures/loop-component`（`loop.wasm`，按载荷死循环） | e2e：`tests/e2e_timeout.rs` 3 项 |
+| **trap 后实例重建** | `host.rs` `Inner`/`acquire()`/`poisoned` + `AuditKind::Reload` | e2e `instance_still_works_after_timeout` |
 
-**测试总数：52**（40 lib + 2 base e2e + 5 hook e2e + 5 full e2e）。`cargo clippy -p wasm-host --all-targets -D warnings` 无告警。
+**测试总数：61**（45 lib + 2 base e2e + 5 hook e2e + 6 full e2e + 3 timeout e2e）。`cargo clippy -p wasm-host --all-targets -D warnings` 无告警。
 
 ### 11.2 实现中发现的约束（写契约时必须知道）
 
@@ -836,12 +839,17 @@ S2 与 S4 必须写进 `wasm-host` 的 `HostConfig`，并在对应阶段做成**
 7. **base 组件不会被投递事件**：`emit()` 只遍历 `world != Base`；否则会对没有 `hooks` 导出的实例调用不存在的函数。
 8. **`tools()` 必须在装载时缓存**：`tools.invoke` 发生时本组件 Store 已持锁，再调 `tools()` 读自己的工具名会自锁死。现在在 `load()` 里缓存 `own_tools`。
 9. **清单与二进制会不一致，且必须静态拦**：`Component::component_type().imports(&engine)` 能拿到真实 import 名单（形如 `windpencil:wpa/kv@1.0.0`），据此对账；不做这一步，"清单说 full、组件只 import session"会照常装载成功，UI/审计会展示一份它根本拿不到的能力面。
+10. **trap 是不可逆的：实例就此报废**。任何 trap（含 epoch 超时）之后，wasmtime 对再次进入该组件实例一律返回 `cannot enter component instance`。也就是说 trap 不是"这次调用失败"，而是"这个实例永久不可用"。宿主必须 `poisoned` 标记 + 下次进入前用同一份 `Component` 重建 `Store + Instance`；否则一次超时就把组件永久废掉，而熔断恢复后依然废。`Store` 与 `Instance` 因此被绑进同一个 `Inner` 结构，重建时整体替换。
+11. **`classify_trap` 必须遍历 source 链**。`wasmtime::Error` 顶层 Display 只有 `error while executing at wasm backtrace: ...`，`wasm trap: interrupt` 在最底层；只看 `to_string()` 会把所有超时误判成普通崩溃（第一版就是这么写的，被 `e2e_timeout` 抓出来）。现按 `Error::source()` 逐层匹配 `interrupt` / `epoch` / `fuel`。
+12. **能力配置必须是覆盖式，否则"只开一项"无法表达**。`None`（未配置）= world 默认全给；`Some([])` = 除结构件全关；`Some([...])` = 列表 ∩ 上限。同时 `session` 是结构件（standard/full 组件必然 import 它，关掉等于关掉整个组件），配置里写不写都会被补齐。
+13. **"注册 ≠ 授权"必须在调用路径上兑现**。full world 的六个 import 必须全部注册（少一个就实例化失败），所以能力开关不能靠 linker 裁剪，只能每个 import 入口先查 `ComponentState::caps`。`log` 的 WIT 返回值是 void、无从回报，未授权时静默丢弃（装载审计里已写明生效集）；`tools.list_tools` 未授权返回空列表而不是给一份调不动的清单。
 
 ### 11.3 尚未实现的部分
 
 - **能力提供者尚未接入**：`http` / `process` / `tools` 三个闸门已就位但默认拒绝，真正实现（net-core 的 HTTP、shell-core 的进程、toolkit-core 的工具表）要由 `wpa-core` 注入；`log` 已转发到审计总线，`kv` 已落盘，`filesystem` 由宿主自带 `FsPolicy` 直接执行。
-- **超时型夹具缺失**：trap 型"故意崩"已有夹具与断言（`hook_trap_is_treated_as_pass`）；epoch 超时（组件死循环）还没有夹具——需要一个 `loop {}` 组件 + 短 `hook_timeout_ms`，排在 `wpa-core` 之后。
+- **超时与恢复已覆盖**：`fixtures/loop-component` 按载荷进入死循环，`e2e_timeout.rs` 断言三件事——工具调用返回 `HostError::Timeout` 且耗时可预期、钩子超时按 `pass` 处理、trap 后实例被重建且后续调用正常。
 - **D2（hook 与工具分 Store）没有走"分 Store"路线**：改为"禁止重入"——`in_hook` 标志拒绝钩子内 `tools.invoke`，全局 `DepthGuard` 把回调深度锁在 1，两者叠加后不可能在同一把 Store 锁上重入。代价是零额外内存（不用每组件两个实例），已由 `hook_cannot_invoke_tools` 覆盖。
+- **`kv` 每次 set 全量重写整个 JSON**：字段多了会抖（一次 set = 一次全量序列化 + 写盘）。当前规模（几十个键）可接受，等 `wpa-core` 真用起来再改成"追加日志 + 周期压缩"。
 - **`wpa-core` 未建**：ReAct 主循环、4 个内置工具（read/write/edit/bash）、事件总线、`wpa-engine` 薄 façade 都还没开始，属于 Phase 1 第二段。
 
 
