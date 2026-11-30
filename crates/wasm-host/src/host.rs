@@ -341,6 +341,19 @@ impl ComponentState {
 
     fn session_set(&mut self, key: String, value: String) {
         self.kv.insert(key, value);
+        // 与 full world 的 `kv.set` 走**同一条落盘路径**。
+        //
+        // 曾漏掉这一步，后果很隐蔽：标准组件（`standard` world 只有 session）
+        // 的状态只活在内存里，同一进程内跨回合都对，一重启就全丢——
+        // 表现是"待办清单/计划莫名其妙没了"，而且没有任何错误。
+        // WIT 的 `set` 没有错误通道，写失败只能留痕，不能抛给组件。
+        if let Err(e) = self.kv_persist() {
+            self.audit.record(&AuditEvent {
+                component: self.component_id.clone(),
+                kind: AuditKind::Log,
+                detail: format!("组件状态落盘失败：{e}"),
+            });
+        }
     }
 
     fn session_note(&mut self, text: String) {

@@ -105,6 +105,8 @@ enum Cmd {
     Init,
     /// 配置自检（版本/字段/档案引用）
     Check,
+    /// 组件自检：扫描 components/、装载、列出工具面与出站策略（不跑模型）
+    Components,
 }
 
 #[derive(Subcommand)]
@@ -375,6 +377,15 @@ async fn run_once(
     print_turn(&turn);
     base.shutdown().await;
     Ok(if turn.ok { 0 } else { 1 })
+}
+
+/// 空清单要说"全拒"，而不是打印一个空行——用户看到空白会以为配置没读进来。
+fn list_or_none(items: &[String]) -> String {
+    if items.is_empty() {
+        "（空 = 全拒）".to_string()
+    } else {
+        items.join(", ")
+    }
 }
 
 fn print_tools(base: &Base) {
@@ -1193,6 +1204,53 @@ async fn main() -> anyhow::Result<()> {
             let base = assemble(&cfg, None).await?;
             print_tools(&base);
             base.shutdown().await;
+            Ok(())
+        }
+        Some(Cmd::Components) => {
+            // 只装配组件、不装配模型：这条命令要能在"模型还没配好"时跑。
+            let cwd = std::env::current_dir().ok();
+            let registry = std::sync::Arc::new(wpa_core::ToolRegistry::new());
+            match wpa_engine::load_components(&cfg, registry, cwd.as_deref(), false) {
+                Ok(None) => {
+                    if cfg.components.enabled {
+                        println!(
+                            "组件目录不存在或为空：{}（[components].dir 可指定）",
+                            cfg.components_root().display()
+                        );
+                    } else {
+                        println!("组件已关闭（[components].enabled = false）");
+                    }
+                }
+                Ok(Some(c)) => {
+                    println!("组件目录：{}", c.dir.display());
+                    println!("已装载 {} 个组件，共 {} 个工具", c.loaded.len(), c.tool_count());
+                    for l in &c.loaded {
+                        if l.tools.is_empty() {
+                            println!("  - {}（只提供钩子，没有工具）", l.id);
+                        } else {
+                            println!("  - {}：{}", l.id, l.tools.join(", "));
+                        }
+                    }
+                    println!();
+                    println!("出站能力（空 = 全拒）：");
+                    println!("  http 主机：{}", list_or_none(&cfg.components.http_hosts));
+                    println!("  http 方法：{}", list_or_none(&cfg.components.http_methods));
+                    println!("  可执行程序：{}", list_or_none(&cfg.components.exec_programs));
+                    println!("  可回调核心工具：{}", list_or_none(&cfg.components.invoke_allow));
+                    if !c.warnings.is_empty() {
+                        println!("\n装载提示（{} 条）：", c.warnings.len());
+                        for w in &c.warnings {
+                            println!("  ! {w}");
+                        }
+                    }
+                    // 显式 drop：宿主的 epoch 线程在 Drop 里 join，不 drop 会多停一个后台线程。
+                    drop(c);
+                }
+                Err(e) => {
+                    println!("组件装配失败：{e}");
+                    std::process::exit(2);
+                }
+            }
             Ok(())
         }
         Some(Cmd::NewPlugin { id, group, name, summary, risk, root }) => {

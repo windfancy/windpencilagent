@@ -39,7 +39,8 @@ pub use services::{
     InvokeCtx, NoServices, ServiceError,
 };
 pub use manifest::{
-    read_manifest, scan_dir, sha256_hex, validate, ManifestError, PluginManifest, ScanItem, World,
+    attach_manifest, read_manifest, scan_dir, sha256_hex, validate, ManifestError, PluginManifest,
+    ScanItem, World,
 };
 pub use policy::{Capability, CapabilitySet};
 

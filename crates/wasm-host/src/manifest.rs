@@ -87,25 +87,104 @@ pub enum ManifestError {
     Invalid(String),
 }
 
-/// 从 wasm 字节里读清单。只解析 section 头，不校验也不实例化组件。
-pub fn read_manifest(bytes: &[u8]) -> Result<PluginManifest, ManifestError> {
-    use wasmparser::{Parser, Payload};
+/// 把清单写进二进制**顶层** custom section（追加到末尾）。
+///
+/// 用途不是"绕过校验"，而是给两条真实链路兜底：
+/// 1. 测试夹具（直接 `cargo build --target wasm32-wasip2` 的产物没有清单）；
+/// 2. 打包工具——组件是外部产物、不便重编时，由打包步骤补上清单。
+///
+/// 已有顶层清单时**拒绝覆盖**：两处清单不一致时，谁也说不清以哪个为准。
+pub fn attach_manifest(bytes: &[u8], manifest: &PluginManifest) -> Result<Vec<u8>, ManifestError> {
+    if find_manifest(wasmparser::Parser::new(0), bytes)?.is_some() {
+        return Err(ManifestError::Invalid(
+            "二进制里已有清单，拒绝重复写入".into(),
+        ));
+    }
+    let json = serde_json::to_vec(manifest).map_err(|e| ManifestError::Decode(e.to_string()))?;
+    let mut payload = Vec::with_capacity(json.len() + MANIFEST_SECTION.len() + 4);
+    let mut len = MANIFEST_SECTION.len();
+    loop {
+        let mut b = (len & 0x7f) as u8;
+        len >>= 7;
+        if len != 0 {
+            b |= 0x80;
+        }
+        payload.push(b);
+        if len == 0 {
+            break;
+        }
+    }
+    payload.extend_from_slice(MANIFEST_SECTION.as_bytes());
+    payload.extend_from_slice(&json);
 
-    for payload in Parser::new(0).parse_all(bytes) {
+    let mut out = bytes.to_vec();
+    out.push(0x00); // custom section
+    let mut len = payload.len();
+    loop {
+        let mut b = (len & 0x7f) as u8;
+        len >>= 7;
+        if len != 0 {
+            b |= 0x80;
+        }
+        out.push(b);
+        if len == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&payload);
+    Ok(out)
+}
+
+/// 从 wasm 字节里读清单。只解析 section 头，不校验也不实例化组件。
+///
+/// **必须递归进内嵌 module**：`wasm-tools component new` 产出的组件二进制里，
+/// 原始 core module（清单 custom section 就写在那里）被包在 `module` section 中，
+/// 顶层只剩 component 自身的 section。只扫顶层时，所有真实组件都会报
+/// "缺少 wpa.manifest" —— 而那不是组件没写清单，是宿主没往里看。
+pub fn read_manifest(bytes: &[u8]) -> Result<PluginManifest, ManifestError> {
+    find_manifest(wasmparser::Parser::new(0), bytes)?.ok_or(ManifestError::Missing)
+}
+
+fn find_manifest(
+    parser: wasmparser::Parser,
+    bytes: &[u8],
+) -> Result<Option<PluginManifest>, ManifestError> {
+    use wasmparser::Payload;
+
+    for payload in parser.parse_all(bytes) {
         let payload = match payload {
             Ok(p) => p,
             // 二进制损坏不是"没有清单"，但发现阶段不该因一个坏文件中断整轮扫描：
             // 交给上层的 ScanItem 记成错误态展示。
             Err(e) => return Err(ManifestError::Decode(format!("wasm 解析失败：{e}"))),
         };
-        if let Payload::CustomSection(c) = payload {
-            if c.name() == MANIFEST_SECTION {
+        match payload {
+            Payload::CustomSection(c) if c.name() == MANIFEST_SECTION => {
                 return serde_json::from_slice::<PluginManifest>(c.data())
+                    .map(Some)
                     .map_err(|e| ManifestError::Decode(e.to_string()));
             }
+            // 内嵌 core module / 内嵌 component：清单可能就住在这里面。
+            // 注意不能复用 payload 里的 parser：它的偏移语义是"整份 bytes 的
+            // 绝对位置"，而 `parse_all` 期望传入的切片自身就是合法模块头。
+            // 取该 section 的字节切片、用新 parser 重扫，才能正确解析。
+            Payload::ModuleSection {
+                unchecked_range, ..
+            }
+            | Payload::ComponentSection {
+                unchecked_range, ..
+            } => {
+                let body = bytes
+                    .get(unchecked_range.start as usize..unchecked_range.end as usize)
+                    .ok_or_else(|| ManifestError::Decode("内嵌 section 越界".into()))?;
+                if let Some(m) = find_manifest(wasmparser::Parser::new(0), body)? {
+                    return Ok(Some(m));
+                }
+            }
+            _ => {}
         }
     }
-    Err(ManifestError::Missing)
+    Ok(None)
 }
 
 /// 校验清单并给出该组件的沙箱层。非法即拒绝，不做"尽力而为"的宽容解析。
@@ -260,6 +339,63 @@ mod tests {
             read_manifest(&wasm),
             Err(ManifestError::Missing)
         ));
+    }
+
+    /// 真实组件的形状：`wasm-tools component new` 把 core module（清单所在）
+    /// 包进 `module` section，顶层只剩 component 自己的 section。
+    ///
+    /// 这条断言守着一个曾经真实存在的坑：只扫顶层时，所有按标准流程构建的
+    /// 组件都会被判成"没写清单"，而组件本身完全正常。
+    #[test]
+    fn finds_manifest_inside_a_wrapped_module() {
+        let core = fake_wasm(MANIFEST_SECTION, &manifest_json("core.plan"));
+        let component = wrap_module_as_component(&core);
+
+        // 清单只存在于内嵌 core module 里；能读出来说明扫描下钻进到了 module 层。
+        let m = read_manifest(&component).expect("清单应能从内嵌 module 里读出来");
+        assert_eq!(m.id, "core.plan");
+        assert_eq!(validate(&m).unwrap(), World::Standard);
+    }
+
+    /// 把 core module 包成 component：`\0asm` + 版本 0x000d + 层 0x0001，
+    /// 后接一个 id=1（core module）的 section。
+    fn wrap_module_as_component(core: &[u8]) -> Vec<u8> {
+        let mut out = b"\0asm\x0d\x00\x01\x00".to_vec();
+        out.push(0x01);
+        let mut len = core.len();
+        loop {
+            let mut b = (len & 0x7f) as u8;
+            len >>= 7;
+            if len != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if len == 0 {
+                break;
+            }
+        }
+        out.extend_from_slice(core);
+        out
+    }
+
+    #[test]
+    fn attach_manifest_makes_a_bare_module_loadable_and_refuses_double_write() {
+        let core = b"\0asm\x01\x00\x00\x00".to_vec();
+        assert!(matches!(read_manifest(&core), Err(ManifestError::Missing)));
+
+        let m = PluginManifest {
+            id: "demo.skill".into(),
+            version: "0.1.0".into(),
+            abi: "wpa@1.0.0".into(),
+            sandbox: "base".into(),
+            ..Default::default()
+        };
+        let with = attach_manifest(&core, &m).expect("应能写入");
+        assert_eq!(read_manifest(&with).unwrap().id, "demo.skill");
+        assert!(
+            attach_manifest(&with, &m).is_err(),
+            "已有清单时必须拒绝重复写入"
+        );
     }
 
     #[test]

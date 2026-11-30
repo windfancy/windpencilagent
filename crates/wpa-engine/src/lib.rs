@@ -31,7 +31,10 @@ pub use config::{AppConfig, ChangeSet, ConfigSection};
 pub use config_schema::{cards, field, fields, Card, ConfigPage, Field, FieldKind};
 pub use context::{fit_text, Budget, ContextPlan};
 pub use host::{BaseRuntime, TreeReport};
-pub use minimal::{attach, minimal_agent, MinimalOpts};
+pub use minimal::{
+    attach, install_components, load_components, minimal_agent, Components, InstallReport,
+    LoadedComponent, MinimalOpts,
+};
 pub use registry::{EntryRecord, GroupRecord, ToolRegistry};
 pub use plugin_rt::{factory as plugin_host_factory, PluginEnv};
 pub use snapshot::{CapGroupRow, DomainCardRow, ModelRow, SkillRow, Snapshot, SpaceRow, ToolRow};

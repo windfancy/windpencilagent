@@ -7395,6 +7395,7 @@ dependencies = [
  "toolkit-core",
  "tracing-subscriber",
  "wpa-api",
+ "wpa-core",
  "wpa-engine",
 ]
 

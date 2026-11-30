@@ -1,8 +1,12 @@
 # windpencilagent 极简核心与 WASM 组件插件 — 开发计划与程序设计
 
-> 版本：v0.12（Phase 2 前五项：行为基线 + `todo` / `plan` + 三组件组合 + 错误可读化 + full world 接真实服务）· 日期：2026-11-30
-> 状态：**Phase 2 前五项完成**——旧内核 48 项断言已判定去向，4 处内核缺口已修；`todo` / `plan` / `guard+plan+todo` 组合均端到端验证；组件业务错误统一渲染成人话；`http` / `process` / `tools` 三道闸门接上真实提供者（默认仍是全拒，白名单为空即无能力），170 项测试全绿。
-> 下一步：`wpa-engine` 切换入口（P4，让产品路径真正装上组件与出站能力）。
+> 版本：v0.13（Phase 2 第六项：P4 首步——组件目录装配进产品入口）· 日期：2026-11-30
+> 状态：**P4 首步完成**——`[components]` 配置分区（8 个可调项全部进设置卡片）、
+> `load_components` / `install_components` 装配路径、`windpencilagent-cli components`
+> 自检入口均已落地并用真实组件验证；期间修掉两个**产品级**缺陷：
+> 清单只扫顶层（真组件全被误判"没写清单"）与 session 状态不落盘（重启即丢）。
+> 194 项测试通过（含本轮新增 6 项装配 e2e + 2 项清单单测）。
+> 下一步：把 `wpa-desktop` 的会话链路切到 `minimal_agent`（P4 第二步）。
 > 目标：把基座收敛为「pi 式极简内核」，全部专业能力以 WASM 组件插件外挂。
 
 ### 已确认的四项决策（2026-11-30）
@@ -1006,9 +1010,46 @@ S2 与 S4 必须写进 `wasm-host` 的 `HostConfig`，并在对应阶段做成**
 `component_backflow.rs` 3 项（组件经真实宿主回调到真实工具表，上下文里的回合号与
 工作区根来自内核）。
 
+#### P4 首步：组件目录装进产品入口
+
+在这之前，"组件能力"只在测试里成立：产品路径没有一处会去扫 `components/`。
+本轮把它接到装配层，并留下一个不依赖模型的自检入口。
+
+| 落点 | 作用 |
+|---|---|
+| `[components]` 配置分区 | `enabled` / `dir` / `kv_dir` / `fs_roots` / `http_hosts` / `http_methods` / `exec_programs` / `invoke_allow`；全部登记进设置卡片（安全页「WASM 组件」），读写走同一套 `get_field`/`set_field` |
+| `minimal::load_components` | 扫目录 → 解析清单 → 装载 → 产出 `(host, loaded, warnings)`；**不碰 Agent**，因此不依赖 LLM provider |
+| `minimal::install_components` | 把上面结果装进已注册内置工具的 Agent：`set_host` + `add_component_tools` |
+| `windpencilagent-cli components` | 产品可达的自检入口：打印目录、组件、工具面与四条出站白名单；不跑模型 |
+
+三条不可调换的顺序：
+
+1. **先内置工具、后组件**：反过来时组件回调 `read` 会得到"工具不存在"，
+   看起来像组件写错了。
+2. **先 `set_host`、后 `add_component_tools`**：后者要读 `self.host`。
+3. **白名单是覆盖式**：`http_methods` 写什么就是什么，清空 = 一个方法都不许，
+   不会悄悄回落到默认值。
+
+#### 本轮修掉的两个产品级缺陷
+
+1. **清单只扫顶层**：`wasm-tools component new` 产出的组件把原 core module（清单
+   custom section 在这里）包进 `module` section，顶层没有 custom section。
+   旧实现只扫顶层 ⇒ 所有按标准流程构建的组件都被判"没写清单"。现在
+   `read_manifest` 会递归进内嵌 module / component，并用 section 的字节切片重新解析
+   （不能复用 payload 里的 parser：它的偏移是整份文件的绝对位置）。
+   同时补了 `attach_manifest`，给"外部产物 + 打包补清单"留一条正式通道，
+   已有清单时拒绝重复写入。
+2. **session 状态不落盘**：`standard` world 只有 `session` 接口，其 `set` 此前只写内存
+   ——同一进程内跨回合都对，**一重启全丢**，且没有任何报错。现在 `session_set`
+   与 full world 的 `kv.set` 走同一条 `kv_persist`；`set` 在 WIT 里没有错误通道，
+   落盘失败只能记审计，这一点写在代码注释里。
+
 #### 测试规模
 
-`wasm-host` 65（49 lib + 16 e2e）+ `wpa-api` 30 + `wpa-core` 71（20 lib + 8 baseline + 9 react + 14 tools + 5 todo + 8 plan + 4 combo + 3 backflow）+ `wpa-engine` 20（13 策略/装配 + 7 出站 e2e）= **186 项**通过。
+`wasm-host` 67（51 lib + 16 e2e）+ `wpa-api` 30 + `wpa-core` 71
+（20 lib + 8 baseline + 9 react + 14 tools + 5 todo + 8 plan + 4 combo + 3 backflow）
++ `wpa-engine` 本轮相关 26（13 策略/装配 + 7 出站 e2e + 6 组件装配 e2e）
+= **194 项**通过。
 （`wpa-engine` 的旧模块单测 103 项、其中 30 项在本机沙箱内失败：它们写 `%APPDATA%`
 下的配置目录被拒（os error 5），与本轮改动无关，属于既有环境问题。）
 

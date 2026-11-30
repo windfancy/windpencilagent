@@ -58,6 +58,51 @@ pub struct AppConfig {
     pub logging: LoggingSection,
     /// 原子插件（`plugins/` 目录）。
     pub plugins: PluginsSection,
+    /// WASM 组件（`components/` 目录）：能力、出站白名单与 kv 落点。
+    pub components: ComponentsSection,
+}
+
+/// WASM 组件运行时配置。
+///
+/// 默认姿态是**能跑但没有对外能力**：目录照扫、组件照装，但 `http_hosts` /
+/// `exec_programs` / `invoke_allow` 三个白名单全空 ⇒ 组件拿不到任何出站与回流。
+/// 这与 `NoServices` 时代的行为一致，区别只是现在"要开就能开"，
+/// 而不用改代码。
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct ComponentsSection {
+    /// 组件目录；空 = 自动探测（exe 同级 `components/`，开发态向上找项目根）。
+    pub dir: Option<String>,
+    /// 是否装载组件。关掉可快速判断"问题是不是某个组件引起的"。
+    pub enabled: bool,
+    /// 组件 kv 落盘目录；空 = `<数据目录>/components`。每个组件一个 `<id>.json`。
+    pub kv_dir: Option<String>,
+    /// 组件可见的文件根。空 = 跟随会话工作区根（两者都空 ⇒ 组件文件能力全拒）。
+    pub fs_roots: Vec<String>,
+    /// 允许组件出站的主机（`api.example.com` / `*.example.com`；空 = 全拒）。
+    pub http_hosts: Vec<String>,
+    /// 允许的出站方法（空 = 全拒；默认只读）。
+    pub http_methods: Vec<String>,
+    /// 允许组件执行的程序（绝对路径；也接受"唯一匹配的裸名"；空 = 全拒）。
+    pub exec_programs: Vec<String>,
+    /// 允许组件回调的核心工具名（空 = 全拒）。组件调不动自己注册的工具。
+    pub invoke_allow: Vec<String>,
+}
+
+impl Default for ComponentsSection {
+    fn default() -> Self {
+        Self {
+            dir: None,
+            enabled: true,
+            kv_dir: None,
+            fs_roots: Vec::new(),
+            http_hosts: Vec::new(),
+            // 只读方法：即便用户开了主机白名单，也不会默认具备写能力。
+            http_methods: vec!["GET".into(), "HEAD".into()],
+            exec_programs: Vec::new(),
+            invoke_allow: Vec::new(),
+        }
+    }
 }
 
 /// 智能体循环参数（原 `[llm].max_tool_rounds` 升级为独立分区，旧字段继续生效）。
@@ -565,6 +610,8 @@ pub enum ConfigSection {
     Sandbox,
     /// 原子插件运行时（加载/缓存/超时）。
     Plugin,
+    /// WASM 组件（目录 / 能力白名单 / kv 落点）。
+    Components,
     /// 网络与请求。
     Net,
     /// 日志与数据落点。
@@ -577,7 +624,7 @@ pub enum ConfigSection {
 
 impl ConfigSection {
     /// 全部配置域（「保存配置」按钮用：全量校验 + 全量写盘）。
-    pub const ALL: [ConfigSection; 14] = [
+    pub const ALL: [ConfigSection; 15] = [
         ConfigSection::App,
         ConfigSection::Theme,
         ConfigSection::Llm,
@@ -588,6 +635,7 @@ impl ConfigSection {
         ConfigSection::Scope,
         ConfigSection::Sandbox,
         ConfigSection::Plugin,
+        ConfigSection::Components,
         ConfigSection::Net,
         ConfigSection::Logging,
         ConfigSection::Domain,
@@ -606,6 +654,7 @@ impl ConfigSection {
             ConfigSection::Scope => "scope",
             ConfigSection::Sandbox => "sandbox",
             ConfigSection::Plugin => "plugins",
+            ConfigSection::Components => "components",
             ConfigSection::Net => "net",
             ConfigSection::Logging => "logging",
             ConfigSection::Domain => "domain",
@@ -913,6 +962,40 @@ impl AppConfig {
         if self.domain.active.trim().is_empty() {
             errs.push("[domain].active 不能为空（缺省 default）".into());
         }
+        // WASM 组件：三个白名单都是"写错就等于没开"的项，必须在保存时就报错，
+        // 否则用户看到的是"配置了但组件还是被拒"，却不知道少写了一个字符。
+        for host in &self.components.http_hosts {
+            let h = host.trim();
+            if h.is_empty() {
+                errs.push("[components].http_hosts 存在空条目".into());
+            } else if h.contains("://") || h.contains('/') {
+                errs.push(format!(
+                    "[components].http_hosts 只写主机名，不要带协议或路径：{h}"
+                ));
+            }
+        }
+        for m in &self.components.http_methods {
+            let up = m.trim().to_ascii_uppercase();
+            if !matches!(up.as_str(), "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE") {
+                errs.push(format!(
+                    "[components].http_methods 不支持 {m}（可用 GET/HEAD/POST/PUT/PATCH/DELETE）"
+                ));
+            }
+        }
+        for p in &self.components.exec_programs {
+            let path = PathBuf::from(p.trim());
+            // 只校验"看起来是路径"的条目：裸名交给运行时按 PATH/唯一匹配解析，
+            // 保存时校验它会误伤"程序还没装"的合法配置。
+            if path.is_absolute() && !path.is_file() {
+                errs.push(format!("[components].exec_programs 指向的文件不存在：{p}"));
+            }
+        }
+        for r in &self.components.fs_roots {
+            let path = PathBuf::from(r.trim());
+            if !path.is_dir() {
+                errs.push(format!("[components].fs_roots 不是目录：{r}"));
+            }
+        }
         // 拒绝清单：写错的条目会让 ScopeGuard fail-closed 拒绝**一切**带目标操作
         // （见 kern-core::ScopeGuard::check_target 的第一道判定），落盘等于把用户锁死：
         // 之后无论怎么加授权范围、怎么在界面上点审批，工具调用都过不去。
@@ -1107,6 +1190,46 @@ impl AppConfig {
         self.data_root().join("plugins.toml")
     }
 
+    /// WASM 组件目录。
+    ///
+    /// 顺序：配置项 → exe 同级 `components/` → 向上 1~3 级（开发态 exe 在
+    /// `target/<profile>/`）。与 `plugins_root` 同一条规则——用户不该为
+    /// "两种插件"记两条路径约定。
+    pub fn components_root(&self) -> PathBuf {
+        if let Some(d) = &self.components.dir {
+            if !d.trim().is_empty() {
+                return PathBuf::from(d);
+            }
+        }
+        let root = app_root();
+        let direct = root.join("components");
+        if direct.is_dir() {
+            return direct;
+        }
+        for up in [2usize, 1, 3] {
+            let mut p = root.clone();
+            for _ in 0..up {
+                match p.parent() {
+                    Some(parent) => p = parent.to_path_buf(),
+                    None => break,
+                }
+            }
+            let cand = p.join("components");
+            if cand.is_dir() {
+                return cand;
+            }
+        }
+        direct
+    }
+
+    /// 组件 kv 落盘目录（缺省 `<data>/components`）。
+    pub fn components_kv_dir(&self) -> PathBuf {
+        match &self.components.kv_dir {
+            Some(d) if !d.trim().is_empty() => PathBuf::from(d),
+            _ => self.data_root().join("components"),
+        }
+    }
+
 }
 
 /// exe 同级目录（数据/配置默认落点，便于整体搬移）。
@@ -1223,6 +1346,17 @@ enabled = true
 timeout_ms = 120000
 max_cached = 32
 auto_probe = true          # 启动时把 plugins/ 根目录的裸 dll 收编进「未分配」
+
+[components]
+# WASM 组件（外挂能力）：目录里的 .wasm 装进来后，它注册的工具直接出现在模型面前。
+enabled = true
+# dir = "components"       # 空 = exe 同级 components/（开发态向上找项目根）
+# kv_dir = "data/components"  # 空 = <数据目录>/components
+fs_roots = []              # 组件能读写的文件根；空 = 跟随会话工作区
+http_hosts = []            # 出站主机；空 = 全拒（只写主机名，如 api.example.com）
+http_methods = ["GET", "HEAD"]
+exec_programs = []         # 可执行程序绝对路径；空 = 组件不能起进程
+invoke_allow = []          # 组件可回调的核心工具（如 read）；空 = 全拒
 
 [tree]
 # 单文件树清单（兼容保留）；新项目用 [domain] 表达领域

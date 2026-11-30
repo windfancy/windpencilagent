@@ -217,6 +217,14 @@ impl Agent {
         self
     }
 
+    /// 挂上组件宿主（装配期用：先造 Agent，再按需装组件）。
+    ///
+    /// 与 `with_host` 的区别只是所有权：装配层已经拿到 `&mut Agent` 时，
+    /// 再造一个新 Agent 搬一遍历史/工具表没有意义。
+    pub fn set_host(&mut self, host: Arc<ComponentHost>) {
+        self.host = Some(host);
+    }
+
     /// 注册四个内置工具。
     pub fn with_builtin_tools(mut self) -> Result<Self, AgentError> {
         self.add_tool(Arc::new(ReadTool))?;
