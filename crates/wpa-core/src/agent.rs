@@ -83,7 +83,8 @@ pub struct TurnOutcome {
 /// 极简 Agent。
 pub struct Agent {
     provider: Arc<dyn LlmProvider>,
-    registry: ToolRegistry,
+    /// 工具表。用 `Arc` 共享：组件回调（`tools.invoke`）要看到同一张表。
+    registry: Arc<ToolRegistry>,
     host: Option<Arc<ComponentHost>>,
     approval: Arc<dyn Approval>,
     cfg: AgentConfig,
@@ -115,7 +116,7 @@ impl Agent {
     pub fn new(provider: Arc<dyn LlmProvider>) -> Self {
         Self {
             provider,
-            registry: ToolRegistry::new(),
+            registry: Arc::new(ToolRegistry::new()),
             host: None,
             approval: Arc::new(DenyAll),
             cfg: AgentConfig::default(),
@@ -250,6 +251,11 @@ impl Agent {
             n += 1;
         }
         Ok(n)
+    }
+
+    /// 工具表句柄：装配层用它构造 `RegistryServices`（组件回调面）。
+    pub fn registry_handle(&self) -> Arc<ToolRegistry> {
+        self.registry.clone()
     }
 
     pub fn tools(&self) -> &ToolRegistry {

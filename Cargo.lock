@@ -7464,6 +7464,7 @@ dependencies = [
  "toolkit-core",
  "tracing",
  "tree-core",
+ "wasm-host",
  "workspace-core",
  "wpa-api",
  "wpa-core",

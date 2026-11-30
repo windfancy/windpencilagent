@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use wasm_host::{
     AuditEvent, AuditKind, AuditSink, Capability, CapabilitySet, ComponentHost, ComponentReply,
     ComponentRequest, ComponentServices, ExecRequest, ExecResult, EventKind, FsPolicy, HostConfig,
-    HttpRequest, HttpResponse, NullAudit, PluginEvent, ToolSpec,
+    HttpRequest, HttpResponse, InvokeCtx, NullAudit, PluginEvent, ServiceError, ToolSpec,
 };
 
 const MANIFEST_SECTION: &str = "wpa.manifest";
@@ -83,7 +83,7 @@ fn setup(
 struct MockServices;
 
 impl ComponentServices for MockServices {
-    fn http(&self, _component: &str, req: HttpRequest) -> Result<HttpResponse, String> {
+    fn http(&self, _component: &str, req: HttpRequest) -> Result<HttpResponse, ServiceError> {
         // 断言组件确实把请求原样递了过来，而不是宿主替它编造。
         assert_eq!(req.method, "GET");
         Ok(HttpResponse {
@@ -94,7 +94,7 @@ impl ComponentServices for MockServices {
         })
     }
 
-    fn exec(&self, _component: &str, req: ExecRequest) -> Result<ExecResult, String> {
+    fn exec(&self, _component: &str, req: ExecRequest) -> Result<ExecResult, ServiceError> {
         assert_eq!(req.program, "cmd");
         Ok(ExecResult {
             status: 0,
@@ -104,8 +104,8 @@ impl ComponentServices for MockServices {
         })
     }
 
-    fn invoke(&self, _component: &str, tool: &str, _args: &str) -> Result<ComponentReply, String> {
-        assert_eq!(tool, "echo.echo");
+    fn invoke(&self, cx: InvokeCtx) -> Result<ComponentReply, ServiceError> {
+        assert_eq!(cx.tool, "echo.echo");
         Ok(ComponentReply {
             ok: true,
             summary: "echo:hi".into(),

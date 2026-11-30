@@ -25,6 +25,7 @@ pub mod events;
 pub mod policy;
 pub mod prompt;
 pub mod registry;
+pub mod services;
 pub mod tools;
 
 pub use agent::{Agent, AgentConfig, AgentError, TurnOutcome};
@@ -34,4 +35,5 @@ pub use events::{AgentEvent, EventSink};
 pub use policy::Policy;
 pub use prompt::{system_prompt, PROMPT_VERSION};
 pub use registry::ToolRegistry;
+pub use services::{InvokePolicy, RegistryServices};
 pub use tools::{BashTool, EditTool, ReadTool, WriteTool};

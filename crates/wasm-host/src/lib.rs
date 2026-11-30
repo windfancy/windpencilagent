@@ -31,11 +31,12 @@ pub mod services;
 pub use breaker::{Breaker, BreakerConfig, BreakerState};
 pub use hook::{Decision, EventKind, PluginEvent, Verdict};
 pub use host::{
-    AuditEvent, AuditKind, AuditSink, ComponentHost, ComponentReply, ComponentRequest, DetailBody,
-    FileRef, Health, HostConfig, NullAudit, ToolSpec,
+    AuditEvent, AuditKind, AuditSink, CallScope, ComponentHost, ComponentReply, ComponentRequest,
+    DetailBody, FileRef, Health, HostConfig, NullAudit, ToolSpec,
 };
 pub use services::{
-    ComponentServices, ExecRequest, ExecResult, FsPolicy, HttpRequest, HttpResponse, NoServices,
+    ComponentServices, Composite, ExecRequest, ExecResult, FsPolicy, HttpRequest, HttpResponse,
+    InvokeCtx, NoServices, ServiceError,
 };
 pub use manifest::{
     read_manifest, scan_dir, sha256_hex, validate, ManifestError, PluginManifest, ScanItem, World,

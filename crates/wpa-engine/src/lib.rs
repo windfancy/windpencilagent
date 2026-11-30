@@ -18,6 +18,7 @@ pub mod llm;
 pub mod snapshot;
 pub mod skill_tool;
 pub mod task_tool;
+pub mod wasm_services;
 pub mod tools;
 pub mod domain;
 pub mod embedder;

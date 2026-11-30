@@ -55,36 +55,90 @@ pub struct ExecResult {
     pub truncated: bool,
 }
 
+/// 一次工具回调的完整上下文。
+///
+/// 为什么要带 `workspace_root` / `read_only`：组件回调 `read` 时，路径校验必须
+/// 用**内核当前会话**的根与只读标志。只给 `tool + args` 等于让回调工具在"没有
+/// 工作区"的上下文里跑——结果是一片"越权"报错，或者更糟：某天有人给它配了默认根。
+///
+/// 谁填的：宿主。宿主的值来自内核上一次 `begin_call`，组件无法伪造。
+#[derive(Debug, Clone, Default)]
+pub struct InvokeCtx {
+    /// 发起回调的组件 id。
+    pub component: String,
+    pub tool: String,
+    pub args: String,
+    pub turn: u64,
+    pub session_id: String,
+    pub workspace_root: Option<std::path::PathBuf>,
+    pub scope: Vec<String>,
+    pub denylist: Vec<String>,
+    pub read_only: bool,
+}
+
+/// 能力提供者返回的错误：**区分"不许"与"失败"**。
+///
+/// 合成一个 `String` 会让被拒绝的出站请求看起来像网络故障，组件（和模型）
+/// 就会反复重试一个永远不可能成功的调用。这里的分类会一路翻译成
+/// `tool-error::permission-denied / invalid-args / runtime`。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServiceError {
+    /// 策略拒绝：再试一百次也一样。
+    Denied(String),
+    /// 参数不合法（调用方自己的错，改参数可解）。
+    InvalidArgs(String),
+    /// 真的没成（网络、DNS、子进程异常）。
+    Failed(String),
+}
+
+impl ServiceError {
+    pub fn denied(m: impl Into<String>) -> Self {
+        Self::Denied(m.into())
+    }
+    pub fn invalid(m: impl Into<String>) -> Self {
+        Self::InvalidArgs(m.into())
+    }
+    pub fn failed(m: impl Into<String>) -> Self {
+        Self::Failed(m.into())
+    }
+
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Denied(m) | Self::InvalidArgs(m) | Self::Failed(m) => m,
+        }
+    }
+}
+
 /// 上层注入的能力提供者。
 ///
 /// 每个方法都带 `component`：实现方要按组件做二次白名单（域名、可执行文件、
 /// 可调工具），宿主不做业务判断。
 pub trait ComponentServices: Send + Sync + 'static {
     /// 出站 HTTP。默认拒绝。
-    fn http(&self, component: &str, req: HttpRequest) -> Result<HttpResponse, String> {
+    fn http(&self, component: &str, req: HttpRequest) -> Result<HttpResponse, ServiceError> {
         let _ = req;
-        Err(format!(
+        Err(ServiceError::denied(format!(
             "{component}: 宿主未安装 http 提供者（出站请求被拒绝）"
-        ))
+        )))
     }
 
     /// 进程执行。默认拒绝。
-    fn exec(&self, component: &str, req: ExecRequest) -> Result<ExecResult, String> {
+    fn exec(&self, component: &str, req: ExecRequest) -> Result<ExecResult, ServiceError> {
         let _ = req;
-        Err(format!(
+        Err(ServiceError::denied(format!(
             "{component}: 宿主未安装 process 提供者（进程执行被拒绝）"
-        ))
+        )))
     }
 
     /// 回调核心工具。默认拒绝。
     ///
     /// 递归深度由宿主管（上限 1），实现方**不需要**再判深度；
     /// 但实现方仍然必须自己做审批/风险判定——这里是"组件请求"，不是"已批准"。
-    fn invoke(&self, component: &str, tool: &str, args: &str) -> Result<ComponentReply, String> {
-        let _ = (tool, args);
-        Err(format!(
-            "{component}: 宿主未安装 tools 提供者（工具回调被拒绝）"
-        ))
+    fn invoke(&self, cx: InvokeCtx) -> Result<ComponentReply, ServiceError> {
+        Err(ServiceError::denied(format!(
+            "{}: 宿主未安装 tools 提供者（工具回调被拒绝）",
+            cx.component
+        )))
     }
 
     /// 可供组件调用的工具面（**不含**调用方自己注册的工具，由宿主过滤）。默认空。
@@ -98,6 +152,76 @@ pub trait ComponentServices: Send + Sync + 'static {
 pub struct NoServices;
 
 impl ComponentServices for NoServices {}
+
+/// 多层提供者：**按顺序尝试，第一个成功的结果胜出**。
+///
+/// 存在理由是职责分离：`invoke/tools` 要靠内核的工具表，`http/exec` 要拖
+/// `reqwest` 与 `tokio::process`——让一个 impl 同时持有两者，等于把网络栈
+/// 塞进内核的装配面。分成两个小 impl，用这个组合器拼起来。
+///
+/// 语义细节：
+/// - 每层失败时记下错误，继续问下一层；全部失败则返回**第一条**错误
+///   （最具体的那个：通常是策略层的拒绝，而不是"未安装提供者"）。
+/// - `tools` 取并集、按名字去重（先声明者优先），因为不同层暴露的是不同工具。
+#[derive(Default)]
+pub struct Composite {
+    layers: Vec<Arc<dyn ComponentServices>>,
+}
+
+impl Composite {
+    pub fn new(layers: Vec<Arc<dyn ComponentServices>>) -> Self {
+        Self { layers }
+    }
+
+    pub fn push(&mut self, layer: Arc<dyn ComponentServices>) {
+        self.layers.push(layer);
+    }
+}
+
+/// 依次尝试，返回第一个 `Ok`；全失败则第一条错误。
+fn first_ok<T>(
+    layers: &[Arc<dyn ComponentServices>],
+    mut f: impl FnMut(&dyn ComponentServices) -> Result<T, ServiceError>,
+) -> Result<T, ServiceError> {
+    let mut first: Option<ServiceError> = None;
+    for layer in layers {
+        match f(layer.as_ref()) {
+            Ok(v) => return Ok(v),
+            Err(e) => {
+                if first.is_none() {
+                    first = Some(e);
+                }
+            }
+        }
+    }
+    Err(first.unwrap_or_else(|| ServiceError::denied("没有任何能力提供者")))
+}
+
+impl ComponentServices for Composite {
+    fn http(&self, component: &str, req: HttpRequest) -> Result<HttpResponse, ServiceError> {
+        first_ok(&self.layers, |l| l.http(component, req.clone()))
+    }
+
+    fn exec(&self, component: &str, req: ExecRequest) -> Result<ExecResult, ServiceError> {
+        first_ok(&self.layers, |l| l.exec(component, req.clone()))
+    }
+
+    fn invoke(&self, cx: InvokeCtx) -> Result<ComponentReply, ServiceError> {
+        first_ok(&self.layers, |l| l.invoke(cx.clone()))
+    }
+
+    fn tools(&self, component: &str) -> Vec<ToolSpec> {
+        let mut out: Vec<ToolSpec> = Vec::new();
+        for layer in &self.layers {
+            for spec in layer.tools(component) {
+                if !out.iter().any(|t| t.name == spec.name) {
+                    out.push(spec);
+                }
+            }
+        }
+        out
+    }
+}
 
 // ---------------------------------------------------------------------------
 // 文件能力：授权根 + 前缀校验
@@ -322,20 +446,147 @@ mod tests {
     #[test]
     fn no_services_denies_all_three_gates() {
         let s = NoServices;
-        assert!(s.http("a.b", HttpRequest {
-            method: "GET".into(),
-            url: "https://x".into(),
-            headers: vec![],
-            body: None,
-            timeout_ms: 1,
-        }).is_err());
-        assert!(s.exec("a.b", ExecRequest {
-            program: "cmd".into(),
-            args: vec![],
-            cwd: None,
-            timeout_ms: 1,
-        }).is_err());
-        assert!(s.invoke("a.b", "read", "{}").is_err());
+        assert!(s
+            .http(
+                "a.b",
+                HttpRequest {
+                    method: "GET".into(),
+                    url: "https://x".into(),
+                    headers: vec![],
+                    body: None,
+                    timeout_ms: 1,
+                }
+            )
+            .is_err());
+        assert!(s
+            .exec(
+                "a.b",
+                ExecRequest {
+                    program: "cmd".into(),
+                    args: vec![],
+                    cwd: None,
+                    timeout_ms: 1,
+                }
+            )
+            .is_err());
+        assert!(s
+            .invoke(InvokeCtx {
+                component: "a.b".into(),
+                tool: "read".into(),
+                args: "{}".into(),
+                ..Default::default()
+            })
+            .is_err());
         assert!(s.tools("a.b").is_empty());
+    }
+
+    /// 拒绝要能被区分出来：把"不许"报成"失败"会让组件（和模型）反复重试。
+    #[test]
+    fn default_impls_report_denied_not_failed() {
+        let s = NoServices;
+        let e = s
+            .http(
+                "a.b",
+                HttpRequest {
+                    method: "GET".into(),
+                    url: "https://x".into(),
+                    headers: vec![],
+                    body: None,
+                    timeout_ms: 1,
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(e, ServiceError::Denied(_)), "实际：{e:?}");
+    }
+
+    // -- Composite --------------------------------------------------------
+
+    use crate::ComponentReply;
+
+    /// 只有 http 的层：其余走默认拒绝。
+    struct OnlyHttp;
+    impl ComponentServices for OnlyHttp {
+        fn http(&self, _c: &str, _r: HttpRequest) -> Result<HttpResponse, ServiceError> {
+            Ok(HttpResponse {
+                status: 200,
+                headers: vec![],
+                body: "from-http".into(),
+                truncated: false,
+            })
+        }
+    }
+
+    /// 只有 tools 的层。
+    struct OnlyTools;
+    impl ComponentServices for OnlyTools {
+        fn invoke(&self, _cx: InvokeCtx) -> Result<ComponentReply, ServiceError> {
+            Ok(ComponentReply {
+                ok: true,
+                summary: "from-tools".into(),
+                detail: None,
+                duration_ms: 0,
+            })
+        }
+        fn tools(&self, _c: &str) -> Vec<ToolSpec> {
+            vec![ToolSpec {
+                name: "echo.echo".into(),
+                brief: "回声".into(),
+                description: "回声".into(),
+                input_schema: "{}".into(),
+                capabilities: vec![],
+                risk: "low".into(),
+            }]
+        }
+    }
+
+    #[test]
+    fn composite_routes_each_gate_to_the_layer_that_owns_it() {
+        let c = Composite::new(vec![Arc::new(OnlyTools), Arc::new(OnlyHttp)]);
+        assert_eq!(
+            c.http(
+                "a",
+                HttpRequest {
+                    method: "GET".into(),
+                    url: "https://x".into(),
+                    headers: vec![],
+                    body: None,
+                    timeout_ms: 1
+                }
+            )
+            .unwrap()
+            .body,
+            "from-http"
+        );
+        assert_eq!(
+            c.invoke(InvokeCtx {
+                component: "a".into(),
+                tool: "echo.echo".into(),
+                args: "{}".into(),
+                ..Default::default()
+            })
+            .unwrap()
+            .summary,
+            "from-tools"
+        );
+        assert_eq!(c.tools("a").len(), 1);
+        // 没人管的闸门仍然拒绝，且是"拒绝"语义。
+        assert!(matches!(
+            c.exec(
+                "a",
+                ExecRequest {
+                    program: "x".into(),
+                    args: vec![],
+                    cwd: None,
+                    timeout_ms: 1
+                }
+            ),
+            Err(ServiceError::Denied(_))
+        ));
+    }
+
+    #[test]
+    fn composite_tools_union_has_no_duplicates() {
+        let c = Composite::new(vec![Arc::new(OnlyTools), Arc::new(OnlyTools)]);
+        assert_eq!(c.tools("a").len(), 1, "同名工具不应出现两次");
     }
 }

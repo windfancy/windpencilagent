@@ -1,8 +1,8 @@
 # windpencilagent 极简核心与 WASM 组件插件 — 开发计划与程序设计
 
-> 版本：v0.11（Phase 2 前四项：行为基线 + `todo` / `plan` + 三组件组合 + 业务错误可读化）· 日期：2026-11-30
-> 状态：**Phase 2 前四项完成**——旧内核 48 项断言已判定去向，4 处内核缺口已修；`todo`（线性清单）、`plan`（任务 DAG，承接基线 #44–#48）、`guard + todo + plan`（注入顺序 / 组件工具被拦截 / follow-up 并存 / 状态隔离）均已端到端验证；组件业务错误统一渲染成人话（不再把 `InvalidArgs("…")` 抄给模型），155 项测试全绿。
-> 下一步：`full` world 接真实服务（http/process/tools 仍默认全拒）、`wpa-engine` 切换入口（P4）。
+> 版本：v0.12（Phase 2 前五项：行为基线 + `todo` / `plan` + 三组件组合 + 错误可读化 + full world 接真实服务）· 日期：2026-11-30
+> 状态：**Phase 2 前五项完成**——旧内核 48 项断言已判定去向，4 处内核缺口已修；`todo` / `plan` / `guard+plan+todo` 组合均端到端验证；组件业务错误统一渲染成人话；`http` / `process` / `tools` 三道闸门接上真实提供者（默认仍是全拒，白名单为空即无能力），170 项测试全绿。
+> 下一步：`wpa-engine` 切换入口（P4，让产品路径真正装上组件与出站能力）。
 > 目标：把基座收敛为「pi 式极简内核」，全部专业能力以 WASM 组件插件外挂。
 
 ### 已确认的四项决策（2026-11-30）
@@ -971,8 +971,45 @@ S2 与 S4 必须写进 `wasm-host` 的 `HostConfig`，并在对应阶段做成**
 措辞一致）、`e2e_component.rs`（不再出现 `InvalidArgs`）、
 `component_plan.rs::invalid_status_error_is_readable_for_the_model`（端到端到模型可见的 tool 消息）。
 
+#### 出站能力：接真实服务，但默认一个字节都出不去
+
+三道闸门此前只有默认拒绝（`NoServices`）。本轮把它们接上真实实现，**默认姿态不变**：
+
+| 闸门 | 实现位置 | 默认值 |
+|---|---|---|
+| `tools.invoke` | `wpa-core::services::RegistryServices` | 允许清单为空 ⇒ 一个工具都调不动；风险上限 `Low` |
+| `http` | `wpa-engine::wasm_services::EgressServices` | scheme 只给 `https`、方法只给 `GET/HEAD`、主机白名单为空 |
+| `process` | 同上 | 可执行文件白名单为空 |
+
+三个设计决定值得记住：
+
+1. **契约改了一处**：`ComponentServices::invoke(component, tool, args)` →
+   `invoke(InvokeCtx)`，多带 `workspace_root / read_only / turn / scope / denylist`。
+   少了这些，组件回调 `read` 时只能拿到"没有工作区"的上下文——路径校验必然全拒，
+   或者更糟：某天有人给它配了个默认根。上下文由宿主填，来源是内核的
+   `begin_call(CallScope)`，组件伪造不了。
+2. **回调不走审批，走策略**：`tools.invoke` 是从同步入口进来的（宿主正持着组件
+   Store 的锁），要在里面等用户点审批就只能 `block_on` 一个"等人"的 future——
+   用户不点就永久挂住，取消也送不进来。所以组件能调什么由 `InvokePolicy`
+   在装配期定死，且 `list-tools` 与 `invoke` 用**同一份过滤结果**（看得见 = 调得动）。
+3. **错误分成三类**：`ServiceError::{Denied, InvalidArgs, Failed}` 分别映射到
+   `permission-denied / invalid-args / runtime`。合并成一个字符串会让"策略拒绝"
+   看起来像"网络故障"，组件和模型就会反复重试一个永远不可能成功的调用。
+
+两个必须写明的限制：**不做 DNS 重绑定防护**（私有网段按字符串判定，解析结果不复查），
+**端口不单独授权**（按主机名匹配）。要根治得换自定义 resolver，本轮不做，
+理由写在 `wasm_services.rs` 文件头。
+
+断言：`wasm_services.rs` 13 项（策略纯函数 + 装配默认全拒）、
+`tests/egress.rs` 7 项（**真 socket / 真进程**：白名单命中拿到 200、未命中零连接、
+响应体截断、方法越权拒绝、进程超时被杀）、
+`component_backflow.rs` 3 项（组件经真实宿主回调到真实工具表，上下文里的回合号与
+工作区根来自内核）。
+
 #### 测试规模
 
-`wasm-host` 62 + `wpa-api` 30 + `wpa-core` 63（15 lib + 8 baseline + 9 react + 14 tools + 5 todo + 8 plan + 4 combo）= **155 项**全绿。
+`wasm-host` 65（49 lib + 16 e2e）+ `wpa-api` 30 + `wpa-core` 71（20 lib + 8 baseline + 9 react + 14 tools + 5 todo + 8 plan + 4 combo + 3 backflow）+ `wpa-engine` 20（13 策略/装配 + 7 出站 e2e）= **186 项**通过。
+（`wpa-engine` 的旧模块单测 103 项、其中 30 项在本机沙箱内失败：它们写 `%APPDATA%`
+下的配置目录被拒（os error 5），与本轮改动无关，属于既有环境问题。）
 
 

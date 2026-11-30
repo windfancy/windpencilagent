@@ -209,16 +209,31 @@ pub struct ComponentState {
     kv_path: Option<PathBuf>,
     /// 审计出口。`log` 能力直接走它，避免再引一套日志体系。
     audit: Arc<dyn AuditSink>,
-    /// 当前回合序号，0 表示不在回合内。
-    turn: u64,
-    /// 本回合授权范围只读快照。由宿主强制拦截，插件只能读来分流/提示。
-    scope: Vec<String>,
-    /// 拒绝清单快照，优先级高于 scope。
-    denied: Vec<String>,
+    /// 本回合的调用快照：回合号 / 会话 / 工作区根 / 授权面 / 只读。
+    ///
+    /// 全部由内核在 `begin_call` 时写入。组件读到的每一项都必须来自这里——
+    /// 组件自己声明的"我有权限"一律不作数。
+    call: CallScope,
     /// 本回合被注入的上下文注记，宿主决定放进上下文的哪个位置。
     notes: Vec<String>,
     /// `turn-context` 资源句柄表。每次进入回合重置，避免句柄跨回合残留。
     table: ResourceTable,
+}
+
+/// 一次调用期间的上下文快照（宿主 → 组件与能力提供者）。
+///
+/// 与 `wpa_api::ToolCtx` 字段一一对应，但**故意不复用**：`wasm-host` 不依赖
+/// `wpa-api`（依赖方向是 wpa-core → wasm-host），这里必须自己有一份。
+#[derive(Debug, Clone, Default)]
+pub struct CallScope {
+    /// 回合号，0 表示不在回合内。
+    pub turn: u64,
+    pub session_id: String,
+    /// 工作区根。`None` = 未配置，文件类能力必须拒绝。
+    pub workspace_root: Option<PathBuf>,
+    pub scope: Vec<String>,
+    pub denylist: Vec<String>,
+    pub read_only: bool,
 }
 
 /// `ComponentState` 的构造参数：字段太多，用结构体避免位置参数错位。
@@ -260,9 +275,7 @@ impl ComponentState {
             fs: ctx.fs,
             kv_path: ctx.kv_path,
             audit: ctx.audit,
-            turn: 0,
-            scope: Vec::new(),
-            denied: Vec::new(),
+            call: CallScope::default(),
             notes: Vec::new(),
             table: ResourceTable::new(),
         }
@@ -296,17 +309,13 @@ impl ComponentState {
         )))
     }
 
-    fn begin_turn(&mut self, turn: u64, scope: &[String], denied: &[String]) {
+    fn begin_turn(&mut self, scope: &CallScope) {
         // 只有回合号真的变了才清注记：同一回合内的多个检查点应该共享一份注记，
         // 否则 before-tool 与 turn-end 注入的上下文会互相覆盖。
-        if turn != self.turn {
+        if scope.turn != self.call.turn {
             self.notes.clear();
         }
-        self.turn = turn;
-        self.scope.clear();
-        self.scope.extend_from_slice(scope);
-        self.denied.clear();
-        self.denied.extend_from_slice(denied);
+        self.call = scope.clone();
         // 每个检查点换一张表：上一检查点的句柄随之失效，杜绝跨检查点复用。
         self.table = ResourceTable::new();
     }
@@ -317,12 +326,12 @@ impl ComponentState {
 /// 两个 trait impl 各自转调即可（避免两套 world 的实现漂移）。
 impl ComponentState {
     fn session_current(&mut self) -> Result<Option<Resource<TurnContext>>, wasmtime::Error> {
-        if self.turn == 0 {
+        if self.call.turn == 0 {
             // 不在回合内（describe / settings / 静态装配阶段）：如实返回 none，
             // 而不是造一个 turn=0 的假上下文。
             return Ok(None);
         }
-        let rep = self.table.push(TurnContext { turn: self.turn })?;
+        let rep = self.table.push(TurnContext { turn: self.call.turn })?;
         Ok(Some(rep))
     }
 
@@ -384,11 +393,11 @@ impl bindings_std::windpencil::wpa::session::HostTurnContext for ComponentState 
     }
 
     fn scope(&mut self, _self_: Resource<TurnContext>) -> Result<Vec<String>, wasmtime::Error> {
-        Ok(self.scope.clone())
+        Ok(self.call.scope.clone())
     }
 
     fn denied(&mut self, _self_: Resource<TurnContext>) -> Result<Vec<String>, wasmtime::Error> {
-        Ok(self.denied.clone())
+        Ok(self.call.denylist.clone())
     }
 
     fn turn(&mut self, self_: Resource<TurnContext>) -> Result<u64, wasmtime::Error> {
@@ -427,11 +436,11 @@ impl bindings_full::windpencil::wpa::session::HostTurnContext for ComponentState
     }
 
     fn scope(&mut self, _self_: Resource<TurnContext>) -> Result<Vec<String>, wasmtime::Error> {
-        Ok(self.scope.clone())
+        Ok(self.call.scope.clone())
     }
 
     fn denied(&mut self, _self_: Resource<TurnContext>) -> Result<Vec<String>, wasmtime::Error> {
-        Ok(self.denied.clone())
+        Ok(self.call.denylist.clone())
     }
 
     fn turn(&mut self, self_: Resource<TurnContext>) -> Result<u64, wasmtime::Error> {
@@ -515,6 +524,17 @@ use bindings_full::windpencil::wpa::types::ToolError as WitToolError;
 
 fn denied(msg: impl Into<String>) -> WitToolError {
     WitToolError::PermissionDenied(msg.into())
+}
+
+/// 能力提供者错误 → 契约错误。分类必须保住：
+/// 把"策略拒绝"报成"运行失败"，组件就会反复重试一个永远不可能成功的调用。
+fn service_error(e: crate::services::ServiceError) -> WitToolError {
+    use crate::services::ServiceError as S;
+    match e {
+        S::Denied(m) => WitToolError::PermissionDenied(m),
+        S::InvalidArgs(m) => WitToolError::InvalidArgs(m),
+        S::Failed(m) => WitToolError::Runtime(m),
+    }
 }
 
 /// `types` 作为 import 出现时（full world 的六个接口都 `use types.{tool-error}`），
@@ -663,7 +683,7 @@ impl bindings_full::windpencil::wpa::http::Host for ComponentState {
                     body: out.body,
                     truncated: out.truncated,
                 })
-                .map_err(WitToolError::Runtime),
+                .map_err(service_error),
         )
     }
 }
@@ -727,7 +747,7 @@ impl bindings_full::windpencil::wpa::process::Host for ComponentState {
                     stderr: out.stderr,
                     truncated: out.truncated,
                 })
-                .map_err(WitToolError::Runtime),
+                .map_err(service_error),
         )
     }
 }
@@ -771,11 +791,23 @@ impl bindings_full::windpencil::wpa::tools::Host for ComponentState {
             kind: AuditKind::Invoke,
             detail: format!("-> {name}"),
         });
+        // 上下文由宿主填：组件只能决定"调什么、传什么"，不能决定"以什么身份调"。
+        let call = self.call.clone();
         let out = self
             .services
-            .invoke(&self.component_id, &name, &args)
+            .invoke(crate::services::InvokeCtx {
+                component: self.component_id.clone(),
+                tool: name,
+                args,
+                turn: call.turn,
+                session_id: call.session_id,
+                workspace_root: call.workspace_root,
+                scope: call.scope,
+                denylist: call.denylist,
+                read_only: call.read_only,
+            })
             .map(to_wit_reply_full)
-            .map_err(WitToolError::Runtime);
+            .map_err(service_error);
         drop(guard);
         trap(out)
     }
@@ -1095,16 +1127,13 @@ pub struct ComponentHost {
     services: Arc<dyn ComponentServices>,
     /// 工具回调的全局深度（跨组件共享），上限 1。
     depth: Arc<AtomicU32>,
-    /// 本回合授权范围 / 拒绝清单的只读快照，投递给 `turn-context`。
-    /// 由核心在回合开始时设置；插件读到的永远是宿主给的，不是自己声明的。
-    scope: RwLock<(Vec<String>, Vec<String>)>,
-    /// 当前回合号，供**工具调用**路径上的 `turn-context` 使用。
+    /// 本回合的调用快照（回合号 / 会话 / 工作区根 / 授权面 / 只读）。
     ///
-    /// 为什么单独存一份：钩子路径由 `emit()` 携带回合号，但工具调用走的是
-    /// `call(id, req)`，签名里没有回合号。若不在调用前刷新，组件读到的
-    /// `session.current()` 会是上一次钩子留下的旧回合（或 0），
-    /// 表现就是"组件在工具里存的状态写到了别人的回合"。
-    turn: RwLock<u64>,
+    /// 为什么宿主自己存一份而不是每次问内核：钩子路径由 `emit()` 随事件带来，
+    /// 但工具调用走 `call(id, req)`，签名里没有回合号；不在这里缓存，组件在
+    /// 工具里读到的回合号会停在上一次钩子（或 0），依赖回合号做增量状态的
+    /// 组件会静默写错地方。
+    call: RwLock<CallScope>,
     stop_epoch: Arc<AtomicBool>,
     epoch_handle: Option<std::thread::JoinHandle<()>>,
     started: Instant,
@@ -1154,8 +1183,7 @@ impl ComponentHost {
             audit,
             services,
             depth: Arc::new(AtomicU32::new(0)),
-            scope: RwLock::new((Vec::new(), Vec::new())),
-            turn: RwLock::new(0),
+            call: RwLock::new(CallScope::default()),
             stop_epoch: stop,
             epoch_handle: Some(handle),
             started: Instant::now(),
@@ -1167,7 +1195,9 @@ impl ComponentHost {
     /// 注意方向：这是**宿主告知插件**"你已经拿到什么范围"，不是插件申请。
     /// 真正的拦截由宿主在调用工具前做，插件读快照只是为了提示或分流。
     pub fn set_scope(&self, scope: Vec<String>, denied: Vec<String>) {
-        *self.scope.write().unwrap() = (scope, denied);
+        let mut cur = self.call.write().unwrap();
+        cur.scope = scope;
+        cur.denylist = denied;
     }
 
     /// 进入一个新的回合：同时刷新回合号与授权面。
@@ -1176,8 +1206,24 @@ impl ComponentHost {
     /// 组件里的 `turn-context.turn()` 就会停在上一回合——依赖回合号做增量状态
     /// 的组件（如"本回合新增的待办"）会静默算错，而且不会报任何错。
     pub fn begin_turn(&self, turn: u64, scope: Vec<String>, denied: Vec<String>) {
-        *self.scope.write().unwrap() = (scope, denied);
-        *self.turn.write().unwrap() = turn;
+        let mut cur = self.call.write().unwrap();
+        cur.turn = turn;
+        cur.scope = scope;
+        cur.denylist = denied;
+    }
+
+    /// 进入一次调用：把内核的整份上下文交给宿主。
+    ///
+    /// 与 `begin_turn` 的差别是**多带工作区根 / 只读 / 会话 id**。这三项是组件
+    /// 回调工具时必需的：`read` 要按会话根做路径校验，只读会话要拒绝写。
+    /// 少带一项，组件回调就只能得到"没有工作区"的上下文——所有路径调用全被拒。
+    pub fn begin_call(&self, call: CallScope) {
+        *self.call.write().unwrap() = call;
+    }
+
+    /// 当前调用快照（诊断/审计用；能力提供者拿到的是 `InvokeCtx`）。
+    pub fn call_scope(&self) -> CallScope {
+        self.call.read().unwrap().clone()
     }
 
     pub fn limits(&self) -> Limits {
@@ -1434,9 +1480,8 @@ impl ComponentHost {
         inner.store.data_mut().in_hook = false;
         // 与钩子路径对齐：工具里也要能读到本回合的回合号与授权面。
         {
-            let (scope, denied) = self.scope.read().unwrap().clone();
-            let turn = *self.turn.read().unwrap();
-            inner.store.data_mut().begin_turn(turn, &scope, &denied);
+            let snapshot = self.call.read().unwrap().clone();
+            inner.store.data_mut().begin_turn(&snapshot);
         }
 
         loaded.calls.fetch_add(1, Ordering::Relaxed);
@@ -1573,7 +1618,7 @@ impl ComponentHost {
             .collect();
         targets.sort_by_key(|l| (l.hook_priority.load(Ordering::Relaxed), l.manifest.id.clone()));
 
-        let (scope, denied) = self.scope.read().unwrap().clone();
+        let snapshot = self.call.read().unwrap().clone();
         let mut decision = Decision::default();
 
         for l in targets {
@@ -1619,7 +1664,10 @@ impl ComponentHost {
             inner
                 .store
                 .set_epoch_deadline(self.epoch_ticks(self.cfg.limits.hook_timeout_ms));
-            inner.store.data_mut().begin_turn(ev.turn, &scope, &denied);
+            // 钩子的回合号以事件携带的为准：emit 可能在 begin_call 之外被调用。
+            let mut snap = snapshot.clone();
+            snap.turn = ev.turn;
+            inner.store.data_mut().begin_turn(&snap);
             // 钩子内禁止回调工具：本组件 Store 已持锁，回调必然重入死锁。
             inner.store.data_mut().in_hook = true;
 
