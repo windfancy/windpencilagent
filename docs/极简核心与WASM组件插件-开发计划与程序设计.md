@@ -1,7 +1,7 @@
 # windpencilagent 极简核心与 WASM 组件插件 — 开发计划与程序设计
 
-> 版本：v0.8（Phase 2 起步：P0-4 行为基线 + 首个业务组件 `todo` 端到端）· 日期：2026-11-30
-> 状态：**Phase 2 首项完成**——旧内核 48 项断言已判定去向，4 处内核缺口已修，`todo` 组件证明"内核不认识该能力也能完整运行"，142 项测试全绿。
+> 版本：v0.9（Phase 2 前两项：P0-4 行为基线 + `todo` / `plan` 两个业务组件端到端）· 日期：2026-11-30
+> 状态：**Phase 2 前两项完成**——旧内核 48 项断言已判定去向，4 处内核缺口已修；`todo`（线性清单）与 `plan`（任务 DAG，承接基线 #44–#48）证明"内核不认识该能力也能完整运行"，149 项测试全绿。
 > 下一步：`guard` 与 `todo` 组合场景（拦截 + 待办联动）、`full` world 接真实服务、`wpa-engine` 切换入口（P4）。
 > 目标：把基座收敛为「pi 式极简内核」，全部专业能力以 WASM 组件插件外挂。
 
@@ -829,7 +829,7 @@ S2 与 S4 必须写进 `wasm-host` 的 `HostConfig`，并在对应阶段做成**
 | **组件工具适配** | `wpa-core/src/component.rs`：`ToolSpec → Tool`，`spawn_blocking` 隔离同步调用 | 由组件 deny e2e 间接覆盖 |
 | **薄 façade** | `wpa-engine/src/minimal.rs`：`minimal_agent(&AppConfig, opts)` | 1 单测（无模型 → 显式报错） |
 
-**测试总数：129**（wasm-host 61 = 45 lib + 16 e2e；wpa-api 30；wpa-core 38 = 15 lib + 9 ReAct e2e + 14 工具 e2e）。
+**测试总数：149**（wasm-host 61 = 45 lib + 16 e2e；wpa-api 30；wpa-core 58 = 15 lib + 8 baseline + 9 ReAct e2e + 14 工具 e2e + 5 todo + 7 plan）。
 `cargo clippy -p wpa-core -p wpa-api -p wpa-engine --all-targets -D warnings` 无告警；`cargo check --workspace` 通过。
 
 ### 11.2 实现中发现的约束（写契约时必须知道）
@@ -898,6 +898,33 @@ S2 与 S4 必须写进 `wasm-host` 的 `HostConfig`，并在对应阶段做成**
 
 组件 62KB（含 no_std `serde_json`），零 `wasi:` import。清单**不常驻**提示词：只在 `context` 检查点按需注入，没有待办时一个 token 不花。
 
+#### 第二个业务组件：`plan`（`tests/fixtures/plan-component`）
+
+承接基线 **#44–#48**（旧内核 `plan_state.rs` 的五项断言）。`todo` 是线性清单，
+没有依赖与成环概念，**不是 plan 的替代**；两者的区别就是"有没有前置关系"。
+
+| 基线项 | 组件侧落点 | 断言（`wpa-core/tests/component_plan.rs`） |
+|---|---|---|
+| #44 重复/悬空/成环 | `Plan::validate()`：id 唯一非空、依赖存在、三色标记找环 | `validate_catches_dup_missing_and_cycles`（三条错误同一回合回传模型） |
+| #45 依赖就绪 | `Plan::ready()`：deps 全 done 才进入就绪集合 | `ready_waits_for_deps`（前置未完成拒 done；a 完成后 b、c 同时就绪） |
+| #46 状态渲染 | `Plan::render()`：`[ ]/[>]/[x]/[!]` + 依赖 + 备注 + 下一步 | `render_marks_status_and_next_step` |
+| #47 建→推进→完成 | `plan.create/update/view` | `create_then_update_flow`（0/2 → 2/2 → 全部完成；备注不被覆盖） |
+| #48 空/成环拒绝 | 建立前校验，失败不落盘 | `create_rejects_cycle_and_empty`（非法计划不得覆盖旧计划） |
+
+设计要点：
+
+1. **整份计划一个键**（`plan.state`）：目标与条目分键存会出现"目标写进去了、
+   条目没写进去"的中间态，回读校验也没法一次校验完整。
+2. **写后回读按条目数校验**：与 `todo` 同一条不变量，写不进去当场报错，
+   不让模型以为存上了、下一回合看到空计划。
+3. **`doing/done` 必须前置全完成**：拒绝而不是悄悄允许——悄悄允许会让
+   "依赖写错"表现成"计划能推进但顺序全乱"，没有任何错误可看。
+4. **没有计划时零注入**：`context` 检查点空计划直接 `pass`，不占 token。
+5. 组件 83KB，零 `wasi:` import；三个工具名带点（`plan.create`），由 provider
+   的 `sanitize_tool_name` 在发送时转成 `plan_create`、收回时按映射还原，
+   内核与组件都不需要知道这个转换。
+
+
 #### 本轮新发现的两个宿主缺陷
 
 1. **`call()` 路径不刷回合号**：`emit()` 会 `begin_turn(ev.turn, ...)`，但工具调用走 `call(id, req)`，签名里没有回合号。结果是组件在工具里读 `turn-context` 拿到**上一回合的号或 0**——依赖回合号做增量状态的组件会静默算错。修法：宿主新增 `turn: RwLock<u64>` 与 `begin_turn(turn, scope, denied)`，`call()` 进入前刷新；`ComponentTool` 改调 `begin_turn` 而非 `set_scope`。
@@ -905,6 +932,6 @@ S2 与 S4 必须写进 `wasm-host` 的 `HostConfig`，并在对应阶段做成**
 
 #### 测试规模
 
-`wasm-host` 61 + `wpa-api` 30 + `wpa-core` 51（15 lib + 8 baseline + 9 react + 14 tools + 5 todo）= **142 项**全绿。
+`wasm-host` 61 + `wpa-api` 30 + `wpa-core` 58（15 lib + 8 baseline + 9 react + 14 tools + 5 todo + 7 plan）= **149 项**全绿。
 
 
