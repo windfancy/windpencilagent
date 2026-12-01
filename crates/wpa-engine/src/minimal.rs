@@ -189,13 +189,28 @@ pub fn load_components(
     let mut warnings = Vec::new();
 
     // 文件根：配置项 + 会话工作区。空 = 组件文件能力全拒（`FsPolicy` 的零根语义）。
+    //
+    // 相对路径按 **exe 同级** 解析，不按 cwd：配置里写 `data/knowledge` 是"程序自己的
+    // 数据目录"的意思，不是"我恰好在哪个目录启动了它"。按 cwd 解析会在快捷方式启动、
+    // 计划任务、被别的程序拉起时全部落空，而症状是组件"读到了空知识库"——不报错。
+    let app_root = crate::config::app_root();
     let mut roots: Vec<PathBuf> = Vec::new();
     for r in &cfg.components.fs_roots {
-        let p = PathBuf::from(r.trim());
-        if p.is_dir() {
-            roots.push(p);
+        let raw = PathBuf::from(r.trim());
+        let p = if raw.is_absolute() {
+            raw
         } else {
-            warnings.push(format!("[components].fs_roots 里的目录不存在，已忽略：{r}"));
+            app_root.join(raw)
+        };
+        if p.is_dir() {
+            // 规范化后再比较：`data/knowledge` 与 `./data/knowledge` 是同一个根，
+            // 各留一份会让 `ensure_within` 的前缀判定多绕一圈。
+            roots.push(p.canonicalize().unwrap_or(p));
+        } else {
+            warnings.push(format!(
+                "[components].fs_roots 里的目录不存在，已忽略：{}",
+                p.display()
+            ));
         }
     }
     if let Some(w) = workspace_root {
@@ -203,6 +218,7 @@ pub fn load_components(
             roots.push(w.to_path_buf());
         }
     }
+    roots.sort();
     roots.dedup();
     if roots.is_empty() {
         warnings.push(
@@ -244,6 +260,18 @@ pub fn load_components(
     let host_cfg = HostConfig {
         fs: wasm_host::FsPolicy::rooted(roots, !read_only),
         kv_dir: Some(cfg.components_kv_dir()),
+        // 组件读不到 cwd / 环境变量，但要知道"自己装在哪"。两个键是稳定契约：
+        // `app.root` = exe 同级目录，`app.data` = 数据目录（默认 `<app.root>/data`）。
+        // 组件据此拼出自己的内容目录，不必猜、也不会因启动目录不同而读空。
+        presets: [
+            ("app.root".to_string(), app_root.display().to_string()),
+            (
+                "app.data".to_string(),
+                cfg.data_root().display().to_string(),
+            ),
+        ]
+        .into_iter()
+        .collect(),
         ..Default::default()
     };
 
@@ -374,6 +402,8 @@ pub struct InstallReport {
     pub dir: Option<PathBuf>,
     pub components: Vec<String>,
     pub tool_count: usize,
+    /// 组件注入的提示词段条数（技能目录、知识库指引等）。
+    pub prompt_sections: usize,
     /// 组视图（UI 插件页读这个）。`None` = 组件系统未启用/目录不存在。
     pub groups: Option<crate::components::GroupIndex>,
     pub warnings: Vec<String>,
@@ -403,6 +433,11 @@ pub fn install_components(
     };
 
     // 宿主必须在注册组件工具之前挂上：`add_component_tools` 会读 `self.host`。
+    //
+    // 提示词段在挂之前先收：`set_host` 会把 `Arc` 移走，之后再取要多绕一层。
+    // 收的时机也合适——组件已全部装载、工具面已定，"技能目录"这类分段正好按
+    // 当前真实内容生成。
+    let sections = c.host.prompt_sections();
     agent.set_host(c.host);
     for item in &c.loaded {
         let n = agent
@@ -410,6 +445,20 @@ pub fn install_components(
             .map_err(|e| format!("接入组件 `{}` 的工具失败：{e}", item.id))?;
         report.tool_count += n;
         report.components.push(item.id.clone());
+    }
+
+    if !sections.is_empty() {
+        report.prompt_sections = sections.len();
+        agent.set_component_sections(sections.into_iter().map(|s| {
+            // 标题进正文：内核只认"一段文字"，不认识 title/body 的结构。
+            // 空标题就不加分隔行，避免出现一段以 `# ` 开头的空标题。
+            let title = s.title.trim();
+            if title.is_empty() {
+                s.body
+            } else {
+                format!("## {title}\n{}", s.body.trim())
+            }
+        }));
     }
     Ok(report)
 }

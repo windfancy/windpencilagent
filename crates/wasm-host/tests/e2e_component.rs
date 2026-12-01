@@ -163,17 +163,21 @@ fn real_component_loads_calls_and_reports() {
 
 #[test]
 fn world_mismatch_between_manifest_and_component_is_rejected() {
-    // 组件是 base，清单却声称 full：宿主按清单给 full 的 linker，
-    // 组件没有 hooks/能力 import，实例化必然失败——不能"以二进制为准"偷偷放行。
+    // 组件是 base（只导出 core），清单却声称 full：full 要求导出 hooks，
+    // 静态对账就该拦住，而不是等 wasmtime 在实例化时报一句
+    // "no exported instance named windpencil:wpa/hooks"——用户看不出是清单写宽了。
+    //
+    // 注意与本用例改造前的区别：以前要求 full 必须 import 全部六个能力接口，
+    // 那条规则把"只读组件"也判成非法；现在只约束上限（不许越权 import）
+    // 加导出面（必须有 hooks）。
     let (dir, wasm) = fixture("e2e-mismatch");
     let path = dir.join("hello.wasm");
     std::fs::write(&path, inject_manifest(wasm, &manifest("full"))).unwrap();
 
     let host = ComponentHost::new(HostConfig::default(), Arc::new(NullAudit)).unwrap();
     let err = host.load(&path).expect_err("world 与二进制不符必须拒绝");
-    // 静态对账在实例化之前就拦住，并说清缺哪个接口。
     let msg = format!("{err}");
     assert!(msg.contains("world=full"), "实际：{msg}");
-    assert!(msg.contains("session"), "应指明缺的接口：{msg}");
+    assert!(msg.contains("hooks"), "应指明缺的导出：{msg}");
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -1414,8 +1414,16 @@ async fn main() -> anyhow::Result<()> {
             }
             std::fs::write(p, config::SAMPLE_CONFIG)?;
             println!("已写入示例配置：{}", p.display());
-            // 领域模板一起落地：只写缺失文件，不覆盖用户改动
+            // 组件内容目录一起建出来：示例配置的 `[components].fs_roots` 指向它们，
+            // 不建的话 `check` 会当场报"不是目录"，用户第一眼就看到红字。
             let cfg = AppConfig::load(p).unwrap_or_default();
+            for d in ["knowledge", "skills"] {
+                let dir = cfg.data_root().join(d);
+                if let Err(e) = std::fs::create_dir_all(&dir) {
+                    println!("数据目录创建失败 {}：{e}", dir.display());
+                }
+            }
+            // 领域模板一起落地：只写缺失文件，不覆盖用户改动
             let root = cfg.domains_root();
             match wpa_engine::domain::ensure_default(&root) {
                 Ok(files) if !files.is_empty() => {
@@ -1516,6 +1524,35 @@ async fn main() -> anyhow::Result<()> {
                             for m in &g.members {
                                 println!("      · {} {}（{}）", m.id, m.version, m.risk);
                             }
+                        }
+                    }
+                    // 提示词注入：组件能改 system prompt 里"模型看到什么"，
+                    // 自检时必须能看见，否则"技能目录没生效"只能靠猜。
+                    let sections = c.host.prompt_sections();
+                    if sections.is_empty() {
+                        // 空有两种完全不同的原因，混成一句会让人以为"组件不支持注入"：
+                        // 1) 组件确实没导出分段；2) 组件读了数据目录但被拒（fs_roots 为空），
+                        //    于是按"读不到就别宣称有"的纪律返回空 —— 这是知识库/技能的常态。
+                        if cfg.components.fs_roots.is_empty() {
+                            println!(
+                                "\n提示词注入：无（`[components].fs_roots` 为空，组件读不到数据，\
+                                 按设计不宣称有知识库/技能；配好授权根后重开生效）"
+                            );
+                            println!("  数据目录：{}", cfg.data_root().display());
+                        } else {
+                            println!("\n提示词注入：无（组件没有提供分段）");
+                        }
+                    } else {
+                        println!("\n提示词注入（{} 段，order 升序）：", sections.len());
+                        for s in &sections {
+                            let head: String = s.body.chars().take(80).collect();
+                            println!(
+                                "  - [{}] {}（{} 字）{}",
+                                s.component,
+                                s.title,
+                                s.body.chars().count(),
+                                head.replace('\n', " ")
+                            );
                         }
                     }
                     println!();

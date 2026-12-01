@@ -31,8 +31,8 @@ pub mod services;
 pub use breaker::{Breaker, BreakerConfig, BreakerState};
 pub use hook::{Decision, EventKind, PluginEvent, Verdict};
 pub use host::{
-    AuditEvent, AuditKind, AuditSink, CallScope, ComponentHost, ComponentReply, ComponentRequest,
-    DetailBody, FileRef, Health, HostConfig, NullAudit, ToolSpec,
+    AuditEvent, AuditKind, AuditSink, CallScope, ComponentHost, ComponentPromptSection,
+    ComponentReply, ComponentRequest, DetailBody, FileRef, Health, HostConfig, NullAudit, ToolSpec,
 };
 pub use services::{
     ComponentServices, Composite, ExecRequest, ExecResult, FsPolicy, HttpRequest, HttpResponse,

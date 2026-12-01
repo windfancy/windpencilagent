@@ -162,6 +162,12 @@ pub struct Agent {
     /// 内核只负责**摆放位置**，不理解段的含义，也不认识产生它们的子系统；
     /// 这样领域包/记忆/技能都能换成组件，提示词骨架不用跟着改。
     prompt_sections: Vec<String>,
+    /// 组件提供的提示词段（技能目录、知识库指引……）。
+    ///
+    /// 与 `prompt_sections` **分开存**：后者每回合被装配层整段替换（AGENTS.md 改了
+    /// 下回合生效），若把组件段混进去，刷新时会连带把技能目录抹掉——症状是
+    /// "改了个 AGENTS.md，模型突然不知道有哪些技能"。
+    component_sections: Vec<String>,
     /// 本回合组件注入的上下文注记（跨检查点累积，回合结束清空）。
     notes: Vec<String>,
     /// `turn-end` 给出的后续消息，下一回合开头作为用户消息注入。
@@ -196,6 +202,7 @@ impl Agent {
             history: Vec::new(),
             persona: String::new(),
             prompt_sections: Vec::new(),
+            component_sections: Vec::new(),
             notes: Vec::new(),
             pending_follow_ups: Vec::new(),
             turn_no: 0,
@@ -365,6 +372,22 @@ impl Agent {
         self.prompt_sections = sections.into_iter().collect();
     }
 
+    /// 设置组件提供的提示词段（装配期装完组件后调一次）。
+    ///
+    /// 与 [`set_prompt_sections`](Self::set_prompt_sections) 分离，见字段注释：
+    /// 装配层每回合刷新 AGENTS.md 时不该顺手把组件段一起清掉。
+    pub fn set_component_sections(&mut self, sections: impl IntoIterator<Item = String>) {
+        self.component_sections = sections
+            .into_iter()
+            .filter(|s| !s.trim().is_empty())
+            .collect();
+    }
+
+    /// 当前组件段的条数（自检/测试用，不参与推理）。
+    pub fn component_section_count(&self) -> usize {
+        self.component_sections.len()
+    }
+
     /// 挂上组件宿主（装配期用：先造 Agent，再按需装组件）。
     ///
     /// 与 `with_host` 的区别只是所有权：装配层已经拿到 `&mut Agent` 时，
@@ -507,6 +530,17 @@ impl Agent {
         // 注入段排在骨架之后、工具表之前：工具表是"能做什么"的索引，
         // 放最后便于模型在读完约束/素材后立刻看到可用手段。
         for section in &self.prompt_sections {
+            let t = section.trim();
+            if t.is_empty() {
+                continue;
+            }
+            s.push_str("\n\n");
+            s.push_str(t);
+        }
+
+        // 组件段排在装配层段落之后：前者是"约束/素材"，后者是"工具目录/检索指引"，
+        // 模型读到最后一条时正好紧邻工具表。
+        for section in &self.component_sections {
             let t = section.trim();
             if t.is_empty() {
                 continue;

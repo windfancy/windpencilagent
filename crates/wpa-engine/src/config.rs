@@ -992,9 +992,23 @@ impl AppConfig {
             }
         }
         for r in &self.components.fs_roots {
-            let path = PathBuf::from(r.trim());
-            if !path.is_dir() {
-                errs.push(format!("[components].fs_roots 不是目录：{r}"));
+            // 与装载期同口径：相对路径按 exe 同级解析，不按 cwd。
+            // 两边口径不一致的症状是"保存时报不存在、运行却能用"（或反过来）。
+            let raw = PathBuf::from(r.trim());
+            let path = if raw.is_absolute() {
+                raw
+            } else {
+                crate::config::app_root().join(raw)
+            };
+            // 只拦"存在但类型不对"（写成了一个文件/快捷方式）——那是真写错了。
+            // **不存在不拦**：`data/knowledge` 这类根目录由组件首次运行时创建，
+            // 首次启动前一定不存在。以前在这里判 `!is_dir()`，导致随包发布的示例
+            // 配置一打开就报一堆错，用户只能去改一个"将来会存在"的路径。
+            if path.exists() && !path.is_dir() {
+                errs.push(format!(
+                    "[components].fs_roots 不是目录：{}（配置值 {r}）",
+                    path.display()
+                ));
             }
         }
         // 空组名会让"关哪个组"变成一个看不见的动作：用户写了 `[""]` 以为关了点什么。
@@ -1350,7 +1364,10 @@ auto_probe = true          # 启动时把 plugins/ 根目录的裸 dll 收编进
 enabled = true
 # dir = "components"       # 空 = exe 同级 components/（开发态向上找项目根）
 # kv_dir = "data/components"  # 空 = <数据目录>/components
-fs_roots = []              # 组件能读写的文件根；空 = 跟随会话工作区
+fs_roots = ["data/knowledge", "data/skills"]
+                           # 组件能读写的文件根（相对路径按 exe 同级解析）；
+                           # 「知识库」「技能」两个组件要读这两个目录。
+                           # 留空 = 只跟随会话工作区，知识库/技能会读不到内容
 http_hosts = []            # 出站主机；空 = 全拒（只写主机名，如 api.example.com）
 http_methods = ["GET", "HEAD"]
 exec_programs = []         # 可执行程序绝对路径；空 = 组件不能起进程

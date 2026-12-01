@@ -159,6 +159,17 @@ pub struct HostConfig {
     /// 组件 kv 落盘目录。`None` = 只在内存里活着，重启即丢（测试/临时场景）。
     /// 生产由上层指到 `data/components`，每个组件一个 `<id>.json`。
     pub kv_dir: Option<PathBuf>,
+    /// 装载前给每个组件预置的 kv 键值（全局共用一组），覆盖同名落盘值。
+    ///
+    /// 用途只有一个：**告诉组件"你在哪"**。组件拿不到进程 cwd、读不到环境变量，
+    /// 但 `kb.search` 这类工具必须知道知识库在磁盘上的绝对路径。让组件自己猜
+    /// （`./data`、`../data`）会在"从别的目录启动"时静默读空。
+    ///
+    /// 之所以复用 kv 而不是新开一个"环境变量"接口：组件读路径的代码和读设置
+    /// 的代码本来就该是同一条路，多一套机制只会多一处忘记鉴权的地方。
+    /// 各组件 kv 按 `<id>.json` 分文件存放，同名 key 互不干扰。
+    /// 预置值每次实例化都会覆盖写回，因此应用整体搬家后不会读到旧路径。
+    pub presets: BTreeMap<String, String>,
 }
 
 impl Default for HostConfig {
@@ -171,6 +182,7 @@ impl Default for HostConfig {
             grants: BTreeMap::new(),
             fs: FsPolicy::default(),
             kv_dir: None,
+            presets: BTreeMap::new(),
         }
     }
 }
@@ -245,6 +257,8 @@ struct StateCtx {
     depth: Arc<AtomicU32>,
     kv_path: Option<PathBuf>,
     audit: Arc<dyn AuditSink>,
+    /// 宿主预置 kv（覆盖落盘值），见 [`HostConfig::presets`]。
+    preset: BTreeMap<String, String>,
 }
 
 /// `turn-context` 的宿主侧 rep。
@@ -257,12 +271,15 @@ pub struct TurnContext {
 
 impl ComponentState {
     fn new(limits: StoreLimits, ctx: StateCtx) -> Self {
-        let kv = ctx
+        let mut kv = ctx
             .kv_path
             .as_deref()
             .and_then(|p| std::fs::read(p).ok())
             .and_then(|b| serde_json::from_slice::<BTreeMap<String, String>>(&b).ok())
             .unwrap_or_default();
+        // 预置值覆盖落盘值：落盘的可能是上一次部署的绝对路径（应用搬过家就失效），
+        // 宿主当前算出来的才是真相。
+        kv.extend(ctx.preset);
         Self {
             limits,
             caps: ctx.caps,
@@ -867,11 +884,7 @@ fn check_world_imports(
     world: World,
     id: &str,
 ) -> Result<(), HostError> {
-    let ty = component.component_type();
-    let imports: Vec<String> = ty
-        .imports(engine)
-        .map(|(name, _)| name.to_string())
-        .collect();
+    let imports = component_imports(component, engine);
 
     let bad = |msg: String| HostError::Manifest(crate::manifest::ManifestError::Invalid(msg));
 
@@ -916,21 +929,97 @@ fn check_world_imports(
                     "{id}: 清单声明 world=standard，但组件 import 了能力接口 `{w}`（需升级 world）"
                 )));
             }
+            require_hooks_export(component, engine, id, World::Standard)?;
         }
         World::Full => {
-            if !has("session") {
+            // full 只约束**上限**：可以 import 六个能力里的任意子集。
+            //
+            // 早期实现要求六个全 import，把"清单比组件宽"当成非法——这一条拦住
+            // 了所有只读组件（`knowledge` 只要 filesystem，却不得不假装能起进程）。
+            // 这里改成以二进制为准收窄：越权（import 了 world 之外的东西）仍然拒绝，
+            // 少 import 只是能力面更窄，不是错误。
+            //
+            // 但**导出面**必须够：full 的实例化要求组件导出 `hooks`。少了它，
+            // 报错会落在 wasmtime 里（"no exported instance named ..."），
+            // 用户看不出是"清单写宽了"。所以这里先静态拦住。
+            require_hooks_export(component, engine, id, World::Full)?;
+            if let Some(n) = meaningful
+                .iter()
+                .find(|n| {
+                    !ABILITY
+                        .iter()
+                        .chain(std::iter::once(&"session"))
+                        .any(|i| n.starts_with(&format!("windpencil:wpa/{i}")))
+                })
+            {
                 return Err(bad(format!(
-                    "{id}: 清单声明 world=full，但组件没有 import session"
-                )));
-            }
-            if let Some(missing) = ABILITY.iter().find(|i| !has(i)) {
-                return Err(bad(format!(
-                    "{id}: 清单声明 world=full，但组件没有 import `{missing}`（清单与二进制不符）"
+                    "{id}: 清单声明 world=full，但组件 import 了未知接口 `{n}`"
                 )));
             }
         }
     }
     Ok(())
+}
+
+/// standard / full 的组件类型必须导出 `hooks`，否则实例化阶段才炸。
+fn require_hooks_export(
+    component: &Component,
+    engine: &Engine,
+    id: &str,
+    world: World,
+) -> Result<(), HostError> {
+    let has_hooks = component
+        .component_type()
+        .exports(engine)
+        .any(|(name, _)| name.starts_with("windpencil:wpa/hooks"));
+    if has_hooks {
+        return Ok(());
+    }
+    let w = match world {
+        World::Standard => "standard",
+        World::Full => "full",
+        World::Base => "base",
+    };
+    Err(HostError::Manifest(crate::manifest::ManifestError::Invalid(
+        format!("{id}: 清单声明 world={w}，但组件没有导出 hooks（清单与二进制不符）"),
+    )))
+}
+
+/// 组件类型里**实际** import 的接口名（形如 `windpencil:wpa/filesystem@1.0.0`）。
+fn component_imports(component: &Component, engine: &Engine) -> Vec<String> {
+    component
+        .component_type()
+        .imports(engine)
+        .map(|(name, _)| name.to_string())
+        .collect()
+}
+
+/// 把 world 声明的能力面收窄到"组件真的 import 了的接口"。
+///
+/// 目的不是安全（没 import 的接口本来就调不动），而是**别撒谎**：
+/// UI 的能力页、审计里的"生效集"如果写着 `http/process`，用户会以为这个组件
+/// 能联网、能起进程。事实是它连符号都没有。
+fn narrow_caps_to_imports(caps: CapabilitySet, imports: &[String]) -> CapabilitySet {
+    let has = |iface: &str| {
+        imports
+            .iter()
+            .any(|n| n.starts_with(&format!("windpencil:wpa/{iface}")))
+    };
+    let mut out = caps;
+    for c in Capability::ALL {
+        if !out.contains(c) {
+            continue;
+        }
+        // `Fs` 的能力名是 `fs`，但 WIT 接口名是 `filesystem`。
+        let iface = match c {
+            Capability::Fs => "filesystem",
+            other => other.as_str(),
+        };
+        if !has(iface) {
+            out.remove(c);
+        }
+    }
+    out
 }
 
 /// 把 WIT 的 `risk-tier` 映射成契约里的小写字符串。
@@ -1084,6 +1173,46 @@ impl Instance {
             }
         }
     }
+
+    /// 组件声明的提示词分段（标题 + 正文 + 排序值）。
+    ///
+    /// 三套 world 的 `prompt-section` 是不同名义类型，分别转换后折成同一形状。
+    fn prompt_sections(
+        &self,
+        store: &mut Store<ComponentState>,
+    ) -> Result<Vec<(String, String, u32)>, HostError> {
+        macro_rules! convert {
+            ($list:expr) => {
+                $list
+                    .into_iter()
+                    .map(|s| (s.title, s.body, s.order))
+                    .collect::<Vec<_>>()
+            };
+        }
+        match self {
+            Instance::Base(b) => {
+                let list = b
+                    .windpencil_wpa_core()
+                    .call_prompt_sections(store)
+                    .map_err(|e| HostError::Call(e.to_string()))?;
+                Ok(convert!(list))
+            }
+            Instance::Standard(s) => {
+                let list = s
+                    .windpencil_wpa_core()
+                    .call_prompt_sections(store)
+                    .map_err(|e| HostError::Call(e.to_string()))?;
+                Ok(convert!(list))
+            }
+            Instance::Full(f) => {
+                let list = f
+                    .windpencil_wpa_core()
+                    .call_prompt_sections(store)
+                    .map_err(|e| HostError::Call(e.to_string()))?;
+                Ok(convert!(list))
+            }
+        }
+    }
 }
 
 /// `tools()` 的中间形态，供 `ToolSpec` 与内部复用。
@@ -1094,6 +1223,19 @@ struct ComponentToolSpec {
     input_schema: String,
     capabilities: Vec<String>,
     risk: String,
+}
+
+/// 组件注入的提示词段（宿主侧归一形状）。
+///
+/// 三套 world 生成的 `prompt-section` 是名义不同的类型，这里折成一种，
+/// 上层不必按 world 分三路处理。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComponentPromptSection {
+    /// 来源组件 id。同一组件产出多段时靠它归并；装配层也用它做排查。
+    pub component: String,
+    pub title: String,
+    pub body: String,
+    pub order: u32,
 }
 
 /// 一个组件的可执行体：Store 与实例必须同生共死。
@@ -1303,6 +1445,7 @@ impl ComponentHost {
                     depth: self.depth.clone(),
                     kv_path,
                     audit: self.audit.clone(),
+                    preset: self.cfg.presets.clone(),
                 },
             ),
         );
@@ -1379,11 +1522,22 @@ impl ComponentHost {
         let component = Component::new(&self.engine, &bytes)
             .map_err(|e| HostError::Instantiate(e.to_string()))?;
 
-        // 清单与二进制对账：清单说 full 但组件只 import 了 session 时，
-        // 如果放行，UI/审计会按 full 展示一份"它根本拿不到"的能力面（误导），
-        // 反过来清单说 base 却 import 了能力接口则是在试探越权。
-        // 两种都按清单非法处理，并给出精确到接口名的原因。
+        // 清单与二进制对账：**向上**（清单说 base/standard 却 import 了更高层接口）
+        // 是在试探越权，按清单非法拒绝；**向下**（清单说 full 却只用 filesystem）
+        // 只是能力面更窄，放行并把能力集收窄到实际 import 的接口。
         check_world_imports(&component, &self.engine, world, &m.id)?;
+        let declared = caps;
+        let caps = narrow_caps_to_imports(caps, &component_imports(&component, &self.engine));
+        if caps != declared {
+            self.audit.record(&AuditEvent {
+                component: m.id.clone(),
+                kind: AuditKind::Reload,
+                detail: format!(
+                    "清单声明的能力面比组件实际 import 的宽，已收窄：{} → {}",
+                    declared, caps
+                ),
+            });
+        }
 
         // 能力面、限额、实例化全部走 `instantiate`：重建与装载共用同一条路径。
         let mut inner = self.instantiate(&component, &m.id, world, caps)?;
@@ -1848,6 +2002,59 @@ impl ComponentHost {
     /// 也用来解释"为什么这个 full 组件调不动 http"。
     pub fn capabilities(&self, id: &str) -> Option<CapabilitySet> {
         self.loaded.read().unwrap().get(id).map(|l| l.caps)
+    }
+
+    /// 收集**全部已装载组件**注入的提示词分段，按 `order` 升序（同序按组件 id）。
+    ///
+    /// 什么时候调：装配期一次（装完组件、接完工具之后）。分段是组件在
+    /// `prompt-sections()` 里的返回值，语义是"装配期算一次"——内核每回合重建
+    /// 提示词时不会重新进组件，所以技能目录这类内容改了要重开会话才生效。
+    ///
+    /// 读失败不阻断：一个组件把自己的提示词段写崩了（trap、返回超大字符串），
+    /// 不该让整个 Agent 起不来；记审计、跳过、继续收下一个。
+    pub fn prompt_sections(&self) -> Vec<ComponentPromptSection> {
+        let ids: Vec<String> = self.loaded.read().unwrap().keys().cloned().collect();
+        let mut out: Vec<ComponentPromptSection> = Vec::new();
+        for id in ids {
+            let Some(loaded) = self.loaded.read().unwrap().get(&id).cloned() else {
+                continue;
+            };
+            let mut guard = match self.acquire(&loaded) {
+                Ok(g) => g,
+                Err(e) => {
+                    self.audit.record(&AuditEvent {
+                        component: id.clone(),
+                        kind: AuditKind::Trap,
+                        detail: format!("读取提示词段失败（实例不可用）：{e}"),
+                    });
+                    continue;
+                }
+            };
+            let inner: &mut Inner = &mut guard;
+            match inner.instance.prompt_sections(&mut inner.store) {
+                Ok(list) => {
+                    for (title, body, order) in list {
+                        if body.trim().is_empty() {
+                            // 只有标题没有内容：塞进提示词只会白占 token。
+                            continue;
+                        }
+                        out.push(ComponentPromptSection {
+                            component: id.clone(),
+                            title,
+                            body,
+                            order,
+                        });
+                    }
+                }
+                Err(e) => self.audit.record(&AuditEvent {
+                    component: id.clone(),
+                    kind: AuditKind::Trap,
+                    detail: format!("读取提示词段失败：{e}"),
+                }),
+            }
+        }
+        out.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.component.cmp(&b.component)));
+        out
     }
 
     /// 取走组件在本回合注入的上下文注记。

@@ -34,7 +34,33 @@ fn component_dir() -> PathBuf {
     d
 }
 
-/// 只指向 `components/`，其余装配参数取默认值（零能力姿态）。
+/// 只含 `file.tools.wasm` 的隔离目录。
+///
+/// **不能**直接指向仓库 `components/`：那里每新增一个组件产物就会变多，
+/// 而本文件关心的是"组"这一层（聚合/启停/调用），不是"仓库里现在有几个组件"。
+/// 以前这里指向仓库目录并把数量写成 1，结果加一个组件就红一片。
+///
+/// 只建一次（`OnceLock`）：同进程内多个 `#[test]` 并行跑，各自"先删再建"
+/// 会互相踩——A 刚拷完，B 把它删了。目录内容只读，共享是安全的。
+fn isolated_dir() -> PathBuf {
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let src = component_dir();
+        let base = std::env::var("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| project_root().join("target"));
+        let dir = base.join("test-tmp/components-file-only");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建隔离组件目录");
+        std::fs::copy(src.join("file.tools.wasm"), dir.join("file.tools.wasm"))
+            .expect("拷贝 file.tools.wasm");
+        // 宿主文件策略拒含 `..` 的路径，这里必须规范化。
+        dir.canonicalize().expect("规范化隔离组件目录")
+    })
+    .clone()
+}
+
+/// 只指向组件目录，其余装配参数取默认值（零能力姿态）。
 fn cfg_with(dir: &Path) -> AppConfig {
     let mut cfg = AppConfig::default();
     cfg.components.enabled = true;
@@ -59,7 +85,7 @@ fn load(cfg: &AppConfig) -> wpa_engine::Components {
 
 #[test]
 fn group_is_aggregated_from_member_manifests() {
-    let c = load(&cfg_with(&component_dir()));
+    let c = load(&cfg_with(&isolated_dir()));
 
     assert_eq!(c.loaded.len(), 1, "组件目录里只有一个真组件");
     assert_eq!(c.loaded[0].id, "file.tools");
@@ -86,7 +112,7 @@ fn group_is_aggregated_from_member_manifests() {
 
 #[test]
 fn disabling_the_group_keeps_member_out_of_the_registry() {
-    let dir = component_dir();
+    let dir = isolated_dir();
     let mut cfg = cfg_with(&dir);
     cfg.components.disabled_groups = vec!["file".into()];
 
@@ -106,7 +132,7 @@ fn disabling_the_group_keeps_member_out_of_the_registry() {
 
 #[test]
 fn unknown_group_in_disabled_list_is_harmless() {
-    let mut cfg = cfg_with(&component_dir());
+    let mut cfg = cfg_with(&isolated_dir());
     cfg.components.disabled_groups = vec!["不存在的组".into()];
     let c = load(&cfg);
     assert!(
@@ -121,7 +147,7 @@ fn unknown_group_in_disabled_list_is_harmless() {
 /// 运行时——工具适配层的 async 外壳在 `component_backflow.rs` 里已覆盖。
 #[test]
 fn real_component_tool_actually_runs() {
-    let c = load(&cfg_with(&component_dir()));
+    let c = load(&cfg_with(&isolated_dir()));
 
     let out = c
         .host
@@ -166,7 +192,7 @@ fn real_component_tool_actually_runs() {
 /// 风险档来自组成员声明：装配层据此决定要不要审批。
 #[test]
 fn member_risk_comes_from_group_declaration() {
-    let c = load(&cfg_with(&component_dir()));
+    let c = load(&cfg_with(&isolated_dir()));
     assert_eq!(c.loaded[0].risk, "low", "打包时写的 --risk low 要落到视图里");
 }
 
@@ -174,7 +200,7 @@ fn member_risk_comes_from_group_declaration() {
 /// 这条守着"组件不能自己声明权限"这条边界。
 #[test]
 fn component_registry_is_isolated_from_caller_ctx() {
-    let c = load(&cfg_with(&component_dir()));
+    let c = load(&cfg_with(&isolated_dir()));
     let _ = ToolCtx::new("s");
     // 组件的 base world 里根本没有 `session` import，所以它读不到 ctx。
     // 这里用"能装载并调用"反证：如果它试图 import session，空 linker 会实例化失败。

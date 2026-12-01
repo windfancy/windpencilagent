@@ -166,9 +166,15 @@ fn session_resource_exposes_turn_and_scope() {
 }
 
 #[test]
-fn standard_component_claiming_full_world_is_rejected() {
-    // 组件实际是 standard（没 import 能力接口），清单却声称 full：
-    // 宿主按清单给 full 的 linker，实例化时缺 import 必然失败 → fail-closed。
+fn standard_component_claiming_full_gets_narrowed_not_promoted() {
+    // 组件实际是 standard（只 import session），清单却声称 full。
+    //
+    // 这类"清单比二进制宽"不再当非法：full 只约束**上限**，组件没 import 的
+    // 接口本来就调不动。关键是把它生效的能力面收窄到"实际 import 的接口"，
+    // 否则 UI 与审计会按 full 展示一份它根本拿不到的能力（撒谎）。
+    //
+    // 真正的越权（清单说 base/standard 却 import 了能力接口）仍然在
+    // `world_mismatch_between_manifest_and_component_is_rejected` 里拒绝。
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/guard.wasm");
     let wasm = std::fs::read(&src).unwrap();
     let base = std::env::var("CARGO_TARGET_DIR")
@@ -183,11 +189,13 @@ fn standard_component_claiming_full_world_is_rejected() {
     std::fs::write(&path, inject_manifest(wasm, &manifest("full"))).unwrap();
 
     let host = ComponentHost::new(HostConfig::default(), Arc::new(NullAudit)).unwrap();
-    let err = host.load(&path).expect_err("world 与组件实际 import 面不符必须拒绝");
-    // 静态对账在实例化前拦住：标准组件只 import session，缺六个能力接口。
-    let msg = format!("{err}");
-    assert!(msg.contains("world=full"), "实际：{msg}");
-    assert!(msg.contains("import"), "应指明缺的接口：{msg}");
+    let id = host.load(&path).expect("full 上限允许组件少 import，不该拒绝装载");
+
+    let caps = host.capabilities(&id).expect("已装载就该有能力面");
+    // guard.wasm 只 import session：能力面只能是它。
+    assert_eq!(caps.to_string(), "session", "能力面必须按实际 import 收窄");
+    assert!(!caps.contains(wasm_host::Capability::Fs));
+    assert!(!caps.contains(wasm_host::Capability::Http));
 }
 
 #[test]

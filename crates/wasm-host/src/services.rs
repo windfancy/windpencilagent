@@ -290,7 +290,17 @@ impl FsPolicy {
         if path.trim().is_empty() {
             return Err("路径为空".to_string());
         }
-        let p = PathBuf::from(path);
+        // Windows verbatim 前缀（`\\?\` / `//?/`）关掉了全部路径解析：它把 `/` 当
+        // 普通字符而不是分隔符。组件拼路径一律用 `/`（跨平台写法），于是
+        // `\\?\D:\data` + `/knowledge` 会变成一个非法文件名（os error 123）——
+        // 而错误信息指向"路径不存在"，极难归因。剥掉前缀后再判断：
+        // 两者指向同一文件，剥掉不改变语义（我们本来就禁止 `..` 与符号链接穿越）。
+        let raw = path.trim();
+        let raw = raw
+            .strip_prefix(r"\\?\")
+            .or_else(|| raw.strip_prefix("//?/"))
+            .unwrap_or(raw);
+        let p = PathBuf::from(raw);
         if !p.is_absolute() {
             return Err(format!("必须是绝对路径（组件没有 cwd）：{path}"));
         }
