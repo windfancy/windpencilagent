@@ -1771,6 +1771,54 @@ impl ComponentHost {
         decision
     }
 
+    /// 只读一个组件的 kv 快照（看板 / 审计用）。
+    ///
+    /// 直接读落盘文件而不是问组件：组件可能没装载、装载失败、或正卡在长任务里，
+    /// 看板要的是"它记录了什么"，不是"现在能不能调起来"。文件不存在返回空表，
+    /// 那是"还没写过"，不是错误。
+    pub fn kv_read(&self, component_id: &str) -> Result<BTreeMap<String, String>, String> {
+        if !is_safe_id(component_id) {
+            return Err(format!("非法组件 id：{component_id}"));
+        }
+        let Some(dir) = &self.cfg.kv_dir else {
+            return Err("未配置组件 kv 目录（[components].kv_dir）".into());
+        };
+        let path = dir.join(format!("{component_id}.json"));
+        let raw = match std::fs::read(&path) {
+            Ok(r) => r,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+            Err(e) => return Err(format!("读取 {} 失败：{e}", path.display())),
+        };
+        serde_json::from_slice(&raw).map_err(|e| format!("解析 {} 失败：{e}", path.display()))
+    }
+
+    /// 列出全部组件 kv（按 id 升序）。看板一次读全，避免逐个来回。
+    ///
+    /// 坏文件跳过而不是整批失败：一个组件的 kv 被手工改坏，不该让整个看板空白。
+    pub fn kv_all(&self) -> Vec<(String, BTreeMap<String, String>)> {
+        let Some(dir) = &self.cfg.kv_dir else {
+            return Vec::new();
+        };
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("json") {
+                continue;
+            }
+            let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if let Ok(map) = self.kv_read(id) {
+                out.push((id.to_string(), map));
+            }
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
     /// 列出已注册工具（宿主装配期用来生成 LLM 工具面）。
     pub fn tools(&self, id: &str) -> Result<Vec<ToolSpec>, HostError> {
         let loaded = self
@@ -2061,6 +2109,18 @@ fn from_wit_verdict_full(v: bindings_full::exports::windpencil::wpa::hooks::Verd
         W::Steer(m) => Verdict::Steer(m),
         W::FollowUp(m) => Verdict::FollowUp(m),
     }
+}
+
+/// 组件 id 是否可安全用作文件名。
+///
+/// kv 文件是按 id 拼路径的，`../x` 这类 id 能写到 kv 目录之外。
+/// 合法形状与清单校验一致：小写字母/数字/`.`/`-`/`_`，且不含路径分隔符。
+fn is_safe_id(id: &str) -> bool {
+    !id.is_empty()
+        && !id.contains("..")
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
 }
 
 #[cfg(test)]

@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use base_llm::{ChatMessage, ChatRole, Completion, CompletionUsage, LlmError, LlmProvider, ToolCall, ToolSchema};
 use serde_json::json;
-use wpa_core::{Agent, AgentConfig, AgentError, AllowList, DenyAll};
+use wpa_core::{Agent, AgentConfig, AgentError, AgentEvent, AllowList, DenyAll};
 
 // ---------------------------------------------------------------------------
 // 脚本化 provider
@@ -393,6 +393,52 @@ async fn context_budget_drops_oldest_group_but_keeps_latest() {
         !joined.contains("第一条"),
         "超预算后最早的一组应被丢弃：{joined}"
     );
+}
+
+#[tokio::test]
+async fn compaction_emits_structured_event() {
+    let root = workspace("compact-event");
+    let seen: Arc<Mutex<Vec<AgentEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = seen.clone();
+    let p = Script::new(vec![text("a"), text("b"), text("c")]);
+    let mut agent = Agent::new(p)
+        .with_root(&root)
+        .with_builtin_tools()
+        .unwrap()
+        .with_config(AgentConfig {
+            context_budget: 40,
+            ..Default::default()
+        })
+        .with_events(Arc::new(move |e: &AgentEvent| {
+            sink.lock().unwrap().push(e.clone());
+        }));
+
+    agent
+        .turn("第一条很长很长很长很长很长很长的问题")
+        .await
+        .unwrap();
+    agent
+        .turn("第二条很长很长很长很长很长很长的问题")
+        .await
+        .unwrap();
+    agent.turn("第三条").await.unwrap();
+
+    let ev = seen.lock().unwrap();
+    let (dropped, kept) = ev
+        .iter()
+        .find_map(|e| match e {
+            AgentEvent::Compacted {
+                dropped,
+                kept_messages,
+                ..
+            } => Some((*dropped, *kept_messages)),
+            _ => None,
+        })
+        .expect("压缩后必须发出结构化 Compacted 事件，而不是只给一句 Notice");
+    assert!(dropped >= 1, "至少要折叠一组：{dropped}");
+    assert!(kept >= 2, "当前一轮（问+答）必须保留：{kept}");
+    // 事件里的 turn 必须与当时回合号一致，否则 UI 归因会错位。
+    assert!(ev.iter().any(|e| matches!(e, AgentEvent::Compacted { turn, .. } if *turn >= 2)));
 }
 
 #[tokio::test]

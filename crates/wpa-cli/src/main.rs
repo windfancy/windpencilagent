@@ -108,6 +108,14 @@ enum Cmd {
     Check,
     /// 组件自检：扫描 components/、装载、列出工具面与出站策略（不跑模型）
     Components,
+    /// 用新内核跑一轮对话（组件 + 会话落盘）：不带消息时只恢复并显示历史
+    Ask {
+        /// 要发送给模型的文本；省略则只做恢复
+        message: Option<String>,
+        /// 会话 id（同一个 id 跨进程接着聊）
+        #[arg(long, default_value = "default")]
+        session: String,
+    },
     /// 给裸组件烧入清单（打包链路最后一步）：产出可直接放进 components/ 的 .wasm
     Pack {
         /// 组件 wasm 路径（`cargo build --target wasm32-wasip2 --release` 的产物）
@@ -841,6 +849,85 @@ fn wasm_host_validate(m: &wpa_engine::ComponentManifest) -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!("清单校验失败：{e}"))
 }
 
+/// 新内核单轮对话（P4-2b #10 的验收入口）：组件 + 会话落盘。
+///
+/// 为什么单独一条命令：`chat` / `run` 走的还是旧链路（`agent-core`），
+/// 新内核的落盘若只在测试里跑，"接线漏了"要到切换那天才发现。
+async fn ask_minimal(cfg: &AppConfig, message: Option<&str>, session: &str) -> anyhow::Result<()> {
+    let cwd = std::env::current_dir().ok();
+    let opts = wpa_engine::MinimalOpts {
+        workspace_root: cwd.clone(),
+        read_only: false,
+        auto_approve: cfg.run.auto_approve,
+        ..Default::default()
+    };
+    let (mut agent, warnings) =
+        wpa_engine::minimal_agent(cfg, opts).map_err(anyhow::Error::msg)?;
+    for w in &warnings {
+        eprintln!("  ! {w}");
+    }
+
+    let meta = wpa_engine::SessionMeta {
+        workspace: String::new(),
+        profile: cfg.llm.model.clone(),
+        cwd: cwd
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default(),
+    };
+    // 库打不开不算致命：P4-2c 两条链路并存时旧链路会占着 sled 锁。
+    // 降级为"本次不落盘"，但必须说出来——静默丢对话是最难查的一类问题。
+    let mut persist = match wpa_engine::SessionPersist::open(&cfg.data_root(), session, meta) {
+        Ok(p) => Some(p),
+        Err(e) => {
+            eprintln!("  ! 会话不会保存：{e}");
+            None
+        }
+    };
+
+    let mut restored = false;
+    if let Some(p) = &persist {
+        restored = p.restore(&mut agent).map_err(anyhow::Error::msg)?;
+    }
+    println!(
+        "会话 `{session}`：{} 条历史{}",
+        agent.history().len(),
+        if restored { "（已从磁盘恢复）" } else { "" }
+    );
+
+    let Some(msg) = message else {
+        return Ok(());
+    };
+
+    // 每回合重读 AGENTS.md：改完下一轮生效，不用重启进程。
+    for w in wpa_engine::refresh_prompt_files(&mut agent, cwd.as_deref()) {
+        eprintln!("  ! {w}");
+    }
+
+    let out = agent
+        .turn(msg)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    if let Some(p) = &mut persist {
+        // 落盘失败不能让本回合白跑：结果已经拿到，先报出来再报警。
+        if let Err(e) = p.save(&agent) {
+            eprintln!("  ! {e}");
+        }
+    }
+    println!();
+    println!("{}", out.text);
+    println!();
+    println!(
+        "（{} 步 / {} 次工具调用 / prompt {} + completion {} tokens / 历史 {} 条）",
+        out.steps,
+        out.tool_calls,
+        out.usage.prompt_tokens,
+        out.usage.completion_tokens,
+        agent.history().len()
+    );
+    Ok(())
+}
+
 /// 新建插件骨架（P0-8）：3 分钟从零到"工具出现在能力页"。
 ///
 /// 只生成三个文件 + 往 `plugins/Cargo.toml` 的 members 里加一行；
@@ -1452,6 +1539,9 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
             Ok(())
+        }
+        Some(Cmd::Ask { message, session }) => {
+            ask_minimal(&cfg, message.as_deref(), &session).await
         }
         Some(Cmd::Pack {
             wasm,

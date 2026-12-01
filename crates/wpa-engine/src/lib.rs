@@ -25,6 +25,8 @@ pub mod tools;
 pub mod domain;
 pub mod embedder;
 pub mod minimal;
+pub mod prompt_files;
+pub mod session_persist;
 
 pub use base::{
     apply_net_settings, assemble, build_session, Base, SessionInfo, SessionOpts,
@@ -38,6 +40,8 @@ pub use minimal::{
     LoadedComponent, MinimalOpts,
 };
 pub use components::{GroupIndex, GroupMember, GroupView, UNASSIGNED_GROUP};
+pub use session_persist::{sessions_dir, SessionMeta, SessionPersist};
+pub use prompt_files::{agents_md_sections, refresh_prompt_files};
 pub use approval_ui::{
     ApprovalBridge, ApprovalChoice, ApprovalMode, PendingApproval,
 };

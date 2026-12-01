@@ -50,6 +50,17 @@ pub enum AgentEvent {
     },
     /// 一条面向用户/运维的提示（拒绝、截断、熔断、上下文压缩等）。
     Notice(String),
+    /// 上下文已压缩：从最早的分组开始丢弃，保证不留下孤立 tool 消息。
+    ///
+    /// 与 `Notice` 分开的理由：UI 要显示的是"已折叠 N 组"这种可数状态
+    /// （折叠徽标、可展开的历史），而不是一句只能整段展示的文本。
+    /// `dropped` 是**累计**丢弃组数（跨回合一直增长），`kept_messages` 是当前
+    /// 仍留在上下文里的消息条数。
+    Compacted {
+        turn: u64,
+        dropped: u64,
+        kept_messages: usize,
+    },
     TurnEnd {
         turn: u64,
         steps: usize,
@@ -66,7 +77,8 @@ impl AgentEvent {
             | Self::Reasoning { turn, .. }
             | Self::ToolStart { turn, .. }
             | Self::ToolEnd { turn, .. }
-            | Self::TurnEnd { turn, .. } => *turn,
+            | Self::TurnEnd { turn, .. }
+            | Self::Compacted { turn, .. } => *turn,
             Self::Notice(_) => 0,
         }
     }

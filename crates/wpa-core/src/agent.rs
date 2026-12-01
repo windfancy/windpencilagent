@@ -356,6 +356,15 @@ impl Agent {
         self
     }
 
+    /// 替换提示词段（每回合刷新用：AGENTS.md 改了下回合就生效）。
+    ///
+    /// 与 [`with_prompt_sections`](Self::with_prompt_sections) 的差别只是所有权：
+    /// 装配层已经持有 `&mut Agent` 时，为了换一段提示词把历史与工具表搬进新
+    /// Agent 没有意义，也容易漏搬（漏了就静默丢历史）。
+    pub fn set_prompt_sections(&mut self, sections: impl IntoIterator<Item = String>) {
+        self.prompt_sections = sections.into_iter().collect();
+    }
+
     /// 挂上组件宿主（装配期用：先造 Agent，再按需装组件）。
     ///
     /// 与 `with_host` 的区别只是所有权：装配层已经拿到 `&mut Agent` 时，
@@ -650,10 +659,13 @@ impl Agent {
             dropped = true;
         }
         if dropped {
-            self.emit(AgentEvent::Notice(format!(
-                "上下文超预算，已丢弃最早的 {} 组历史（保留最近对话）",
-                self.compacted_groups
-            )));
+            // 结构化事件而不是 Notice：UI 要的是"已折叠 N 组"这个可数状态，
+            // 文本提示没法拿来做折叠徽标或展开历史。
+            self.emit(AgentEvent::Compacted {
+                turn: self.turn_no,
+                dropped: self.compacted_groups,
+                kept_messages: self.history.len(),
+            });
         }
     }
 
