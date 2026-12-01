@@ -171,11 +171,20 @@ pub enum Cmd {
     Shutdown,
 }
 
+/// 新内核后端的审批槽：当前挂起卡片的 `(id, 桥)`。
+///
+/// 为什么不复用 [`UiHandle::approval`]（`Sender<bool>`）：新内核的桥按 **id** 回执，
+/// 并且要区分 Once / Session / Deny 三档。硬塞进一个 bool 会丢掉"本会话都放行"
+/// 这一档——而那正是用户唯一认可的"少被打扰"折中。
+pub type MinApproval = Arc<Mutex<Option<(u64, Arc<wpa_engine::ApprovalBridge>)>>>;
+
 /// 供 UI 线程持有的句柄。
 pub struct UiHandle {
     pub tx: Sender<Cmd>,
     /// 审批裁决通道（引擎侧阻塞等待）
     pub approval: Arc<Mutex<Option<Sender<bool>>>>,
+    /// 新内核的审批槽（legacy 后端下恒为 None）。
+    pub min_approval: MinApproval,
     /// 取消令牌：UI 直接置位即可中断正在跑的 turn，不经过命令队列。
     pub cancel: agent_core::CancelToken,
     /// 引擎线程句柄：窗口关闭后 join，确保配置与索引落盘再退出。
@@ -199,28 +208,75 @@ impl UiHandle {
     }
 
     /// UI 按下"放行/拒绝"：把裁决送回阻塞中的审批回调。
+    ///
+    /// 两条后端共用这一个入口——界面上的按钮不该因为"换了个后端"而换个回调，
+    /// 否则 `.slint` 侧要跟着分叉，那是把装配细节漏到渲染层。
     pub fn answer(&self, allow: bool) {
-        if let Ok(mut slot) = self.approval.lock() {
-            if let Some(tx) = slot.take() {
-                let _ = tx.send(allow);
+        self.approver()(allow);
+    }
+
+    /// 可移动的裁决器：给 UI 事件回调捕获用（`UiHandle` 本身不可 clone）。
+    ///
+    /// 只捕获两个 `Arc`，不捕获 `self`——Slint 的 `on_approve` 要求 `'static`。
+    pub fn approver(&self) -> impl Fn(bool) + 'static {
+        let legacy = self.approval.clone();
+        let min = self.min_approval.clone();
+        move |allow: bool| {
+            // 旧内核：阻塞回调里等一个 bool
+            if let Ok(mut slot) = legacy.lock() {
+                if let Some(tx) = slot.take() {
+                    let _ = tx.send(allow);
+                    return;
+                }
+            }
+            // 新内核：按 id 回执。UI 只有"放行/拒绝"两态，所以放行取最保守的
+            // Once（仅本次），拒绝取 Deny。"本会话都允许"走 `ApprovalGrantSession`。
+            if let Ok(mut slot) = min.lock() {
+                if let Some((id, bridge)) = slot.take() {
+                    bridge.resolve(
+                        id,
+                        if allow {
+                            wpa_engine::ApprovalChoice::Once
+                        } else {
+                            wpa_engine::ApprovalChoice::Deny
+                        },
+                    );
+                }
             }
         }
     }
 }
 
 /// 启动引擎线程，返回命令句柄。
+///
+/// 后端在**起线程之前**定：起错了线程再切，用户看到的是"点什么都提示不支持"，
+/// 而不是"配置没生效需要重启"——两种体验差别很大。
 pub fn spawn(cfg_path: PathBuf, window: slint::Weak<AppWindow>) -> UiHandle {
     let (tx, rx) = mpsc::channel();
     let approval = Arc::new(Mutex::new(None));
-    let approval_thread = approval.clone();
+    let min_approval: MinApproval = Arc::new(Mutex::new(None));
     // 取消令牌：UI 线程点「停止」时直接 store(true)，不必等被 block_on 占住的命令队列。
     let cancel: agent_core::CancelToken =
         Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    // 后端口径与 `run_engine` 内一致：都按 exe 同级 config.toml 的 [engine].backend。
+    // 读失败按 legacy 处理——旧链路是当前唯一可运行链路，兜底兜到它最安全。
+    let minimal = AppConfig::load(&cfg_path)
+        .map(|c| c.engine.is_minimal())
+        .unwrap_or(false);
+
+    let approval_thread = approval.clone();
+    let min_thread = min_approval.clone();
     let cancel_engine = cancel.clone();
     let join = std::thread::Builder::new()
-        .name("wpa-engine".into())
+        .name(if minimal { "wpa-engine-min" } else { "wpa-engine" }.into())
         .spawn(move || {
-            if let Err(e) = run_engine(cfg_path, window, rx, approval_thread, cancel_engine) {
+            let r = if minimal {
+                crate::engine_minimal::run(cfg_path, window, rx, min_thread, cancel_engine)
+            } else {
+                run_engine(cfg_path, window, rx, approval_thread, cancel_engine)
+            };
+            if let Err(e) = r {
                 tracing::error!("引擎线程退出：{e}");
             }
         })
@@ -228,6 +284,7 @@ pub fn spawn(cfg_path: PathBuf, window: slint::Weak<AppWindow>) -> UiHandle {
     UiHandle {
         tx,
         approval,
+        min_approval,
         cancel,
         join: Some(join),
     }
@@ -237,7 +294,7 @@ pub fn spawn(cfg_path: PathBuf, window: slint::Weak<AppWindow>) -> UiHandle {
 // UI 更新辅助
 // ---------------------------------------------------------------------------
 
-fn ui_set(window: &slint::Weak<AppWindow>, f: impl FnOnce(&AppWindow) + Send + 'static) {
+pub(crate) fn ui_set(window: &slint::Weak<AppWindow>, f: impl FnOnce(&AppWindow) + Send + 'static) {
     let w = window.clone();
     let _ = slint::invoke_from_event_loop(move || {
         if let Some(app) = w.upgrade() {
@@ -246,7 +303,7 @@ fn ui_set(window: &slint::Weak<AppWindow>, f: impl FnOnce(&AppWindow) + Send + '
     });
 }
 
-fn toast(window: &slint::Weak<AppWindow>, text: impl Into<String>) {
+pub(crate) fn toast(window: &slint::Weak<AppWindow>, text: impl Into<String>) {
     let text: String = text.into();
     ui_set(window, move |app| {
         app.set_toast_text(text.into());
@@ -254,7 +311,7 @@ fn toast(window: &slint::Weak<AppWindow>, text: impl Into<String>) {
     });
 }
 
-fn set_busy(window: &slint::Weak<AppWindow>, busy: bool) {
+pub(crate) fn set_busy(window: &slint::Weak<AppWindow>, busy: bool) {
     ui_set(window, move |app| app.set_busy(busy));
 }
 
@@ -269,7 +326,7 @@ fn open_in_explorer(dir: &std::path::Path, window: &slint::Weak<AppWindow>) {
     }
 }
 
-fn push_trace(
+pub(crate) fn push_trace(
     window: &slint::Weak<AppWindow>,
     buf: &Arc<Mutex<Vec<TraceRow>>>,
     icon: &str,
@@ -300,7 +357,7 @@ fn push_trace(
 }
 
 /// 把最终答复落到流式气泡上：有流式下标就替换，没有就追加一条。
-fn finish_stream_msg(window: &slint::Weak<AppWindow>, ui: &UiData, role: &str, text: String) {
+pub(crate) fn finish_stream_msg(window: &slint::Weak<AppWindow>, ui: &UiData, role: &str, text: String) {
     let idx = ui.stream_idx.lock().map(|mut g| g.take()).unwrap_or(None);
     let Some(i) = idx else {
         push_msg(window, &ui.messages, role, text);
@@ -324,7 +381,7 @@ fn finish_stream_msg(window: &slint::Weak<AppWindow>, ui: &UiData, role: &str, t
     });
 }
 
-fn push_msg(
+pub(crate) fn push_msg(
     window: &slint::Weak<AppWindow>,
     buf: &Arc<Mutex<Vec<ChatMsg>>>,
     role: &str,
@@ -351,17 +408,17 @@ fn push_msg(
 // 快照推送
 // ---------------------------------------------------------------------------
 
-struct UiData {
-    messages: Arc<Mutex<Vec<ChatMsg>>>,
-    traces: Arc<Mutex<Vec<TraceRow>>>,
+pub(crate) struct UiData {
+    pub(crate) messages: Arc<Mutex<Vec<ChatMsg>>>,
+    pub(crate) traces: Arc<Mutex<Vec<TraceRow>>>,
     /// 流式生成中的消息下标（None = 当前没有正在追加的回复）。
-    stream_idx: Arc<Mutex<Option<usize>>>,
+    pub(crate) stream_idx: Arc<Mutex<Option<usize>>>,
     /// 流式刷新节流：Slint 全量替换 model，逐 token 刷会卡。
-    stream_last: Arc<Mutex<std::time::Instant>>,
+    pub(crate) stream_last: Arc<Mutex<std::time::Instant>>,
 }
 
 impl UiData {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             messages: Arc::new(Mutex::new(Vec::new())),
             traces: Arc::new(Mutex::new(Vec::new())),
@@ -3319,7 +3376,7 @@ impl Engine {
     }
 }
 
-fn clip(s: &str, max: usize) -> String {
+pub(crate) fn clip(s: &str, max: usize) -> String {
     let t: String = s.chars().take(max).collect();
     if s.chars().count() > max { format!("{t}…") } else { t }
 }

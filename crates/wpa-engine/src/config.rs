@@ -59,6 +59,43 @@ pub struct AppConfig {
     pub plugins: PluginsSection,
     /// WASM 组件（`components/` 目录）：能力、出站白名单与 kv 落点。
     pub components: ComponentsSection,
+    /// 引擎后端选择（旧内核 / 新内核）。P4-2c 的切换开关。
+    pub engine: EngineSection,
+}
+
+/// 引擎后端：哪一条会话链路在跑。
+///
+/// 两个后端并存是 P4-2c 的**手段**，不是终态：`legacy` 是旧内核
+/// （`agent-core::ChatSession` + 插件树），`minimal` 是新内核
+/// （`wpa-core::Agent` + wasm 组件）。比对通过后默认值改 `minimal`，
+/// 再整块删掉 `legacy`。
+///
+/// 为什么做成运行期配置而不是编译期特性：切换要能在**同一台机器上 A/B**——
+/// 拿同一批任务跑两遍，比对工具调用序列、最终答复、token 用量。
+/// 编译期特性做不到"装一次、切着比"。
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct EngineSection {
+    /// `legacy`（默认）| `minimal`。非法值由 `validate` 拦下。
+    pub backend: String,
+}
+
+impl Default for EngineSection {
+    fn default() -> Self {
+        // 默认必须仍是 legacy：新后端尚未做过"同一批任务两遍比对"，
+        // 把它设成默认等于让用户替我们做灰测。
+        Self { backend: "legacy".into() }
+    }
+}
+
+/// 合法后端名。校验与 UI 下拉共用这一份，避免"校验放行、下拉没有"的分裂。
+pub const ENGINE_BACKENDS: [&str; 2] = ["legacy", "minimal"];
+
+impl EngineSection {
+    /// 是否走新内核。大小写与空白都容忍：用户手写 `Minimal ` 不该被判成 legacy。
+    pub fn is_minimal(&self) -> bool {
+        self.backend.trim().eq_ignore_ascii_case("minimal")
+    }
 }
 
 /// WASM 组件运行时配置。
@@ -623,11 +660,13 @@ pub enum ConfigSection {
     Logging,
     /// 领域（描述包）选择。
     Domain,
+    /// 引擎后端（旧内核 / 新内核）。
+    Engine,
 }
 
 impl ConfigSection {
     /// 全部配置域（「保存配置」按钮用：全量校验 + 全量写盘）。
-    pub const ALL: [ConfigSection; 14] = [
+    pub const ALL: [ConfigSection; 15] = [
         ConfigSection::App,
         ConfigSection::Theme,
         ConfigSection::Llm,
@@ -642,6 +681,7 @@ impl ConfigSection {
         ConfigSection::Net,
         ConfigSection::Logging,
         ConfigSection::Domain,
+        ConfigSection::Engine,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -660,6 +700,7 @@ impl ConfigSection {
             ConfigSection::Net => "net",
             ConfigSection::Logging => "logging",
             ConfigSection::Domain => "domain",
+            ConfigSection::Engine => "engine",
         }
     }
 
@@ -809,6 +850,23 @@ impl AppConfig {
             errs.push(format!(
                 "[app] 窗口尺寸不得小于 900x600（当前 {}x{}）",
                 self.app.window_w, self.app.window_h
+            ));
+        }
+        // 后端名写错必须拦：写 `minmal` 会静默落回 legacy，
+        // 用户以为在测新内核，实际跑的还是旧链路 —— 这种"测了个寂寞"最难发现。
+        let backend = self.engine.backend.trim();
+        if backend.is_empty() {
+            errs.push(format!(
+                "[engine].backend 不能为空（可选：{}）",
+                ENGINE_BACKENDS.join(" / ")
+            ));
+        } else if !ENGINE_BACKENDS
+            .iter()
+            .any(|b| b.eq_ignore_ascii_case(backend))
+        {
+            errs.push(format!(
+                "[engine].backend 只能是 {}（当前 {backend:?}）",
+                ENGINE_BACKENDS.join(" 或 ")
             ));
         }
         // 重名档案
@@ -1373,11 +1431,60 @@ http_methods = ["GET", "HEAD"]
 exec_programs = []         # 可执行程序绝对路径；空 = 组件不能起进程
 invoke_allow = []          # 组件可回调的核心工具（如 read）；空 = 全拒
 disabled_groups = []       # 关闭的组件组（如 ["file"]）；空 = 全部按清单缺省启用
+
+[engine]
+# 会话链路：legacy = 旧内核（插件树 + ChatSession）；minimal = 新内核（wasm 组件 + Agent）。
+# 改完要重启程序才生效。新内核仍在比对阶段，暂不做默认。
+backend = "legacy"
 "#;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn engine_backend_defaults_to_legacy() {
+        // 默认值必须是 legacy：新后端还没做过两遍比对，不能替用户做灰测。
+        let cfg = AppConfig::default();
+        assert_eq!(cfg.engine.backend, "legacy");
+        assert!(!cfg.engine.is_minimal());
+        assert!(cfg.validate().is_empty(), "{:?}", cfg.validate());
+    }
+
+    #[test]
+    fn engine_backend_rejects_typos_and_accepts_case() {
+        // 写错必须报错：静默回落 legacy 会让"我在测新内核"变成一句假话。
+        let mut cfg = AppConfig::default();
+        cfg.engine.backend = "minmal".into();
+        let errs = cfg.validate();
+        assert!(
+            errs.iter().any(|e| e.starts_with("[engine].backend")),
+            "{errs:?}"
+        );
+
+        // 大小写/空白是在纸上写配置的常态，不该因此判成非法。
+        cfg.engine.backend = "  Minimal ".into();
+        assert!(cfg.validate().is_empty(), "{:?}", cfg.validate());
+        assert!(cfg.engine.is_minimal());
+
+        // 空值单独报：它和"写错"的修法不一样（空是没填，写错是拼错）。
+        cfg.engine.backend = "   ".into();
+        let errs = cfg.validate();
+        assert!(errs.iter().any(|e| e.contains("不能为空")), "{errs:?}");
+    }
+
+    #[test]
+    fn engine_backend_set_field_normalizes_case() {
+        // UI 下拉存值要落成小写：否则 toml 里出现 `Minimal`，
+        // 与 `is_minimal()` 的大小写比较规则一旦分叉就是隐性 bug。
+        let mut cfg = AppConfig::default();
+        cfg.set_field("engine.backend", "MINIMAL").unwrap();
+        assert_eq!(cfg.engine.backend, "minimal");
+        assert_eq!(cfg.get_field("engine.backend").unwrap(), "minimal");
+
+        // 非法值必须在 set 阶段就拒，不能等保存后 validate。
+        assert!(cfg.set_field("engine.backend", "wasm").is_err());
+    }
 
     #[test]
     fn parse_sample() {

@@ -7433,6 +7433,7 @@ dependencies = [
  "tracing-subscriber",
  "winresource",
  "workspace-core",
+ "wpa-core",
  "wpa-engine",
 ]
 

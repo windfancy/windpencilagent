@@ -763,6 +763,22 @@ pub fn cards() -> Vec<Card> {
             ],
         },
         Card {
+            id: "engine",
+            page: ConfigPage::Capability,
+            title: "引擎后端",
+            desc: "决定会话跑在哪条链路上：legacy 是旧内核（插件树 + ChatSession），\
+                   minimal 是新内核（wasm 组件 + Agent）。两个后端并存是为了同一批任务\
+                   跑两遍做比对，比对通过后才会把默认值改成 minimal。",
+            fields: vec![f(
+                "engine.backend",
+                "会话后端",
+                "改完必须重启程序。minimal 尚未做完整比对：工作区 / 树 / 插件 / 注册表页\
+                 在该后端下不可用，会明确提示切回 legacy。",
+                FieldKind::Enum { options: &crate::config::ENGINE_BACKENDS },
+                ConfigSection::Engine,
+            )],
+        },
+        Card {
             id: "domain",
             page: ConfigPage::Domain,
             title: "领域",
@@ -976,6 +992,7 @@ impl AppConfig {
             "domain.active" => self.domain.active.clone(),
             "domain.keep_session" => self.domain.keep_session.to_string(),
             "domain.dir" => self.domain.dir.clone().unwrap_or_default(),
+            "engine.backend" => self.engine.backend.clone(),
             other => return Err(format!("未知配置项：{other}")),
         };
         Ok(v)
@@ -1128,6 +1145,21 @@ impl AppConfig {
             "domain.active" => self.domain.active = v.to_string(),
             "domain.keep_session" => self.domain.keep_session = parse_bool(v)?,
             "domain.dir" => self.domain.dir = opt_text(v),
+            // 后端名只认白名单：写错就当场拒，别留到 validate 才发现
+            //（用户在 UI 里改的，错误要立刻显示在卡片下方，而不是"保存后才知道"）。
+            "engine.backend" => {
+                if !crate::config::ENGINE_BACKENDS
+                    .iter()
+                    .any(|b| b.eq_ignore_ascii_case(v))
+                {
+                    return Err(format!(
+                        "后端只能是 {}（收到 {v:?}）",
+                        crate::config::ENGINE_BACKENDS.join(" 或 ")
+                    ));
+                }
+                // 统一存小写：避免 `Minimal` 存进 toml 后与 has/is_minimal 判断不一致。
+                self.engine.backend = v.to_ascii_lowercase();
+            }
             other => return Err(format!("未知配置项：{other}")),
         }
         Ok(())

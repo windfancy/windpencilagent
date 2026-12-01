@@ -37,6 +37,8 @@ knowledge-core = { path = "../knowledge-core" }
 kern-core = { path = "../kern-core" }
 base-llm = { path = "../base-llm" }
 agent-core = { path = "../agent-core" }
+# 新内核（[engine].backend = "minimal"）：Agent / AgentEvent / AgentError 都在这里。
+wpa-core = { path = "../wpa-core" }
 workspace-core = { path = "../workspace-core" }
 tokio = { workspace = true }
 serde_json = { workspace = true }
