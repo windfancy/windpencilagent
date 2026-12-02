@@ -15,7 +15,8 @@ path = "src/lib.rs"
 wpa-api = { path = "../wpa-api" }
 base-llm = { path = "../base-llm" }
 kern-core = { path = "../kern-core" }
-wasm-host = { path = "../wasm-host" }
+# 刻意**不依赖** wasm-host：内核只认 `hooks::Hooks` trait。
+# 组件工具与回调服务都在 wpa-engine 里适配（R20 边界）。
 
 tokio = { workspace = true }
 serde = { workspace = true, features = ["derive"] }

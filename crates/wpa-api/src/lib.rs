@@ -30,12 +30,14 @@
 //! 3. 装配壳（`assembly/*-app`）是唯一同时依赖基座与树的地方。
 
 pub mod group;
+pub mod hooks;
 pub mod manifest;
 pub mod registry;
 pub mod runtime;
 pub mod tool;
 pub mod version;
 
+pub use hooks::{Decision, EventKind, PluginEvent, Verdict};
 pub use group::{
     register_tools, ApiTool, Constraint, ConstraintQuery, ConstraintSeverity, Experience,
     GroupPlugin, KnowledgeGroup, KnowledgeHit, KnowledgeProvider, LogicGroup,

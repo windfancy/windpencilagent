@@ -184,8 +184,8 @@ fn setup(tag: &str, steps: Vec<Completion>) -> (Agent, Arc<Script>) {
     let id = host.load(&path).expect("plan 组件应能装载");
 
     let script = Script::new(steps);
-    let mut agent = Agent::new(script.clone()).with_host(host);
-    agent.add_component_tools(&id).expect("应接入组件工具");
+    let mut agent = Agent::new(script.clone()).with_hooks(wpa_engine::hooks_of(host.clone()));
+    wpa_engine::install_component_tools(&mut agent, &host, &id).expect("应接入组件工具");
     (agent, script)
 }
 

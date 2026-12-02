@@ -7,8 +7,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
 use base_llm::ToolSchema;
-use wasm_host::ToolSpec;
-use wpa_api::{Tool, RiskTier};
+use wpa_api::{RiskTier, Tool};
 
 use crate::approval::risk_name;
 
@@ -93,26 +92,6 @@ impl ToolRegistry {
                     t.brief(),
                     risk_name(t.risk()).to_string(),
                 )
-            })
-            .collect()
-    }
-
-    /// 组件可见的工具面（`tools.list-tools` 用）：名字 + 说明 + schema + 风险。
-    ///
-    /// 与 `schemas()` 的差别是**带风险档与能力标签**，且 schema 给的是 JSON 文本
-    /// ——WIT 契约里的 `input-schema` 是字符串，组件要自己 `serde_json` 解析。
-    pub fn specs(&self) -> Vec<ToolSpec> {
-        self.tools
-            .read()
-            .unwrap()
-            .values()
-            .map(|t| ToolSpec {
-                name: t.name().to_string(),
-                brief: t.brief(),
-                description: t.description(),
-                input_schema: t.input_schema().to_string(),
-                capabilities: Vec::new(),
-                risk: risk_name(t.risk()).to_string(),
             })
             .collect()
     }

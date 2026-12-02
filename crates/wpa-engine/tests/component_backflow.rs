@@ -14,7 +14,8 @@ use wasm_host::{
     NullAudit, ToolSpec,
 };
 use wpa_api::{RiskTier, Tool, ToolCtx, ToolResult};
-use wpa_core::{InvokePolicy, RegistryServices, ToolRegistry};
+use wpa_core::ToolRegistry;
+use wpa_engine::{InvokePolicy, RegistryServices};
 
 const MANIFEST: &str = r#"{"id":"full.probe","name":"全能力探针","version":"0.1.0",
     "abi":"wpa@1.0.0","sandbox":"full","description":"验收 full world","capabilities":[],

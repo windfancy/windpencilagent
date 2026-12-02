@@ -1,10 +1,15 @@
-//! ReAct 主循环的端到端断言：用脚本化 provider 驱动，真实的工具与真实组件钩子。
+//! ReAct 主循环的端到端断言：用脚本化 provider 驱动。
 //!
 //! 覆盖四条主链路：
 //! 1. 不调工具 → 直接回答；
 //! 2. 调工具 → 结果回注 → 再回答；
 //! 3. 高危工具 → 审批拒绝时不执行、不落盘；
-//! 4. 组件钩子 deny → 工具根本不执行，且 follow-up 进下一回合上下文。
+//! 4. 钩子 deny → 工具根本不执行，且 follow-up 进下一回合上下文。
+//!
+//! R20 起这里用**假钩子**（实现 `Hooks` trait）而不是真实 wasm 组件：
+//! 内核不再依赖 wasm-host，真实组件的钩子链路由
+//! `wasm-host/tests/e2e_hooks.rs`（宿主层）与
+//! `wpa-engine/tests/component_backflow.rs`（装配层）分别覆盖。
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -14,7 +19,8 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use base_llm::{ChatMessage, ChatRole, Completion, CompletionUsage, LlmError, LlmProvider, ToolCall, ToolSchema};
 use serde_json::json;
-use wpa_core::{Agent, AgentConfig, AgentError, AgentEvent, AllowList, DenyAll};
+use wpa_api::hooks::{Decision, EventKind, PluginEvent};
+use wpa_core::{Agent, AgentConfig, AgentError, AgentEvent, AllowList, DenyAll, Hooks};
 
 // ---------------------------------------------------------------------------
 // 脚本化 provider
@@ -115,40 +121,6 @@ fn last_tool_message(req: &[ChatMessage]) -> &ChatMessage {
         .rev()
         .find(|m| m.role == ChatRole::Tool)
         .expect("请求里应当有 tool 消息")
-}
-
-/// 往 wasm 末尾追加 `wpa.manifest` custom section。
-///
-/// 夹具二进制由组件源码编译而来，清单是**装载时注入**的（与生产一致：
-/// 组件作者写清单，构建期打进 custom section）。
-fn inject_manifest(mut wasm: Vec<u8>, json: &str) -> Vec<u8> {
-    const NAME: &str = "wpa.manifest";
-    let mut payload = Vec::new();
-    payload.push(NAME.len() as u8);
-    payload.extend_from_slice(NAME.as_bytes());
-    payload.extend_from_slice(json.as_bytes());
-
-    wasm.push(0x00);
-    let mut len = payload.len();
-    loop {
-        let mut b = (len & 0x7f) as u8;
-        len >>= 7;
-        if len != 0 {
-            b |= 0x80;
-        }
-        wasm.push(b);
-        if len == 0 {
-            break;
-        }
-    }
-    wasm.extend_from_slice(&payload);
-    wasm
-}
-
-fn guard_manifest() -> &'static str {
-    r#"{"id":"guard.destructive","name":"拦截","version":"0.1.0","abi":"wpa@1.0.0",
-        "sandbox":"standard","description":"纯钩子组件","capabilities":[],
-        "depends-on":[],"phases":[],"hook-priority":10}"#
 }
 
 // ---------------------------------------------------------------------------
@@ -253,28 +225,54 @@ async fn allow_list_lets_listed_tool_run() {
     );
 }
 
-#[tokio::test]
-async fn component_deny_stops_the_tool_and_injects_follow_up() {
-    let root = workspace("guard");
-    let wasm = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../wasm-host/tests/fixtures/guard.wasm");
-    assert!(wasm.exists(), "缺少夹具：{}", wasm.display());
+/// 假钩子：模拟一个"会拦破坏性命令、会在回合末尾追加建议、会写注记"的组件。
+///
+/// 用它替代真实 wasm 组件的理由：内核不该为验证自己的检查点去背 wasmtime。
+/// 组件本身的 deny/ask/modify/follow-up 语义由 `wasm-host/tests/e2e_hooks.rs`
+/// 覆盖；这里只验证**内核把检查点送到了钩子、并正确处理了返回值**。
+struct FakeHooks {
+    notes: Mutex<Vec<String>>,
+}
 
-    let host = Arc::new(
-        wasm_host::ComponentHost::new(
-            wasm_host::HostConfig::default(),
-            Arc::new(wasm_host::NullAudit),
-        )
-        .unwrap(),
-    );
-    let dir = workspace("guard-copy");
-    let path = dir.join("guard.wasm");
-    std::fs::write(
-        &path,
-        inject_manifest(std::fs::read(&wasm).unwrap(), guard_manifest()),
-    )
-    .unwrap();
-    host.load(&path).unwrap();
+impl FakeHooks {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            notes: Mutex::new(Vec::new()),
+        })
+    }
+}
+
+impl Hooks for FakeHooks {
+    fn checkpoint(&self, ev: &PluginEvent) -> Decision {
+        match ev.kind {
+            // 模拟组件在 turn-start 读回合号写注记。
+            EventKind::TurnStart => {
+                let mut n = self.notes.lock().unwrap();
+                n.push(format!("第 {} 回合", ev.turn));
+                Decision::default()
+            }
+            // 模拟组件拦住破坏性 bash。
+            EventKind::BeforeTool => Decision {
+                deny: Some("被组件拒绝：不允许 rm -rf".into()),
+                ..Default::default()
+            },
+            // 模拟组件在回合末尾追加一条建议。
+            EventKind::TurnEnd => Decision {
+                follow_ups: vec!["建议复核文件改动".into()],
+                ..Default::default()
+            },
+            _ => Decision::default(),
+        }
+    }
+
+    fn drain_notes(&self) -> Vec<String> {
+        std::mem::take(&mut *self.notes.lock().unwrap())
+    }
+}
+
+#[tokio::test]
+async fn hook_deny_stops_the_tool_and_injects_follow_up() {
+    let root = workspace("guard");
 
     let p = Script::new(vec![
         calls(&[("bash", json!({"command": "rm -rf build"}))]),
@@ -283,10 +281,10 @@ async fn component_deny_stops_the_tool_and_injects_follow_up() {
     ]);
     let mut agent = Agent::new(p.clone())
         .with_root(&root)
-        .with_host(host)
+        .with_hooks(FakeHooks::new())
         .with_builtin_tools()
         .unwrap()
-        // 审批放行，确保拦截确实来自组件而不是审批层。
+        // 审批放行，确保拦截确实来自钩子而不是审批层。
         .with_approval(Arc::new(AllowList::new(["bash"])));
 
     let out = agent.turn("清一下构建目录").await.unwrap();
@@ -295,17 +293,16 @@ async fn component_deny_stops_the_tool_and_injects_follow_up() {
     let tool_msg = last_tool_message(&reqs[1]);
     assert!(
         tool_msg.content.contains("被组件拒绝"),
-        "组件 deny 必须拦住工具：{}",
+        "钩子 deny 必须拦住工具：{}",
         tool_msg.content
     );
 
-    // guard 在 turn-start 里通过 session 资源读回合号并写入注记，
-    // 内核应把注记并进系统提示词——这是"组件能读到宿主状态"的证据。
-    let reqs = p.requests();
+    // 钩子在 turn-start 里写入注记，内核应把注记并进系统提示词
+    // ——这是"钩子能影响上下文"的证据。
     let second = reqs.get(1).expect("应有第二次请求");
     assert!(
         second[0].content.contains("第 1 回合"),
-        "组件注记未进入上下文：{}",
+        "钩子注记未进入上下文：{}",
         second[0].content
     );
 
@@ -317,7 +314,7 @@ async fn component_deny_stops_the_tool_and_injects_follow_up() {
         third
             .iter()
             .any(|m| m.content.contains("建议复核文件改动")),
-        "guard 的 follow-up 应进入下一回合上下文"
+        "钩子的 follow-up 应进入下一回合上下文"
     );
 }
 

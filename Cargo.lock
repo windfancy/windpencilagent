@@ -5971,6 +5971,7 @@ dependencies = [
  "thiserror 1.0.69",
  "wasmparser 0.263.0",
  "wasmtime",
+ "wpa-api",
 ]
 
 [[package]]
@@ -7035,7 +7036,6 @@ dependencies = [
  "serde_json",
  "thiserror 1.0.69",
  "tokio",
- "wasm-host",
  "wpa-api",
 ]
 

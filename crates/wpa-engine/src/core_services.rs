@@ -1,5 +1,8 @@
 //! 组件回调核心工具（`tools.invoke`）的提供者。
 //!
+//! R20 上移自 `wpa-core/src/services.rs`：这是"内核工具面 → 组件"的适配，
+//! 属于装配层，内核不该为了实现它去依赖 `wasm-host`。
+//!
 //! ## 为什么不是"直接调一次内核的工具执行链"
 //!
 //! 内核的工具执行链在 `run_one_tool` 里：组件拒绝 → 参数校验 → 审批 → 执行。
@@ -23,9 +26,7 @@ use std::sync::Arc;
 
 use wasm_host::{ComponentReply, DetailBody, InvokeCtx, ServiceError, ToolSpec};
 use wpa_api::{RiskTier, ToolCtx};
-
-use crate::approval::risk_name;
-use crate::registry::ToolRegistry;
+use wpa_core::approval::{parse_risk, risk_name};
 
 /// 组件可回调的工具面。
 #[derive(Debug, Clone)]
@@ -75,12 +76,12 @@ impl InvokePolicy {
 
 /// 基于内核工具表的回调提供者。
 pub struct RegistryServices {
-    registry: Arc<ToolRegistry>,
+    registry: Arc<wpa_core::ToolRegistry>,
     policy: InvokePolicy,
 }
 
 impl RegistryServices {
-    pub fn new(registry: Arc<ToolRegistry>, policy: InvokePolicy) -> Self {
+    pub fn new(registry: Arc<wpa_core::ToolRegistry>, policy: InvokePolicy) -> Self {
         Self { registry, policy }
     }
 
@@ -103,10 +104,30 @@ fn drive<T>(fut: impl Future<Output = T>) -> Result<T, ServiceError> {
     }
 }
 
+/// 把内核工具表映成 WIT 侧的工具清单。
+///
+/// 这里原先是 `wpa-core::ToolRegistry::specs()`，R20 搬过来：内核不该知道
+/// `ToolSpec` 这个宿主侧结构。代价是每次 `tools.list_tools` 都要重新拼一次
+/// ——可接受，组件调这个接口本来就不频繁。
+fn tool_specs(registry: &wpa_core::ToolRegistry) -> Vec<ToolSpec> {
+    registry
+        .names()
+        .into_iter()
+        .filter_map(|n| registry.get(&n))
+        .map(|t| ToolSpec {
+            name: t.name().to_string(),
+            brief: t.brief(),
+            description: t.description(),
+            input_schema: t.input_schema().to_string(),
+            capabilities: Vec::new(),
+            risk: risk_name(t.risk()).to_string(),
+        })
+        .collect()
+}
+
 impl wasm_host::ComponentServices for RegistryServices {
     fn tools(&self, _component: &str) -> Vec<ToolSpec> {
-        self.registry
-            .specs()
+        tool_specs(&self.registry)
             .into_iter()
             .filter(|t| self.policy.permits(&t.name, parse_risk(&t.risk)).is_ok())
             .collect()
@@ -124,8 +145,7 @@ impl wasm_host::ComponentServices for RegistryServices {
             .map_err(|e| ServiceError::invalid(format!("参数不是合法 JSON：{e}")))?;
 
         // 先查清单再查风险：清单外的工具连"你风险多高"都不该被告知。
-        self.policy
-            .permits(&cx.tool, tool.risk_for(&args))?;
+        self.policy.permits(&cx.tool, tool.risk_for(&args))?;
 
         let missing = self.registry.missing_required(&cx.tool, &args);
         if !missing.is_empty() {
@@ -148,16 +168,10 @@ impl wasm_host::ComponentServices for RegistryServices {
         Ok(ComponentReply {
             ok: out.ok,
             summary: out.content,
-            detail: out
-                .detail
-                .map(|d| DetailBody::Json(d.to_string())),
+            detail: out.detail.map(|d| DetailBody::Json(d.to_string())),
             duration_ms: out.duration_ms,
         })
     }
-}
-
-fn parse_risk(s: &str) -> RiskTier {
-    crate::approval::parse_risk(s)
 }
 
 #[cfg(test)]
@@ -167,6 +181,7 @@ mod tests {
     use serde_json::{json, Value};
     use wasm_host::ComponentServices;
     use wpa_api::ToolResult;
+    use wpa_core::ToolRegistry;
 
     struct Echo(&'static str, RiskTier);
 
@@ -275,7 +290,11 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(e, ServiceError::InvalidArgs(_)), "实际：{e:?}");
-        assert!(e.message().contains("text"), "要指出缺哪个参数：{}", e.message());
+        assert!(
+            e.message().contains("text"),
+            "要指出缺哪个参数：{}",
+            e.message()
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

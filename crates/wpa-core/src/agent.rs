@@ -10,9 +10,12 @@
 //!             └─ 无 tool_calls → turn-end
 //! ```
 //!
-//! 十条检查点全部经过 `ComponentHost::emit`，返回的 [`Decision`] 决定：
+//! 十条检查点全部经过 [`Hooks::checkpoint`]，返回的 [`Decision`] 决定：
 //! 拦截 / 审批 / 改写参数 / 注入消息。**组件失败绝不阻断主循环**——那是宿主
 //! 的责任（trap 按 pass 处理），内核不重复兜底。
+//!
+//! 注意：内核只认 [`crate::hooks::Hooks`] 这个 trait，**不认识 wasm**。
+//! 组件宿主、单测空实现、将来的远程钩子，都只是它的一个实现。
 //!
 //! 刻意不做的事：不做规划、不做反思、不压缩出"摘要"、不维护 todo。
 //! 这些都在组件里；内核一旦内置其中任何一项，就又会变成"改不动的胖核心"。
@@ -26,11 +29,10 @@ use base_llm::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use wasm_host::{ComponentHost, Decision, EventKind, PluginEvent};
+use wpa_api::hooks::{Decision, EventKind, PluginEvent};
 use wpa_api::{RiskTier, ToolCtx, ToolResult};
 
 use crate::approval::{risk_name, Approval, ApprovalOutcome, ApprovalRequest, DenyAll};
-use crate::component::ComponentTool;
 use crate::events::{AgentEvent, EventSink};
 use crate::filter::{ToolFilter, WorkspaceRoot};
 use crate::prompt;
@@ -136,7 +138,8 @@ pub struct Agent {
     provider: Arc<dyn LlmProvider>,
     /// 工具表。用 `Arc` 共享：组件回调（`tools.invoke`）要看到同一张表。
     registry: Arc<ToolRegistry>,
-    host: Option<Arc<ComponentHost>>,
+    /// 流程干涉接口。`None` = 不接任何钩子（纯内核跑法）。
+    hooks: Option<crate::hooks::HooksRef>,
     approval: Arc<dyn Approval>,
     cfg: AgentConfig,
     sink: Option<EventSink>,
@@ -188,7 +191,7 @@ impl Agent {
         Self {
             provider,
             registry: Arc::new(ToolRegistry::new()),
-            host: None,
+            hooks: None,
             approval: Arc::new(DenyAll),
             cfg: AgentConfig::default(),
             sink: None,
@@ -340,8 +343,12 @@ impl Agent {
         self
     }
 
-    pub fn with_host(mut self, host: Arc<ComponentHost>) -> Self {
-        self.host = Some(host);
+    /// 注入流程干涉钩子。
+    ///
+    /// 内核只认 trait：组件宿主在 `wpa-engine` 里包一层实现，单测用
+    /// [`crate::hooks::NoHooks`]。这样 `wpa-core` 的依赖图里没有 wasmtime。
+    pub fn with_hooks(mut self, hooks: crate::hooks::HooksRef) -> Self {
+        self.hooks = Some(hooks);
         self
     }
 
@@ -388,12 +395,12 @@ impl Agent {
         self.component_sections.len()
     }
 
-    /// 挂上组件宿主（装配期用：先造 Agent，再按需装组件）。
+    /// 挂上流程干涉钩子（装配期用：先造 Agent，再按需装组件）。
     ///
-    /// 与 `with_host` 的区别只是所有权：装配层已经拿到 `&mut Agent` 时，
+    /// 与 `with_hooks` 的区别只是所有权：装配层已经拿到 `&mut Agent` 时，
     /// 再造一个新 Agent 搬一遍历史/工具表没有意义。
-    pub fn set_host(&mut self, host: Arc<ComponentHost>) {
-        self.host = Some(host);
+    pub fn set_hooks(&mut self, hooks: crate::hooks::HooksRef) {
+        self.hooks = Some(hooks);
     }
 
     /// 注册四个内置工具。
@@ -408,28 +415,6 @@ impl Agent {
     pub fn add_tool(&mut self, tool: Arc<dyn wpa_api::Tool>) -> Result<(), AgentError> {
         self.registry.insert(tool)?;
         Ok(())
-    }
-
-    /// 把一个已装载组件的工具全部接进注册表。
-    ///
-    /// 返回接入了几个。组件不存在/工具面读不出来时返回错误——不静默当"零个工具"，
-    /// 否则用户会看到"组件装好了但模型从不调用它"，且没有任何线索。
-    pub fn add_component_tools(&mut self, id: &str) -> Result<usize, AgentError> {
-        let host = self
-            .host
-            .clone()
-            .ok_or_else(|| AgentError::Component("尚未装配 ComponentHost".into()))?;
-        let specs = host
-            .tools(id)
-            .map_err(|e| AgentError::Component(format!("{id}: {e}")))?;
-        let mut n = 0;
-        for spec in specs {
-            let tool = ComponentTool::new(host.clone(), id, spec)
-                .map_err(AgentError::Component)?;
-            self.registry.insert(Arc::new(tool))?;
-            n += 1;
-        }
-        Ok(n)
     }
 
     /// 工具表句柄：装配层用它构造 `RegistryServices`（组件回调面）。
@@ -464,14 +449,14 @@ impl Agent {
         risk: Option<&str>,
         payload: Value,
     ) -> Decision {
-        let Some(host) = &self.host else {
+        let Some(hooks) = &self.hooks else {
             return Decision::default();
         };
         let mut ev = PluginEvent::new(kind, turn).with_payload(payload.to_string());
         if let Some(t) = tool {
             ev = ev.with_tool(t, risk.unwrap_or("none"));
         }
-        host.emit(&ev)
+        hooks.checkpoint(&ev)
     }
 
     fn emit(&self, e: AgentEvent) {
@@ -511,8 +496,8 @@ impl Agent {
     }
 
     fn collect_notes(&mut self) {
-        if let Some(host) = &self.host {
-            self.notes.extend(host.drain_notes());
+        if let Some(hooks) = &self.hooks {
+            self.notes.extend(hooks.drain_notes());
         }
     }
 
@@ -1122,7 +1107,7 @@ impl Agent {
 
     /// 回合结束后释放：通知组件"智能体结束"，便于它们落盘/清理。
     pub fn finish(&mut self) {
-        if self.host.is_some() {
+        if self.hooks.is_some() {
             let d = self.checkpoint(EventKind::AgentEnd, 0, None, None, json!({}));
             self.absorb_side(&d);
         }

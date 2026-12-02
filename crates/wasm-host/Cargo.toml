@@ -17,6 +17,9 @@ serde_json.workspace = true
 sha2 = "0.11.2"
 thiserror.workspace = true
 wasmparser = "0.263.0"
+# 只取裁决类型（Decision / PluginEvent / Verdict），不含任何实现。
+# 方向：wasm-host → wpa-api（契约层），不会成环。
+wpa-api = { path = "../wpa-api" }
 
 # 刻意收窄 feature：默认集会拉入 cache(zstd-sys，需要本地 C 编译) / async / wat，
 # 三者本宿主都用不上，且直接推高 release 体积（见设计文档 §10.4 E5 体积预算）。

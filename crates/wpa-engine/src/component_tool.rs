@@ -1,6 +1,8 @@
 //! 组件工具适配：把 `wasm-host` 的 [`ToolSpec`] 接成 [`wpa_api::Tool`]。
 //!
-//! 内核只认识 `Tool`，不认识组件；这层适配是**唯一**把二者粘起来的地方。
+//! 这层适配**不在内核里**（R20 之前它叫 `wpa-core/src/component.rs`）。原因：
+//! 内核只该认识 `Tool` 与 `Hooks` 两个 trait；"组件有工具面"是宿主的事。
+//! 放在装配层后，`cargo tree -p wpa-core` 不再出现 wasmtime。
 //!
 //! ## 为什么要 `spawn_blocking`
 //!
@@ -14,8 +16,6 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use wasm_host::{ComponentHost, ComponentRequest, DetailBody, ToolSpec};
 use wpa_api::{RiskTier, Tool, ToolCtx, ToolResult};
-
-use crate::approval::parse_risk;
 
 pub struct ComponentTool {
     host: Arc<ComponentHost>,
@@ -79,7 +79,7 @@ impl Tool for ComponentTool {
     }
 
     fn risk(&self) -> RiskTier {
-        parse_risk(&self.spec.risk)
+        wpa_core::approval::parse_risk(&self.spec.risk)
     }
 
     async fn call(&self, ctx: &ToolCtx, args: Value) -> ToolResult {
@@ -137,4 +137,29 @@ impl Tool for ComponentTool {
             )),
         }
     }
+}
+
+/// 把一个已装载组件的工具全部接进注册表。
+///
+/// 返回接入了几个。组件不存在/工具面读不出来时返回错误——不静默当"零个工具"，
+/// 否则用户会看到"组件装好了但模型从不调用它"，且没有任何线索。
+///
+/// 这段逻辑原先在 `wpa-core` 的 `Agent::add_component_tools`，R20 上移到此：
+/// 内核不该知道"组件有工具面"，它只该接收已经构造好的 `Arc<dyn Tool>`。
+pub fn install_component_tools(
+    agent: &mut wpa_core::Agent,
+    host: &Arc<ComponentHost>,
+    id: &str,
+) -> Result<usize, wpa_core::AgentError> {
+    let specs = host
+        .tools(id)
+        .map_err(|e| wpa_core::AgentError::Component(format!("{id}: {e}")))?;
+    let mut n = 0;
+    for spec in specs {
+        let tool = ComponentTool::new(host.clone(), id, spec)
+            .map_err(wpa_core::AgentError::Component)?;
+        agent.add_tool(Arc::new(tool))?;
+        n += 1;
+    }
+    Ok(n)
 }

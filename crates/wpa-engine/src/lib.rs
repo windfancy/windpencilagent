@@ -19,10 +19,13 @@
 //! 本 crate 也不认识行业词汇——它只负责把配置翻译成一次装配。
 
 pub mod approval_ui;
+pub mod component_tool;
 pub mod components;
 pub mod config;
 pub mod config_schema;
+pub mod core_services;
 pub mod domain;
+pub mod hooks_bridge;
 pub mod llm;
 pub mod minimal;
 pub mod prompt_files;
@@ -31,9 +34,12 @@ pub mod snapshot;
 pub mod wasm_services;
 
 pub use approval_ui::{ApprovalBridge, ApprovalChoice, ApprovalMode, PendingApproval};
+pub use component_tool::{install_component_tools, ComponentTool};
 pub use components::{GroupIndex, GroupMember, GroupView, UNASSIGNED_GROUP};
 pub use config::{AppConfig, ChangeSet, ConfigSection};
 pub use config_schema::{cards, field, fields, Card, ConfigPage, Field, FieldKind};
+pub use core_services::{InvokePolicy, RegistryServices};
+pub use hooks_bridge::{hooks_of, ComponentHooks};
 pub use minimal::{
     attach, install_components, load_components, minimal_agent, Components, InstallReport,
     LoadedComponent, MinimalOpts,

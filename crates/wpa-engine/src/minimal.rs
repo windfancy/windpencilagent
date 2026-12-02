@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use wasm_host::{ComponentHost, HostConfig, NullAudit};
 use wpa_api::Tool;
-use wpa_core::{Agent, AgentConfig, AllowAll, DenyAll, InvokePolicy, ToolRegistry};
+use wpa_core::{Agent, AgentConfig, AllowAll, DenyAll, ToolRegistry};
 
 use crate::config::AppConfig;
 
@@ -330,7 +330,8 @@ pub fn load_components(
     };
 
     // 工具回流：允许清单为空 ⇒ 组件一个核心工具都调不动。
-    let invoke = InvokePolicy::new(cfg.components.invoke_allow.clone(), wpa_api::RiskTier::Low);
+    let invoke =
+        crate::core_services::InvokePolicy::new(cfg.components.invoke_allow.clone(), wpa_api::RiskTier::Low);
     if cfg.components.invoke_allow.is_empty() {
         warnings.push("组件可回调的核心工具清单为空：tools.invoke 对组件是拒绝的".into());
     }
@@ -515,16 +516,16 @@ pub fn install_components(
         ..Default::default()
     };
 
-    // 宿主必须在注册组件工具之前挂上：`add_component_tools` 会读 `self.host`。
+    // 宿主必须在注册组件工具之前挂上：`install_component_tools` 要读宿主里的工具面。
     //
-    // 提示词段在挂之前先收：`set_host` 会把 `Arc` 移走，之后再取要多绕一层。
+    // 提示词段在挂之前先收：`Arc` 会被 `hooks_of` 移走，之后再取要多绕一层。
     // 收的时机也合适——组件已全部装载、工具面已定，"技能目录"这类分段正好按
     // 当前真实内容生成。
     let sections = c.host.prompt_sections();
-    agent.set_host(c.host);
+    let host = c.host.clone();
+    agent.set_hooks(crate::hooks_bridge::hooks_of(c.host));
     for item in &c.loaded {
-        let n = agent
-            .add_component_tools(&item.id)
+        let n = crate::component_tool::install_component_tools(agent, &host, &item.id)
             .map_err(|e| format!("接入组件 `{}` 的工具失败：{e}", item.id))?;
         report.tool_count += n;
         report.components.push(item.id.clone());

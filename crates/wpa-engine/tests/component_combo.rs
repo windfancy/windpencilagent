@@ -226,9 +226,9 @@ async fn context_notes_from_three_components_are_chained_in_priority_order() {
         text("继续。"),
     ]);
 
-    let mut agent = Agent::new(script.clone()).with_host(host);
-    agent.add_component_tools(&todo_id).unwrap();
-    agent.add_component_tools(&plan_id).unwrap();
+    let mut agent = Agent::new(script.clone()).with_hooks(wpa_engine::hooks_of(host.clone()));
+    wpa_engine::install_component_tools(&mut agent, &host, &todo_id).unwrap();
+    wpa_engine::install_component_tools(&mut agent, &host, &plan_id).unwrap();
 
     agent.turn("记一下").await.expect("第一回合");
     agent.turn("接着做").await.expect("第二回合");
@@ -274,8 +274,8 @@ async fn guard_denies_component_tool_and_its_state_stays_clean() {
         text("确实没有计划。"),
     ]);
 
-    let mut agent = Agent::new(script.clone()).with_host(host);
-    agent.add_component_tools(&plan_id).unwrap();
+    let mut agent = Agent::new(script.clone()).with_hooks(wpa_engine::hooks_of(host.clone()));
+    wpa_engine::install_component_tools(&mut agent, &host, &plan_id).unwrap();
 
     agent.turn("建计划").await.expect("第一回合");
     let errs = script.tool_texts(1);
@@ -314,9 +314,9 @@ async fn follow_ups_from_todo_and_guard_both_reach_next_turn() {
         text("好。"),
     ]);
 
-    let mut agent = Agent::new(script.clone()).with_host(host);
-    agent.add_component_tools(&todo_id).unwrap();
-    agent.add_component_tools(&plan_id).unwrap();
+    let mut agent = Agent::new(script.clone()).with_hooks(wpa_engine::hooks_of(host.clone()));
+    wpa_engine::install_component_tools(&mut agent, &host, &todo_id).unwrap();
+    wpa_engine::install_component_tools(&mut agent, &host, &plan_id).unwrap();
 
     agent.turn("开始").await.expect("第一回合");
     agent.turn("嗯").await.expect("第二回合");
@@ -358,9 +358,9 @@ async fn plan_progress_does_not_clobber_todo_state() {
         text("继续。"),
     ]);
 
-    let mut agent = Agent::new(script.clone()).with_host(host);
-    agent.add_component_tools(&todo_id).unwrap();
-    agent.add_component_tools(&plan_id).unwrap();
+    let mut agent = Agent::new(script.clone()).with_hooks(wpa_engine::hooks_of(host.clone()));
+    wpa_engine::install_component_tools(&mut agent, &host, &todo_id).unwrap();
+    wpa_engine::install_component_tools(&mut agent, &host, &plan_id).unwrap();
 
     agent.turn("记账").await.expect("第一回合");
     agent.turn("推进").await.expect("第二回合");

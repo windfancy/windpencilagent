@@ -522,13 +522,15 @@ impl ComponentServices for EgressServices {
 /// `HttpPolicy::default()` / `ExecPolicy::default()` 白名单为空。
 pub fn component_services(
     registry: std::sync::Arc<wpa_core::ToolRegistry>,
-    invoke: wpa_core::InvokePolicy,
+    invoke: crate::core_services::InvokePolicy,
     http: HttpPolicy,
     exec: ExecPolicy,
 ) -> Result<std::sync::Arc<dyn ComponentServices>, String> {
     let egress = EgressServices::new(http, exec)?;
     Ok(std::sync::Arc::new(wasm_host::Composite::new(vec![
-        std::sync::Arc::new(wpa_core::RegistryServices::new(registry, invoke)),
+        std::sync::Arc::new(crate::core_services::RegistryServices::new(
+            registry, invoke,
+        )),
         std::sync::Arc::new(egress),
     ])))
 }
@@ -724,12 +726,12 @@ mod tests {
     #[test]
     fn component_services_wires_both_gates_with_deny_by_default() {
         use std::sync::Arc;
-        use wpa_core::{InvokePolicy, ToolRegistry};
+        use wpa_core::ToolRegistry;
 
         let registry = Arc::new(ToolRegistry::new());
         let svc = super::component_services(
             registry,
-            InvokePolicy::default(),
+            crate::core_services::InvokePolicy::default(),
             HttpPolicy::default(),
             ExecPolicy::default(),
         )
