@@ -296,84 +296,6 @@ pub fn cards() -> Vec<Card> {
             ],
         },
         Card {
-            id: "context",
-            page: ConfigPage::Capability,
-            title: "上下文与压缩",
-            desc: "五段预算决定 system/知识/经验/工具/对话各占多少；阈值决定何时压缩历史。",
-            fields: vec![
-                f(
-                    "context.system",
-                    "system 预算占比",
-                    "角色 + 注入段的合计上限。Must 约束与基座骨架永不裁剪。",
-                    FieldKind::Float { min: 0.05, max: 0.4, step: 0.01 },
-                    ConfigSection::Context,
-                ),
-                f(
-                    "context.knowledge",
-                    "知识注入占比",
-                    "领域知识摘要可占的窗口比例。",
-                    FieldKind::Float { min: 0.0, max: 0.3, step: 0.01 },
-                    ConfigSection::Context,
-                ),
-                f(
-                    "context.experience",
-                    "经验注入占比",
-                    "历史经验召回可占的窗口比例。",
-                    FieldKind::Float { min: 0.0, max: 0.3, step: 0.01 },
-                    ConfigSection::Context,
-                ),
-                f(
-                    "context.tools",
-                    "工具 schema 占比",
-                    "工具越多这一项越大；压缩到 0 会导致工具面被裁。",
-                    FieldKind::Float { min: 0.02, max: 0.4, step: 0.01 },
-                    ConfigSection::Context,
-                ),
-                f(
-                    "context.dialog",
-                    "对话与观察占比",
-                    "必须是大头（≥0.4）。压得太狠会频繁压历史、丢失细节。",
-                    FieldKind::Float { min: 0.4, max: 0.9, step: 0.01 },
-                    ConfigSection::Context,
-                ),
-                f(
-                    "context.compact_threshold",
-                    "压缩触发阈值",
-                    "窗口占用超过该比例即压缩历史。0.8 = 用到 80% 才开始压。",
-                    FieldKind::Float { min: 0.5, max: 0.95, step: 0.01 },
-                    ConfigSection::Context,
-                ),
-                f(
-                    "context.keep_recent_turns",
-                    "压缩保留最近轮数",
-                    "压缩时完整保留的最近对话轮数（1~12）。太小会切断工具调用链。",
-                    FieldKind::Int { min: 1, max: 12, step: 1 },
-                    ConfigSection::Context,
-                ),
-                f(
-                    "context.history_cap",
-                    "历史窗口条数",
-                    "不进 system 的历史消息条数上限（每轮 user+assistant 各一条）。",
-                    FieldKind::Int { min: 8, max: 200, step: 2 },
-                    ConfigSection::Context,
-                ),
-                f(
-                    "context.summarize_history",
-                    "滚动总结历史",
-                    "历史超窗时用 LLM 生成滚动摘要（需要模型在线）。关闭后只做硬裁剪。",
-                    FieldKind::Bool,
-                    ConfigSection::Context,
-                ),
-                f(
-                    "context.extract_every",
-                    "经验沉淀间隔",
-                    "每 N 轮把对话摘要写入经验库；0 = 关闭。",
-                    FieldKind::Int { min: 0, max: 100, step: 1 },
-                    ConfigSection::Context,
-                ),
-            ],
-        },
-        Card {
             id: "agent",
             page: ConfigPage::Capability,
             title: "智能体循环",
@@ -438,99 +360,6 @@ pub fn cards() -> Vec<Card> {
             ],
         },
         Card {
-            id: "memory",
-            page: ConfigPage::Capability,
-            title: "记忆与知识",
-            desc: "四层记忆里「注入哪一层、注入多少」的开关。",
-            fields: vec![
-                f(
-                    "memory.inject_curated",
-                    "注入空间精炼笔记",
-                    "把工作空间的 MEMORY.md 精炼纪要注入 system prompt。",
-                    FieldKind::Bool,
-                    ConfigSection::Memory,
-                ),
-                f(
-                    "memory.curated_chars",
-                    "精炼笔记字符上限",
-                    "注入前截断到多少字符，避免挤占对话空间。",
-                    FieldKind::Int { min: 100, max: 8000, step: 100 },
-                    ConfigSection::Memory,
-                ),
-                f(
-                    "memory.experience_inject",
-                    "经验注入条数",
-                    "system prompt 里最多列几条召回经验。",
-                    FieldKind::Int { min: 0, max: 30, step: 1 },
-                    ConfigSection::Memory,
-                ),
-                f(
-                    "memory.experience_token_budget",
-                    "经验注入 token 预算",
-                    "召回条目逐条累加，超出预算即停，防止经验把窗口吃满。",
-                    FieldKind::Int { min: 200, max: 8000, step: 100 },
-                    ConfigSection::Memory,
-                ),
-            ],
-        },
-        Card {
-            id: "net",
-            page: ConfigPage::Capability,
-            title: "网络与请求",
-            desc: "全局出网策略。插件与内置 HTTP 工具共用这套参数。",
-            fields: vec![
-                f(
-                    "net.concurrency",
-                    "全局并发上限",
-                    "跨工具的并发请求数上限（1~64）。太高会被目标限流。",
-                    FieldKind::Int { min: 1, max: 64, step: 1 },
-                    ConfigSection::Net,
-                ),
-                f(
-                    "net.timeout_secs",
-                    "请求超时（秒）",
-                    "单请求总超时（1~600）。",
-                    FieldKind::Int { min: 1, max: 600, step: 5 },
-                    ConfigSection::Net,
-                ),
-                f(
-                    "net.connect_timeout_secs",
-                    "连接超时（秒）",
-                    "TCP/TLS 建连超时（1~120），应小于总超时。",
-                    FieldKind::Int { min: 1, max: 120, step: 1 },
-                    ConfigSection::Net,
-                ),
-                f(
-                    "net.retries",
-                    "失败重试次数",
-                    "仅对幂等请求重试（0~10）。写操作不应重试。",
-                    FieldKind::Int { min: 0, max: 10, step: 1 },
-                    ConfigSection::Net,
-                ),
-                f(
-                    "net.user_agent",
-                    "User-Agent",
-                    "空 = 内置默认（便于在目标侧识别自身流量）。",
-                    FieldKind::Text,
-                    ConfigSection::Net,
-                ),
-                f(
-                    "net.proxy",
-                    "代理",
-                    "http://host:port 或 socks5://host:port；空 = 直连。",
-                    FieldKind::Text,
-                    ConfigSection::Net,
-                ),
-                f(
-                    "net.per_host_qps",
-                    "单域 QPS 上限",
-                    "同一域名每秒请求上限，0 = 不限。用于礼貌抓取。",
-                    FieldKind::Int { min: 0, max: 100, step: 1 },
-                    ConfigSection::Net,
-                ),
-            ],
-        },
-        Card {
             id: "sandbox",
             page: ConfigPage::Security,
             title: "沙箱与审批",
@@ -539,29 +368,8 @@ pub fn cards() -> Vec<Card> {
                 f(
                     "sandbox.restricted_token",
                     "受限令牌执行",
-                    "os.exec / sandbox.python 用 Windows 受限令牌运行（降权、去特权）。",
+                    "开启后子进程以 Windows 受限令牌运行（去管理员组、去特权）。关掉等于让命令以当前用户全权限跑。",
                     FieldKind::Bool,
-                    ConfigSection::Sandbox,
-                ),
-                f(
-                    "sandbox.app_container",
-                    "AppContainer 隔离",
-                    "额外套一层 AppContainer（Win8+）。失败会自动回落受限令牌。",
-                    FieldKind::Bool,
-                    ConfigSection::Sandbox,
-                ),
-                f(
-                    "sandbox.python_path",
-                    "Python 解释器路径",
-                    "留空自动探测（程序子目录 python/python.exe）。填绝对路径可指定解释器；改完需重启生效。",
-                    FieldKind::Path { dir: false },
-                    ConfigSection::Sandbox,
-                ),
-                f(
-                    "sandbox.pip_path",
-                    "pip 路径",
-                    "留空自动探测（程序子目录 python/python.exe）——用其同目录的 pip（python -m pip）。填绝对路径可指定 pip 可执行文件；改完需重启生效。",
-                    FieldKind::Path { dir: false },
                     ConfigSection::Sandbox,
                 ),
                 f(
@@ -599,50 +407,6 @@ pub fn cards() -> Vec<Card> {
                     "一行一个。「除这些之外」——命中即拒，优先于授权目标。",
                     FieldKind::List,
                     ConfigSection::Scope,
-                ),
-            ],
-        },
-        Card {
-            id: "plugins",
-            page: ConfigPage::Security,
-            title: "插件运行时",
-            desc: "原子工具插件（C ABI dll）的加载与调度。关闭后可快速判断问题是否由插件引起。",
-            fields: vec![
-                f(
-                    "plugins.enabled",
-                    "启用插件",
-                    "关闭后只保留内置工具。",
-                    FieldKind::Bool,
-                    ConfigSection::Plugin,
-                ),
-                f(
-                    "plugins.dir",
-                    "插件目录",
-                    "空 = 自动探测（exe 同级 plugins/，开发态向上找项目根）。",
-                    FieldKind::Path { dir: true },
-                    ConfigSection::Plugin,
-                ),
-                f(
-                    "plugins.timeout_ms",
-                    "单次调用超时（毫秒）",
-                    "兜底超时；插件内部应有更短的超时。",
-                    FieldKind::Int { min: 1000, max: 600_000, step: 1000 },
-                    ConfigSection::Plugin,
-                ),
-                f(
-                    "plugins.max_cached",
-                    "实例缓存上限",
-                    "一次装配最多保留多少个插件实例（LRU）。",
-                    FieldKind::Int { min: 1, max: 128, step: 1 },
-                    ConfigSection::Plugin,
-                ),
-                f(
-                    "plugins.auto_probe",
-                    "自动收编裸 dll",
-                    "启动时把 plugins/ 根目录下的 dll 读清单、建档并移入「未分配」组。\
-                     关掉后程序不再改插件目录（只读扫描照旧）。",
-                    FieldKind::Bool,
-                    ConfigSection::Plugin,
                 ),
             ],
         },
@@ -728,29 +492,15 @@ pub fn cards() -> Vec<Card> {
                 f(
                     "logging.level",
                     "日志级别",
-                    "debug/trace 会产生大量输出，排查完记得调回 info。",
+                    "error / warn / info / debug / trace。debug 与 trace 会显著增大量，排查完记得调回。",
                     FieldKind::Enum { options: &["error", "warn", "info", "debug", "trace"] },
                     ConfigSection::Logging,
                 ),
                 f(
-                    "logging.dir",
-                    "日志目录",
-                    "空 = <数据目录>/logs。按天滚动。",
-                    FieldKind::Path { dir: true },
-                    ConfigSection::Logging,
-                ),
-                f(
                     "logging.keep_days",
-                    "日志保留天数",
-                    "超过天数的日志文件在启动时清理（1~365）。",
+                    "保留天数",
+                    "按天滚动，超过天数的日志文件在启动时清理（1~365）。",
                     FieldKind::Int { min: 1, max: 365, step: 1 },
-                    ConfigSection::Logging,
-                ),
-                f(
-                    "logging.max_mb",
-                    "单文件上限（MB）",
-                    "单个日志文件超过该大小即滚动。",
-                    FieldKind::Int { min: 1, max: 500, step: 1 },
                     ConfigSection::Logging,
                 ),
                 f(
@@ -761,22 +511,6 @@ pub fn cards() -> Vec<Card> {
                     ConfigSection::Run,
                 ),
             ],
-        },
-        Card {
-            id: "engine",
-            page: ConfigPage::Capability,
-            title: "引擎后端",
-            desc: "决定会话跑在哪条链路上：legacy 是旧内核（插件树 + ChatSession），\
-                   minimal 是新内核（wasm 组件 + Agent）。两个后端并存是为了同一批任务\
-                   跑两遍做比对，比对通过后才会把默认值改成 minimal。",
-            fields: vec![f(
-                "engine.backend",
-                "会话后端",
-                "改完必须重启程序。minimal 尚未做完整比对：工作区 / 树 / 插件 / 注册表页\
-                 在该后端下不可用，会明确提示切回 legacy。",
-                FieldKind::Enum { options: &crate::config::ENGINE_BACKENDS },
-                ConfigSection::Engine,
-            )],
         },
         Card {
             id: "domain",
@@ -931,16 +665,6 @@ impl AppConfig {
             "app.theme" => self.app.theme.clone(),
             "app.font_size" => self.app.font_size.to_string(),
             "app.remember_window" => self.app.remember_window.to_string(),
-            "context.system" => fmt_f32(self.context.system),
-            "context.knowledge" => fmt_f32(self.context.knowledge),
-            "context.experience" => fmt_f32(self.context.experience),
-            "context.tools" => fmt_f32(self.context.tools),
-            "context.dialog" => fmt_f32(self.context.dialog),
-            "context.compact_threshold" => fmt_f64(self.context.compact_threshold),
-            "context.keep_recent_turns" => self.context.keep_recent_turns.to_string(),
-            "context.history_cap" => self.context.history_cap.to_string(),
-            "context.summarize_history" => self.context.summarize_history.to_string(),
-            "context.extract_every" => self.context.extract_every.to_string(),
             "agent.max_tool_rounds" => self.agent.max_tool_rounds.to_string(),
             "agent.plan_mode" => self.agent.plan_mode.clone(),
             "agent.reflect" => self.agent.reflect.to_string(),
@@ -949,32 +673,13 @@ impl AppConfig {
             "agent.subagent_max_rounds" => self.agent.subagent_max_rounds.to_string(),
             "agent.parallel_pool" => self.agent.parallel_pool.to_string(),
             "agent.dup_guard" => self.agent.dup_guard.to_string(),
-            "memory.inject_curated" => self.memory.inject_curated.to_string(),
-            "memory.curated_chars" => self.memory.curated_chars.to_string(),
-            "memory.experience_inject" => self.memory.experience_inject.to_string(),
-            "memory.experience_token_budget" => self.memory.experience_token_budget.to_string(),
-            "net.concurrency" => self.net.concurrency.to_string(),
-            "net.timeout_secs" => self.net.timeout_secs.to_string(),
-            "net.connect_timeout_secs" => self.net.connect_timeout_secs.to_string(),
-            "net.retries" => self.net.retries.to_string(),
-            "net.user_agent" => self.net.user_agent.clone(),
-            "net.proxy" => self.net.proxy.clone().unwrap_or_default(),
-            "net.per_host_qps" => self.net.per_host_qps.to_string(),
-            "sandbox.restricted_token" => self.sandbox.restricted_token.to_string(),
-            "sandbox.app_container" => self.sandbox.app_container.to_string(),
-            "sandbox.python_path" => self.sandbox.python_path.clone().unwrap_or_default(),
-            "sandbox.pip_path" => self.sandbox.pip_path.clone().unwrap_or_default(),
             "run.auto_approve" => self.run.auto_approve.to_string(),
             "run.approval_timeout_secs" => {
                 self.run.approval_timeout_secs.map(|v| v.to_string()).unwrap_or_default()
             }
             "scope.authorized" => self.scope.authorized.join("\n"),
             "scope.denylist" => self.scope.denylist.join("\n"),
-            "plugins.enabled" => self.plugins.enabled.to_string(),
-            "plugins.dir" => self.plugins.dir.clone().unwrap_or_default(),
-            "plugins.timeout_ms" => self.plugins.timeout_ms.to_string(),
-            "plugins.max_cached" => self.plugins.max_cached.to_string(),
-            "plugins.auto_probe" => self.plugins.auto_probe.to_string(),
+            "sandbox.restricted_token" => self.sandbox.restricted_token.to_string(),
             "components.enabled" => self.components.enabled.to_string(),
             "components.dir" => self.components.dir.clone().unwrap_or_default(),
             "components.kv_dir" => self.components.kv_dir.clone().unwrap_or_default(),
@@ -985,14 +690,11 @@ impl AppConfig {
             "components.invoke_allow" => self.components.invoke_allow.join("\n"),
             "components.disabled_groups" => self.components.disabled_groups.join("\n"),
             "logging.level" => self.logging.level.clone(),
-            "logging.dir" => self.logging.dir.clone().unwrap_or_default(),
             "logging.keep_days" => self.logging.keep_days.to_string(),
-            "logging.max_mb" => self.logging.max_mb.to_string(),
             "run.data_dir" => self.run.data_dir.clone().unwrap_or_default(),
             "domain.active" => self.domain.active.clone(),
             "domain.keep_session" => self.domain.keep_session.to_string(),
             "domain.dir" => self.domain.dir.clone().unwrap_or_default(),
-            "engine.backend" => self.engine.backend.clone(),
             other => return Err(format!("未知配置项：{other}")),
         };
         Ok(v)
@@ -1078,18 +780,6 @@ impl AppConfig {
             "app.theme" => self.app.theme = v.to_string(),
             "app.font_size" => self.app.font_size = uint(v)? as u32,
             "app.remember_window" => self.app.remember_window = parse_bool(v)?,
-            "context.system" => self.context.system = v.parse().map_err(|_| "需要小数")?,
-            "context.knowledge" => self.context.knowledge = v.parse().map_err(|_| "需要小数")?,
-            "context.experience" => self.context.experience = v.parse().map_err(|_| "需要小数")?,
-            "context.tools" => self.context.tools = v.parse().map_err(|_| "需要小数")?,
-            "context.dialog" => self.context.dialog = v.parse().map_err(|_| "需要小数")?,
-            "context.compact_threshold" => {
-                self.context.compact_threshold = v.parse().map_err(|_| "需要小数")?
-            }
-            "context.keep_recent_turns" => self.context.keep_recent_turns = usize_(v)?,
-            "context.history_cap" => self.context.history_cap = usize_(v)?,
-            "context.summarize_history" => self.context.summarize_history = parse_bool(v)?,
-            "context.extract_every" => self.context.extract_every = usize_(v)?,
             "agent.max_tool_rounds" => self.agent.max_tool_rounds = usize_(v)?,
             "agent.plan_mode" => self.agent.plan_mode = v.to_string(),
             "agent.reflect" => self.agent.reflect = parse_bool(v)?,
@@ -1098,32 +788,11 @@ impl AppConfig {
             "agent.subagent_max_rounds" => self.agent.subagent_max_rounds = usize_(v)?,
             "agent.parallel_pool" => self.agent.parallel_pool = usize_(v)?,
             "agent.dup_guard" => self.agent.dup_guard = parse_bool(v)?,
-            "memory.inject_curated" => self.memory.inject_curated = parse_bool(v)?,
-            "memory.curated_chars" => self.memory.curated_chars = usize_(v)?,
-            "memory.experience_inject" => self.memory.experience_inject = usize_(v)?,
-            "memory.experience_token_budget" => {
-                self.memory.experience_token_budget = usize_(v)?
-            }
-            "net.concurrency" => self.net.concurrency = usize_(v)?,
-            "net.timeout_secs" => self.net.timeout_secs = uint(v)?,
-            "net.connect_timeout_secs" => self.net.connect_timeout_secs = uint(v)?,
-            "net.retries" => self.net.retries = uint(v)? as u32,
-            "net.user_agent" => self.net.user_agent = v.to_string(),
-            "net.proxy" => self.net.proxy = opt_text(v),
-            "net.per_host_qps" => self.net.per_host_qps = uint(v)? as u32,
             "sandbox.restricted_token" => self.sandbox.restricted_token = parse_bool(v)?,
-            "sandbox.app_container" => self.sandbox.app_container = parse_bool(v)?,
-            "sandbox.python_path" => self.sandbox.python_path = opt_text(v),
-            "sandbox.pip_path" => self.sandbox.pip_path = opt_text(v),
             "run.auto_approve" => self.run.auto_approve = parse_bool(v)?,
             "run.approval_timeout_secs" => self.run.approval_timeout_secs = Some(uint(v)?),
             "scope.authorized" => self.scope.authorized = parse_list(v),
             "scope.denylist" => self.scope.denylist = parse_list(v),
-            "plugins.enabled" => self.plugins.enabled = parse_bool(v)?,
-            "plugins.dir" => self.plugins.dir = opt_text(v),
-            "plugins.timeout_ms" => self.plugins.timeout_ms = uint(v)?,
-            "plugins.max_cached" => self.plugins.max_cached = usize_(v)?,
-            "plugins.auto_probe" => self.plugins.auto_probe = parse_bool(v)?,
             "components.enabled" => self.components.enabled = parse_bool(v)?,
             "components.dir" => self.components.dir = opt_text(v),
             "components.kv_dir" => self.components.kv_dir = opt_text(v),
@@ -1138,28 +807,11 @@ impl AppConfig {
             "components.invoke_allow" => self.components.invoke_allow = parse_list(v),
             "components.disabled_groups" => self.components.disabled_groups = parse_list(v),
             "logging.level" => self.logging.level = v.to_string(),
-            "logging.dir" => self.logging.dir = opt_text(v),
             "logging.keep_days" => self.logging.keep_days = uint(v)? as u32,
-            "logging.max_mb" => self.logging.max_mb = uint(v)? as u32,
             "run.data_dir" => self.run.data_dir = opt_text(v),
             "domain.active" => self.domain.active = v.to_string(),
             "domain.keep_session" => self.domain.keep_session = parse_bool(v)?,
             "domain.dir" => self.domain.dir = opt_text(v),
-            // 后端名只认白名单：写错就当场拒，别留到 validate 才发现
-            //（用户在 UI 里改的，错误要立刻显示在卡片下方，而不是"保存后才知道"）。
-            "engine.backend" => {
-                if !crate::config::ENGINE_BACKENDS
-                    .iter()
-                    .any(|b| b.eq_ignore_ascii_case(v))
-                {
-                    return Err(format!(
-                        "后端只能是 {}（收到 {v:?}）",
-                        crate::config::ENGINE_BACKENDS.join(" 或 ")
-                    ));
-                }
-                // 统一存小写：避免 `Minimal` 存进 toml 后与 has/is_minimal 判断不一致。
-                self.engine.backend = v.to_ascii_lowercase();
-            }
             other => return Err(format!("未知配置项：{other}")),
         }
         Ok(())
@@ -1180,10 +832,7 @@ impl AppConfig {
 }
 
 fn fmt_f32(v: f32) -> String {
-    // 0.10 而不是 0.1：五段比例并排展示时对齐才好读
-    format!("{v:.2}")
-}
-fn fmt_f64(v: f64) -> String {
+    // 0.10 而不是 0.1：比例类字段并排展示时对齐才好读
     format!("{v:.2}")
 }
 
@@ -1229,34 +878,21 @@ mod tests {
     }
 
     #[test]
-    fn sandbox_path_fields_none_roundtrip_as_empty_string() {
+    fn sandbox_has_only_the_field_that_actually_does_something() {
+        // R19 删掉了 app_container / python_path / pip_path：它们是旧工具层
+        // （sandbox.python / sandbox.pip）的产物，工具没了就没人读。留下会让
+        // 用户以为"填了 python 路径就能用"，实际是空转。
         let mut cfg = AppConfig::default();
-        assert!(cfg.sandbox.python_path.is_none());
-        assert!(cfg.sandbox.pip_path.is_none());
-        assert_eq!(cfg.get_field("sandbox.python_path").unwrap(), "");
-        assert_eq!(cfg.get_field("sandbox.pip_path").unwrap(), "");
+        assert_eq!(cfg.get_field("sandbox.restricted_token").unwrap(), "false");
+        cfg.set_field("sandbox.restricted_token", "true").unwrap();
+        assert!(cfg.sandbox.restricted_token);
+        assert_eq!(cfg.get_field("sandbox.restricted_token").unwrap(), "true");
 
-        // 卡片登记为文件选择器（非目录），归属沙箱分区
-        for key in ["sandbox.python_path", "sandbox.pip_path"] {
-            let f = field(key).unwrap_or_else(|| panic!("{key} 未登记卡片"));
-            assert_eq!(f.kind, FieldKind::Path { dir: false });
-            assert_eq!(f.section, ConfigSection::Sandbox);
+        // 删掉的字段再写必须报"未知配置项"，而不是静默吃掉
+        for gone in ["sandbox.python_path", "sandbox.pip_path", "sandbox.app_container"] {
+            assert!(cfg.set_field(gone, "x").is_err(), "{gone} 应已不存在");
+            assert!(cfg.get_field(gone).is_err(), "{gone} 应已不存在");
         }
-
-        cfg.set_field("sandbox.python_path", "C:/tools/python.exe").unwrap();
-        cfg.set_field("sandbox.pip_path", "C:/tools/Scripts/pip.exe").unwrap();
-        assert_eq!(cfg.sandbox.python_path.as_deref(), Some("C:/tools/python.exe"));
-        assert_eq!(cfg.sandbox.pip_path.as_deref(), Some("C:/tools/Scripts/pip.exe"));
-        assert_eq!(cfg.get_field("sandbox.python_path").unwrap(), "C:/tools/python.exe");
-        assert_eq!(cfg.get_field("sandbox.pip_path").unwrap(), "C:/tools/Scripts/pip.exe");
-
-        // 清空（含空白）回到 None，回填给 UI 的是空串
-        cfg.set_field("sandbox.python_path", "").unwrap();
-        cfg.set_field("sandbox.pip_path", "   ").unwrap();
-        assert!(cfg.sandbox.python_path.is_none());
-        assert!(cfg.sandbox.pip_path.is_none());
-        assert_eq!(cfg.get_field("sandbox.python_path").unwrap(), "");
-        assert_eq!(cfg.get_field("sandbox.pip_path").unwrap(), "");
     }
 
     #[test]
@@ -1277,25 +913,12 @@ mod tests {
         // 用「合法样例」写满全部字段后，配置必须仍是合法的 ——
         // 否则 UI 上随便调一项就存不下去。
         //
-        // 唯一例外是 `[context]` 的五段比例：它们是一组**耦合约束**（和≈1、dialog≥0.4），
-        // 单独把某一项调到下限必然破坏整体，这不是 bug 而是校验该做的事。
-        // 因此这里跳过这五项，改由 `validate` 的专项测试覆盖。
-        const COUPLED: &[&str] = &[
-            "context.system",
-            "context.knowledge",
-            "context.experience",
-            "context.tools",
-            "context.dialog",
-        ];
         // 必填文本项不能清空，否则档案校验不过（这不是耦合约束，是必填项）
         const REQUIRED_TEXT: &[&str] = &["llm.base_url", "llm.model"];
         let mut cfg = AppConfig::default();
         // 先有一个真档案：模型类字段都落在激活档案上
         cfg.add_llm_preset("openai").unwrap();
         for f in fields() {
-            if COUPLED.contains(&f.key) {
-                continue;
-            }
             let sample = match &f.kind {
                 FieldKind::Action { .. } => continue,
                 FieldKind::Pick { .. } => continue,
@@ -1324,34 +947,28 @@ mod tests {
         let cfg = AppConfig::default();
         let s = cfg.restart_sections_for(&["app.font_size".to_string()]);
         assert_eq!(s, vec![ConfigSection::App]);
-        let s = cfg.restart_sections_for(&["context.compact_threshold".to_string()]);
-        assert!(s.is_empty(), "压缩阈值应热更新");
-        assert_eq!(field("context.compact_threshold").unwrap().section, ConfigSection::Context);
+        let s = cfg.restart_sections_for(&["llm.model".to_string()]);
+        assert!(s.is_empty(), "模型是热更新");
+        assert_eq!(field("llm.model").unwrap().section, ConfigSection::Llm);
     }
 
     #[test]
     fn schema_covers_every_section_except_tree() {
-        // 防止「新增了配置分区却忘了登记卡片」
+        // 防止「新增了配置分区却忘了登记卡片」。
+        // 数据源是 `ConfigSection::ALL`：分区一旦加进来就必须有卡片项，
+        // 反过来卡片项的分区也必须是 ALL 里的（两条断言合起来才是双向闭合）。
         let mut seen: Vec<ConfigSection> = fields().iter().map(|f| f.section).collect();
         seen.sort_by_key(|s| s.as_str());
         seen.dedup();
-        for need in [
-            ConfigSection::App,
-            ConfigSection::Theme,
-            ConfigSection::Llm,
-            ConfigSection::Context,
-            ConfigSection::Agent,
-            ConfigSection::Memory,
-            ConfigSection::Net,
-            ConfigSection::Sandbox,
-            ConfigSection::Plugin,
-            ConfigSection::Components,
-            ConfigSection::Run,
-            ConfigSection::Scope,
-            ConfigSection::Logging,
-            ConfigSection::Domain,
-        ] {
+        for need in ConfigSection::ALL {
             assert!(seen.contains(&need), "配置分区 {} 没有任何卡片项", need.as_str());
+        }
+        for s in &seen {
+            assert!(
+                ConfigSection::ALL.contains(s),
+                "卡片登记了不存在于 ConfigSection::ALL 的分区 {}",
+                s.as_str()
+            );
         }
     }
 

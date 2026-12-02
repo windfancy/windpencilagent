@@ -3,8 +3,9 @@
 //! 设计原则（G-1/G-2）：
 //! - 全部字段可缺省，缺省即合法（不带配置文件也能跑）；
 //! - **不含任何业务字段**：领域策略/规则/知识都在树（`trees/`）里；
-//! - 分五个配置域：运行 / 模型 / 空间（`workspaces.toml`）/ 树包（`trees/registry.toml`）/ 外观；
-//!   本文件承载「运行 + 模型 + 外观 + 记忆 + 树清单指针」，空间与树包各有独立文件；
+//! - 只留**真有代码读**的段：每个字段都能指出它在哪一行生效。R19 删掉了
+//!   `[engine]` / `[plugins]` / `[context]` / `[memory]` / `[net]` 五段——
+//!   旧链路删除后它们已无消费者，留着只是在骗用户"我调了这个参数"；
 //! - 界面是主入口，`config.toml` 是高级双通道（UI 保存前跑同一套 [`AppConfig::validate`]）。
 
 use std::path::{Path, PathBuf};
@@ -29,9 +30,6 @@ fn default_window_w() -> f32 {
 fn default_window_h() -> f32 {
     780.0
 }
-fn default_curated_chars() -> usize {
-    800
-}
 
 /// 顶层配置。
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -43,60 +41,25 @@ pub struct AppConfig {
     pub sandbox: SandboxSection,
     /// 外观与窗口（UI 主入口，无需手写配置）。
     pub app: AppSection,
-    /// 记忆注入策略（L2 空间记忆 / L3 经验库）。
-    pub memory: MemorySection,
-    /// 上下文五段预算 + 压缩策略（M3）。
-    pub context: ContextSection,
     /// 智能体循环（轮数 / 计划 / 反思 / 子代理 / 并发池）。
     pub agent: AgentSection,
     /// 领域（默认领域目录与激活项）。
     pub domain: DomainSection,
-    /// 网络与请求（并发 / 超时 / 重试 / UA / 代理）。
-    pub net: NetSection,
     /// 日志与数据落点。
     pub logging: LoggingSection,
-    /// 原子插件（`plugins/` 目录）。
-    pub plugins: PluginsSection,
     /// WASM 组件（`components/` 目录）：能力、出站白名单与 kv 落点。
     pub components: ComponentsSection,
-    /// 引擎后端选择（旧内核 / 新内核）。P4-2c 的切换开关。
-    pub engine: EngineSection,
 }
 
-/// 引擎后端：哪一条会话链路在跑。
-///
-/// 两个后端并存是 P4-2c 的**手段**，不是终态：`legacy` 是旧内核
-/// （`agent-core::ChatSession` + 插件树），`minimal` 是新内核
-/// （`wpa-core::Agent` + wasm 组件）。比对通过后默认值改 `minimal`，
-/// 再整块删掉 `legacy`。
-///
-/// 为什么做成运行期配置而不是编译期特性：切换要能在**同一台机器上 A/B**——
-/// 拿同一批任务跑两遍，比对工具调用序列、最终答复、token 用量。
-/// 编译期特性做不到"装一次、切着比"。
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(default)]
-pub struct EngineSection {
-    /// `legacy`（默认）| `minimal`。非法值由 `validate` 拦下。
-    pub backend: String,
-}
-
-impl Default for EngineSection {
-    fn default() -> Self {
-        // 默认必须仍是 legacy：新后端尚未做过"同一批任务两遍比对"，
-        // 把它设成默认等于让用户替我们做灰测。
-        Self { backend: "legacy".into() }
-    }
-}
-
-/// 合法后端名。校验与 UI 下拉共用这一份，避免"校验放行、下拉没有"的分裂。
-pub const ENGINE_BACKENDS: [&str; 2] = ["legacy", "minimal"];
-
-impl EngineSection {
-    /// 是否走新内核。大小写与空白都容忍：用户手写 `Minimal ` 不该被判成 legacy。
-    pub fn is_minimal(&self) -> bool {
-        self.backend.trim().eq_ignore_ascii_case("minimal")
-    }
-}
+// R19 起不再有"选哪个引擎"这回事：旧链路（插件树 + ChatSession）整体删除，
+// 只剩 `wpa-core::Agent` 一条。`[engine].backend` 保留过一段时间只为兼容老配置，
+// 但它已经没有任何分支作用——留着等于给用户一个假旋钮，配着 `legacy` 却跑新内核。
+// 因此整段删除；老 config.toml 里残留的 `[engine]` 段会被 serde 忽略（不报错）。
+//
+// 同理删掉的还有 `[plugins]`（DLL 插件树已删，五个字段无人读）、`[context]`
+// （五段预算随旧内核 `context.rs` 一起没了，新内核只有 `context_budget` 一个字符
+// 上限）、`[memory]`（注入策略已迁进组件与提示词装配）、`[net]`（工具层 HTTP
+// 全随旧工具删除）。这些段留在随包配置里，会让"我调了这个参数"变成一句空话。
 
 /// WASM 组件运行时配置。
 ///
@@ -248,98 +211,19 @@ impl Default for DomainSection {
     }
 }
 
-/// 网络与请求。
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(default)]
-pub struct NetSection {
-    /// 全局并发上限（跨工具）。
-    pub concurrency: usize,
-    /// 单请求超时（秒）。
-    pub timeout_secs: u64,
-    /// 连接超时（秒）。
-    pub connect_timeout_secs: u64,
-    /// 失败重试次数（幂等请求）。
-    pub retries: u32,
-    /// 全局 User-Agent；空 = 内置默认（便于识别自身流量）。
-    pub user_agent: String,
-    /// 代理：`http://host:port` / `socks5://host:port`；空 = 直连。
-    pub proxy: Option<String>,
-    /// 单域名每秒请求上限（0 = 不限）。
-    pub per_host_qps: u32,
-}
-
-impl Default for NetSection {
-    fn default() -> Self {
-        Self {
-            concurrency: 4,
-            timeout_secs: 30,
-            connect_timeout_secs: 10,
-            retries: 1,
-            user_agent: String::new(),
-            proxy: None,
-            per_host_qps: 0,
-        }
-    }
-}
-
-impl NetSection {
-    pub fn effective_user_agent(&self) -> String {
-        if self.user_agent.trim().is_empty() {
-            format!("windpencilagent/{}", env!("CARGO_PKG_VERSION"))
-        } else {
-            self.user_agent.trim().to_string()
-        }
-    }
-}
-
 /// 日志与数据落点。
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct LoggingSection {
     /// `error` / `warn` / `info` / `debug` / `trace`。
     pub level: String,
-    /// 日志目录；空 = `<data>/logs`。
-    pub dir: Option<String>,
     /// 保留天数（按天滚动）。
     pub keep_days: u32,
-    /// 单文件上限（MB），超过即滚动。
-    pub max_mb: u32,
 }
 
 impl Default for LoggingSection {
     fn default() -> Self {
-        Self { level: "info".into(), dir: None, keep_days: 7, max_mb: 20 }
-    }
-}
-
-/// 插件体系配置。
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(default)]
-pub struct PluginsSection {
-    /// 插件根目录；空 = 自动探测（exe 同级 `plugins/`，开发态向上找项目根）。
-    pub dir: Option<String>,
-    /// 是否在装配时加载插件（关掉可快速判断"问题是不是插件引起的"）。
-    pub enabled: bool,
-    /// 单个插件调用的兜底超时（毫秒）；插件内部应有更短的超时。
-    pub timeout_ms: u64,
-    /// 一次装载最多加载多少个实例（LRU 上限）。
-    pub max_cached: usize,
-    /// 启动时自动收编 `plugins/` 根目录下的裸 dll（读到内嵌清单 → 建档 → 移入未分配）。
-    ///
-    /// 关掉后宿主完全不碰插件目录内容（只读扫描照旧）：适合"目录由外部脚本管理、
-    /// 不许程序改文件"的场景。默认开——这是零手写发现链路的入口。
-    pub auto_probe: bool,
-}
-
-impl Default for PluginsSection {
-    fn default() -> Self {
-        Self {
-            dir: None,
-            enabled: true,
-            timeout_ms: 120_000,
-            max_cached: 32,
-            auto_probe: true,
-        }
+        Self { level: "info".into(), keep_days: 7 }
     }
 }
 
@@ -506,65 +390,7 @@ pub struct RunSection {
 pub struct SandboxSection {
     /// true = os.exec / sandbox.python 经受限令牌执行（fail-closed）。
     pub restricted_token: bool,
-    /// 是否尝试 AppContainer 隔离（Win8+；失败回落受限令牌）。
-    pub app_container: bool,
-    /// Python 解释器路径；留空/None = 自动探测（程序子目录 python/python.exe）。
-    /// 装配时写入环境变量 WPA_PYTHON_PATH 供 sandbox.python / sandbox.pip 读取。
-    #[serde(default)]
-    pub python_path: Option<String>,
-    /// pip 可执行文件路径；留空/None = 用 python 同目录的 pip（`python -m pip`）。
-    /// 装配时写入环境变量 WPA_PIP_PATH 供 sandbox.pip 读取。
-    #[serde(default)]
-    pub pip_path: Option<String>,
 }
-
-/// 上下文五段预算（比例；和为 1，写歪了会自动归一化）+ 压缩策略。
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(default)]
-pub struct ContextSection {
-    /// system prompt（角色 + 注入段的合计上限）
-    pub system: f32,
-    /// 知识注入（L4 领域知识摘要）
-    pub knowledge: f32,
-    /// 经验注入（L3）
-    pub experience: f32,
-    /// 工具 schema
-    pub tools: f32,
-    /// 对话 + 观察（必须是大头）
-    pub dialog: f32,
-    /// 自动压缩触发占比（0.5..=0.95，默认 0.8）。
-    pub compact_threshold: f64,
-    /// 压缩时保留的最近原始轮数（1..=12）。
-    pub keep_recent_turns: usize,
-    /// 历史窗口条数（不含 system）。
-    pub history_cap: usize,
-    /// 历史超窗时是否滚动总结（需 LLM 在线）。
-    pub summarize_history: bool,
-    /// 对话摘要间隔（每 N 轮沉淀一次经验；0 = 关闭）。
-    pub extract_every: usize,
-}
-
-impl Default for ContextSection {
-    fn default() -> Self {
-        Self {
-            system: 0.15,
-            knowledge: 0.10,
-            experience: 0.10,
-            tools: 0.10,
-            dialog: 0.55,
-            compact_threshold: 0.8,
-            keep_recent_turns: 4,
-            history_cap: 24,
-            summarize_history: true,
-            extract_every: 5,
-        }
-    }
-}
-
-// `ContextSection → Budget` 的换算随旧内核的 `context.rs` 一起删除（R19）：
-// 新内核用 `AgentConfig::{context_budget, max_tool_output}` 两个硬阈值，
-// 不再按 system/knowledge/experience/tools/dialog 五段分配。
-// 本段字段暂时保留只为兼容既有 config.toml，UI 卡片不再暴露，后续整段删除。
 
 /// 外观与窗口（UI 设置页写入，无需手编）。
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -595,45 +421,15 @@ impl Default for AppSection {
     }
 }
 
-/// 记忆注入策略。
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(default)]
-pub struct MemorySection {
-    /// 是否把空间精炼笔记（MEMORY.md）注入 system prompt
-    pub inject_curated: bool,
-    /// 注入前多少字符（默认 800）
-    #[serde(default = "default_curated_chars")]
-    pub curated_chars: usize,
-    /// 经验召回 token 预算（L3，默认 1500）
-    pub experience_token_budget: usize,
-    /// system prompt 注入的经验条数上限（默认 6）
-    pub experience_inject: usize,
-}
-
-impl Default for MemorySection {
-    fn default() -> Self {
-        Self {
-            inject_curated: true,
-            curated_chars: default_curated_chars(),
-            experience_token_budget: 1500,
-            experience_inject: 6,
-        }
-    }
-}
-
 /// 配置域（G-3）：一次写盘归属于哪个域，决定谁来热更新、是否需要重启。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigSection {
-    /// 外观（字号、窗口尺寸、记忆注入开关等需要重建界面的项）。
+    /// 外观（字号、窗口尺寸等需要重建界面的项）。
     App,
     /// 主题（`Theme.is_dark` 是运行期属性，改完立刻重算调色板 ⇒ 热更新）。
     Theme,
     /// 模型档案与降级链。
     Llm,
-    /// 记忆注入预算。
-    Memory,
-    /// 上下文预算与压缩策略。
-    Context,
     /// 智能体循环（轮数 / 计划 / 反思 / 子代理 / 并发池）。
     Agent,
     /// 运行期（数据目录、审批策略）。
@@ -642,38 +438,27 @@ pub enum ConfigSection {
     Scope,
     /// 沙箱与隔离。
     Sandbox,
-    /// 原子插件运行时（加载/缓存/超时）。
-    Plugin,
     /// WASM 组件（目录 / 能力白名单 / kv 落点）。
     Components,
-    /// 网络与请求。
-    Net,
     /// 日志与数据落点。
     Logging,
     /// 领域（描述包）选择。
     Domain,
-    /// 引擎后端（旧内核 / 新内核）。
-    Engine,
 }
 
 impl ConfigSection {
     /// 全部配置域（「保存配置」按钮用：全量校验 + 全量写盘）。
-    pub const ALL: [ConfigSection; 15] = [
+    pub const ALL: [ConfigSection; 10] = [
         ConfigSection::App,
         ConfigSection::Theme,
         ConfigSection::Llm,
-        ConfigSection::Memory,
-        ConfigSection::Context,
         ConfigSection::Agent,
         ConfigSection::Run,
         ConfigSection::Scope,
         ConfigSection::Sandbox,
-        ConfigSection::Plugin,
         ConfigSection::Components,
-        ConfigSection::Net,
         ConfigSection::Logging,
         ConfigSection::Domain,
-        ConfigSection::Engine,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -681,37 +466,29 @@ impl ConfigSection {
             ConfigSection::App => "app",
             ConfigSection::Theme => "theme",
             ConfigSection::Llm => "llm",
-            ConfigSection::Memory => "memory",
-            ConfigSection::Context => "context",
             ConfigSection::Agent => "agent",
             ConfigSection::Run => "run",
             ConfigSection::Scope => "scope",
             ConfigSection::Sandbox => "sandbox",
-            ConfigSection::Plugin => "plugins",
             ConfigSection::Components => "components",
-            ConfigSection::Net => "net",
             ConfigSection::Logging => "logging",
             ConfigSection::Domain => "domain",
-            ConfigSection::Engine => "engine",
         }
     }
 
     /// 能否在不重启进程的前提下生效。
     ///
     /// - 主题：`ui/kit/tokens.slint` 的 `is_dark` 是 in-out 属性，改完 palette 立即重算；
-    /// - 模型/记忆/上下文/循环/授权/网络：下一次构建会话就能读到（工具与 HTTP 客户端按新值重建）；
+    /// - 模型/循环/授权：下一次构建会话就能读到；
     /// - 领域：切换领域要换工具面 + 换 prompt，属于装配层的事，只能重新装配（桌面端点「重新装配」）；
-    /// - 字号落在各处硬编码的 px 上，数据目录/沙箱/插件/日志在装配阶段固化，都要重启。
+    /// - 字号落在各处硬编码的 px 上，数据目录/沙箱/组件/日志在装配阶段固化，都要重启。
     pub fn is_hot(self) -> bool {
         matches!(
             self,
             ConfigSection::Theme
                 | ConfigSection::Llm
-                | ConfigSection::Memory
-                | ConfigSection::Context
                 | ConfigSection::Agent
                 | ConfigSection::Scope
-                | ConfigSection::Net
         )
     }
 }
@@ -844,23 +621,6 @@ impl AppConfig {
                 self.app.window_w, self.app.window_h
             ));
         }
-        // 后端名写错必须拦：写 `minmal` 会静默落回 legacy，
-        // 用户以为在测新内核，实际跑的还是旧链路 —— 这种"测了个寂寞"最难发现。
-        let backend = self.engine.backend.trim();
-        if backend.is_empty() {
-            errs.push(format!(
-                "[engine].backend 不能为空（可选：{}）",
-                ENGINE_BACKENDS.join(" / ")
-            ));
-        } else if !ENGINE_BACKENDS
-            .iter()
-            .any(|b| b.eq_ignore_ascii_case(backend))
-        {
-            errs.push(format!(
-                "[engine].backend 只能是 {}（当前 {backend:?}）",
-                ENGINE_BACKENDS.join(" 或 ")
-            ));
-        }
         // 重名档案
         let mut seen: Vec<&str> = Vec::new();
         for p in &self.llm.profiles {
@@ -890,25 +650,6 @@ impl AppConfig {
             if !self.llm.profiles.iter().any(|p| &p.name == active) {
                 errs.push(format!("[llm].active 引用了不存在的档案：{active}"));
             }
-        }
-        // 上下文预算：五项必须为正且和接近 1（归一化只是兜底，不该默默吃掉手误）
-        let ctx = [self.context.system, self.context.knowledge, self.context.experience, self.context.tools, self.context.dialog];
-        if ctx.iter().any(|v| !v.is_finite() || *v <= 0.0) {
-            errs.push("[context] 五项比例必须为正数".into());
-        } else {
-            let sum: f32 = ctx.iter().sum();
-            if (sum - 1.0).abs() > 0.05 {
-                errs.push(format!("[context] 五项比例之和应约为 1（当前 {sum:.2}）"));
-            }
-            if self.context.dialog < 0.4 {
-                errs.push(format!(
-                    "[context].dialog 不应低于 0.4（当前 {}）：对话与观察被压得太狠会频繁压历史",
-                    self.context.dialog
-                ));
-            }
-        }
-        if self.memory.curated_chars == 0 {
-            errs.push("[memory].curated_chars 不能为 0".into());
         }
         // 智能体循环
         if self.agent.max_tool_rounds > 64 {
@@ -940,58 +681,6 @@ impl AppConfig {
                 "[agent].reflect_min_failures 需在 1..=10（当前 {}）",
                 self.agent.reflect_min_failures
             ));
-        }
-        // 压缩策略
-        if !(0.5..=0.95).contains(&self.context.compact_threshold) {
-            errs.push(format!(
-                "[context].compact_threshold 需在 0.5..=0.95（当前 {}）",
-                self.context.compact_threshold
-            ));
-        }
-        if !(1..=12).contains(&self.context.keep_recent_turns) {
-            errs.push(format!(
-                "[context].keep_recent_turns 需在 1..=12（当前 {}）",
-                self.context.keep_recent_turns
-            ));
-        }
-        if !(8..=200).contains(&self.context.history_cap) {
-            errs.push(format!(
-                "[context].history_cap 需在 8..=200（当前 {}）",
-                self.context.history_cap
-            ));
-        }
-        if self.context.extract_every > 100 {
-            errs.push(format!(
-                "[context].extract_every 不得超过 100（当前 {}）",
-                self.context.extract_every
-            ));
-        }
-        // 网络
-        if !(1..=64).contains(&self.net.concurrency) {
-            errs.push(format!("[net].concurrency 需在 1..=64（当前 {}）", self.net.concurrency));
-        }
-        if !(1..=600).contains(&self.net.timeout_secs) {
-            errs.push(format!("[net].timeout_secs 需在 1..=600（当前 {}）", self.net.timeout_secs));
-        }
-        if !(1..=120).contains(&self.net.connect_timeout_secs) {
-            errs.push(format!(
-                "[net].connect_timeout_secs 需在 1..=120（当前 {}）",
-                self.net.connect_timeout_secs
-            ));
-        }
-        if self.net.retries > 10 {
-            errs.push(format!("[net].retries 不得超过 10（当前 {}）", self.net.retries));
-        }
-        if let Some(p) = &self.net.proxy {
-            let t = p.trim();
-            if !t.is_empty()
-                && !(t.starts_with("http://")
-                    || t.starts_with("https://")
-                    || t.starts_with("socks5://")
-                    || t.starts_with("socks5h://"))
-            {
-                errs.push("[net].proxy 需以 http:// / https:// / socks5:// 开头".into());
-            }
         }
         // 日志
         if !matches!(
@@ -1089,10 +778,10 @@ impl AppConfig {
     /// 只校验单个字段：复用 [`Self::validate`] 的逐字段规则，再按 key 过滤无关错误。
     ///
     /// SetField 场景里用户一次只改一项；若整表还有别的存量错误（例如手编配置写歪了
-    /// context 比例），不该因此卡住这一次修改。返回空 Vec = 该字段通过。
+    /// 档案引用），不该因此卡住这一次修改。返回空 Vec = 该字段通过。
     ///
     /// 匹配口径：校验错误统一以 `[section]` 或 `[section.field]` 开头，取 key 的前两段
-    /// 比对；段级聚合错误（`[app] 窗口尺寸`、`[context] 五项比例`）单独映射到相关字段。
+    /// 比对；段级聚合错误（`[app] 窗口尺寸`）单独映射到相关字段。
     pub fn validate_field(&self, key: &str) -> Vec<String> {
         let key = key.trim();
         let mut parts = key.split('.');
@@ -1124,10 +813,6 @@ impl AppConfig {
                 }
                 match (section, field) {
                     ("app", "window_w" | "window_h") => e.contains("窗口尺寸"),
-                    (
-                        "context",
-                        "system" | "knowledge" | "experience" | "tools" | "dialog",
-                    ) => e.contains("五项比例"),
                     _ => false,
                 }
             })
@@ -1215,48 +900,13 @@ impl AppConfig {
 
     /// 日志目录（缺省 `<data>/logs`）。
     pub fn logs_dir(&self) -> PathBuf {
-        match &self.logging.dir {
-            Some(d) if !d.trim().is_empty() => PathBuf::from(d),
-            _ => self.data_root().join("logs"),
-        }
-    }
-
-    /// 插件根目录。
-    ///
-    /// 顺序：配置项 → exe 同级 `plugins/` → 向上 1~3 级找 `plugins/`（开发态
-    /// exe 在 `target/<profile>/`，项目根才是真位置）。
-    pub fn plugins_root(&self) -> PathBuf {
-        if let Some(d) = &self.plugins.dir {
-            if !d.trim().is_empty() {
-                return PathBuf::from(d);
-            }
-        }
-        let root = app_root();
-        let direct = root.join("plugins");
-        if direct.is_dir() {
-            return direct;
-        }
-        for up in [2usize, 1, 3] {
-            let mut p = root.clone();
-            for _ in 0..up {
-                match p.parent() {
-                    Some(parent) => p = parent.to_path_buf(),
-                    None => break,
-                }
-            }
-            let cand = p.join("plugins");
-            if cand.is_dir() {
-                return cand;
-            }
-        }
-        direct
+        self.data_root().join("logs")
     }
 
     /// WASM 组件目录。
     ///
     /// 顺序：配置项 → exe 同级 `components/` → 向上 1~3 级（开发态 exe 在
-    /// `target/<profile>/`）。与 `plugins_root` 同一条规则——用户不该为
-    /// "两种插件"记两条路径约定。
+    /// `target/<profile>/`）。
     pub fn components_root(&self) -> PathBuf {
         if let Some(d) = &self.components.dir {
             if !d.trim().is_empty() {
@@ -1364,119 +1014,29 @@ auto_approve = false
 [sandbox]
 # true = os.exec / sandbox.python 经 Windows 受限令牌执行
 restricted_token = false
-app_container = false
-# python_path = "C:/path/to/python.exe"  # 留空 = 自动探测（程序子目录 python/python.exe）
-# pip_path = "C:/path/to/pip.exe"        # 留空 = 用 python 同目录的 pip
-
-[net]
-concurrency = 4
-timeout_secs = 30
-connect_timeout_secs = 10
-retries = 1
-user_agent = ""          # 空 = 内置默认
-# proxy = "http://127.0.0.1:7890"
-per_host_qps = 0         # 0 = 不限
 
 [logging]
 level = "info"
-# dir = "data/logs"
 keep_days = 7
-max_mb = 20
-
-[memory]
-inject_curated = true
-curated_chars = 800
-experience_inject = 6
-experience_token_budget = 1500
-
-[context]
-# 五段预算（和为 1）。裁剪顺序：先裁可重建观察 → 再裁早期对话 → 最后才动 system；
-# Must 约束与基座骨架永不裁。
-system = 0.15
-knowledge = 0.10
-experience = 0.10
-tools = 0.10
-dialog = 0.55
-compact_threshold = 0.8   # 窗口占用超过该比例即压缩
-keep_recent_turns = 4
-history_cap = 24
-summarize_history = true
-extract_every = 5
-
-[plugins]
-enabled = true
-timeout_ms = 120000
-max_cached = 32
-auto_probe = true          # 启动时把 plugins/ 根目录的裸 dll 收编进「未分配」
 
 [components]
 # WASM 组件（外挂能力）：目录里的 .wasm 装进来后，它注册的工具直接出现在模型面前。
 enabled = true
 # dir = "components"       # 空 = exe 同级 components/（开发态向上找项目根）
 # kv_dir = "data/components"  # 空 = <数据目录>/components
-fs_roots = ["data/knowledge", "data/skills"]
-                           # 组件能读写的文件根（相对路径按 exe 同级解析）；
-                           # 「知识库」「技能」两个组件要读这两个目录。
-                           # 留空 = 只跟随会话工作区，知识库/技能会读不到内容
+fs_roots = []              # 额外的组件文件根（相对路径按 exe 同级解析）。
+                           # <数据目录>/{memory,knowledge,skills} 三个组件数据区
+                           # 已由装配层**无条件**授权并自动建出，不必写在这里。
 http_hosts = []            # 出站主机；空 = 全拒（只写主机名，如 api.example.com）
 http_methods = ["GET", "HEAD"]
 exec_programs = []         # 可执行程序绝对路径；空 = 组件不能起进程
 invoke_allow = []          # 组件可回调的核心工具（如 read）；空 = 全拒
 disabled_groups = []       # 关闭的组件组（如 ["file"]）；空 = 全部按清单缺省启用
-
-[engine]
-# 会话链路：legacy = 旧内核（插件树 + ChatSession）；minimal = 新内核（wasm 组件 + Agent）。
-# 改完要重启程序才生效。新内核仍在比对阶段，暂不做默认。
-backend = "legacy"
 "#;
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn engine_backend_defaults_to_legacy() {
-        // 默认值必须是 legacy：新后端还没做过两遍比对，不能替用户做灰测。
-        let cfg = AppConfig::default();
-        assert_eq!(cfg.engine.backend, "legacy");
-        assert!(!cfg.engine.is_minimal());
-        assert!(cfg.validate().is_empty(), "{:?}", cfg.validate());
-    }
-
-    #[test]
-    fn engine_backend_rejects_typos_and_accepts_case() {
-        // 写错必须报错：静默回落 legacy 会让"我在测新内核"变成一句假话。
-        let mut cfg = AppConfig::default();
-        cfg.engine.backend = "minmal".into();
-        let errs = cfg.validate();
-        assert!(
-            errs.iter().any(|e| e.starts_with("[engine].backend")),
-            "{errs:?}"
-        );
-
-        // 大小写/空白是在纸上写配置的常态，不该因此判成非法。
-        cfg.engine.backend = "  Minimal ".into();
-        assert!(cfg.validate().is_empty(), "{:?}", cfg.validate());
-        assert!(cfg.engine.is_minimal());
-
-        // 空值单独报：它和"写错"的修法不一样（空是没填，写错是拼错）。
-        cfg.engine.backend = "   ".into();
-        let errs = cfg.validate();
-        assert!(errs.iter().any(|e| e.contains("不能为空")), "{errs:?}");
-    }
-
-    #[test]
-    fn engine_backend_set_field_normalizes_case() {
-        // UI 下拉存值要落成小写：否则 toml 里出现 `Minimal`，
-        // 与 `is_minimal()` 的大小写比较规则一旦分叉就是隐性 bug。
-        let mut cfg = AppConfig::default();
-        cfg.set_field("engine.backend", "MINIMAL").unwrap();
-        assert_eq!(cfg.engine.backend, "minimal");
-        assert_eq!(cfg.get_field("engine.backend").unwrap(), "minimal");
-
-        // 非法值必须在 set 阶段就拒，不能等保存后 validate。
-        assert!(cfg.set_field("engine.backend", "wasm").is_err());
-    }
 
     #[test]
     fn parse_sample() {
@@ -1650,8 +1210,8 @@ model = "ma"
     fn validate_field_only_reports_the_edited_field() {
         let mut cfg = AppConfig::default();
         assert!(cfg.validate_field("llm.mode").is_empty());
-        assert!(cfg.validate_field("sandbox.python_path").is_empty());
-        assert!(cfg.validate_field("sandbox.pip_path").is_empty());
+        assert!(cfg.validate_field("sandbox.restricted_token").is_empty());
+        assert!(cfg.validate_field("components.http_hosts").is_empty());
 
         // 两个字段同时非法：整表报两条，单字段各只报自己的一条
         cfg.llm.mode = "weird".into();
@@ -1665,8 +1225,8 @@ model = "ma"
         assert!(font_errs[0].contains("font_size"));
         // 同一段内的别的字段、以及无校验规则的新路径字段都不被牵连
         assert!(cfg.validate_field("app.theme").is_empty());
-        assert!(cfg.validate_field("sandbox.python_path").is_empty());
-        assert!(cfg.validate_field("sandbox.pip_path").is_empty());
+        assert!(cfg.validate_field("sandbox.restricted_token").is_empty());
+        assert!(cfg.validate_field("components.invoke_allow").is_empty());
 
         cfg.llm.mode = "agent".into();
         assert!(cfg.validate_field("llm.mode").is_empty());
@@ -1682,12 +1242,12 @@ model = "ma"
         assert!(cfg.validate_field("app.theme").is_empty());
 
         let mut cfg = AppConfig::default();
-        cfg.context.dialog = 0.1; // 破坏五段耦合约束 + dialog 下限
-        let errs = cfg.validate_field("context.dialog");
-        assert_eq!(errs.len(), 2, "{errs:?}");
-        assert!(errs.iter().any(|e| e.contains("五项比例")));
-        assert!(errs.iter().any(|e| e.contains("dialog")));
-        assert!(cfg.validate_field("net.concurrency").is_empty());
+        cfg.scope.denylist = vec!["  ".into()]; // 空行不算写错
+        assert!(cfg.validate_field("scope.authorized").is_empty());
+        cfg.scope.denylist = vec!["不是个地址!!!".into()];
+        let errs = cfg.validate_field("scope.denylist");
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        assert!(errs[0].contains("无法生效"));
     }
 
     #[test]
@@ -1725,9 +1285,9 @@ model = "ma"
         assert_eq!(cs.restart_sections(), vec![ConfigSection::App]);
         assert!(cs.describe().contains("重启"));
 
-        // 重复域去重
-        let cs = cfg.commit(&path, &[ConfigSection::Memory, ConfigSection::Memory]).unwrap();
-        assert_eq!(cs.sections, vec![ConfigSection::Memory]);
+        // 重复域去重（用仍是热更新的 Llm 域，避免与"热/冷"判定混在一起断言）
+        let cs = cfg.commit(&path, &[ConfigSection::Llm, ConfigSection::Llm]).unwrap();
+        assert_eq!(cs.sections, vec![ConfigSection::Llm]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
