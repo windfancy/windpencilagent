@@ -405,6 +405,9 @@ wit_bindgen::generate!({ path: "../../wit", world: "full-plugin" });
 WIT 契约在 [`wit/`](wit) 目录：`worlds.wit` 定权限分层，`ui.wit` 定页面协议，
 `core.wit` 定工具与提示词注入。
 
+完整的开发者指南见 [`docs/plugin-dev.md`](docs/plugin-dev.md)：三类插件如何选型、
+工具型组件的完整骨架、页面与钩子、`domain.toml` 外部工具、打包验收，以及故障对照表。
+
 ---
 
 ## 与 0.1.4 及更早版本的区别
