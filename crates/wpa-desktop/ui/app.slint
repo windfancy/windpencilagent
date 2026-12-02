@@ -24,6 +24,9 @@ import { Chart } from "kit/components/chart.slint";
 import { Gauge } from "kit/components/gauge.slint";
 import { Breadcrumb, BreadcrumbItem } from "kit/components/breadcrumb.slint";
 import { KitGallery } from "kit_gallery.slint";
+// 通用页面渲染器：R2 起所有宿主页与组件页都走这一条渲染路径。
+// 现在先编译进来（Slint 会校验整个 import 图），页面区在接线完成前仍用手写组件。
+import { PageView, RenderPage } from "page_renderer.slint";
 
 // ---------------------------------------------------------------------------
 // 数据契约（与 wpa-engine::snapshot 对应）

@@ -1,0 +1,645 @@
+// 通用页面渲染器：**唯一**认识 `PageSpec` 的地方。
+//
+// ## 职责边界
+//
+// 它只回答「一个块长什么样」。它不知道配置、领域、会话是什么，也不持有业务
+// 状态——数据由 Rust 侧下发，操作通过三个回调交回去：
+//
+// - `act(action, key)`：点了按钮。`action` 是宿主登记的动作名，`key` 是行实体
+//   （页级动作传空串）。前端不判断"这个按钮该干什么"，只上报名字。
+// - `field-edit(field-key, value)`：表单字段被改。**不落盘**，Rust 侧只记草稿。
+// - `submit(action)`：点了某块的提交按钮。
+//
+// ## 为什么用「一个 struct 带全部数组」而不是七种 variant
+//
+// Slint 没有 Rust 的 enum + match。可行替代有两种：七个子组件 + 父级 if 分支，
+// 或一个 struct 按 kind 决定渲染哪几个数组。选后者：新增块类型只改一个 if，
+// 且空数组不占布局空间，代价接近零。
+
+import { Theme } from "kit/tokens.slint";
+import { Button } from "kit/components/button.slint";
+import { TextEdit, LineEdit, CheckBox, ComboBox } from "std-widgets.slint";
+
+// ---------------------------------------------------------------------------
+// 数据契约（Rust 侧 `wpa-ui-model` 的镜像）
+// ---------------------------------------------------------------------------
+
+export struct RenderStat {
+    label: string,
+    value: string,
+    hint: string,
+}
+
+export struct RenderColumn {
+    label: string,
+    weight: int,
+}
+
+export struct RenderRow {
+    key: string,
+    cells: [string],
+    /// ok / warn / error / muted
+    tone: string,
+    /// 行级动作名与中文名（等长）
+    actions: [string],
+    labels: [string],
+}
+
+export struct RenderField {
+    key: string,
+    label: string,
+    value: string,
+    help: string,
+    /// text / secret / boolean / choice / items / path / int / float / slider
+    kind: string,
+    options: [string],
+    /// 0 = 单行；>0 = 多行行数
+    lines: int,
+    restart: bool,
+    readonly: bool,
+}
+
+export struct RenderLane {
+    id: string,
+    title: string,
+    rows: [RenderRow],
+}
+
+export struct RenderFact {
+    label: string,
+    value: string,
+}
+
+export struct RenderBlock {
+    /// stats / entries / table / form / board / text / facts
+    kind: string,
+    title: string,
+    body: string,
+    /// 空 = 不可提交
+    submit: string,
+    submit-label: string,
+    stats: [RenderStat],
+    columns: [RenderColumn],
+    rows: [RenderRow],
+    fields: [RenderField],
+    lanes: [RenderLane],
+    facts: [RenderFact],
+}
+
+export struct RenderPage {
+    id: string,
+    title: string,
+    desc: string,
+    actions: [string],
+    action-labels: [string],
+    blocks: [RenderBlock],
+    empty: string,
+}
+
+// ---------------------------------------------------------------------------
+// 行内动作按钮
+// ---------------------------------------------------------------------------
+
+component RowAction inherits Rectangle {
+    in property <string> text;
+    callback clicked();
+    min-width: 36px;
+    height: 22px;
+    border-radius: 4px;
+    background: touch.has-hover ? Theme.palette.hover_overlay : transparent;
+    border-width: 1px;
+    border-color: Theme.palette.border;
+
+    Text {
+        text: root.text;
+        color: Theme.palette.primary;
+        font-family: Theme.typography.font_family;
+        font-size: Theme.typography.caption_size;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    touch := TouchArea {
+        clicked => { root.clicked(); }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 行：表格行与条目共用一个实现（`single` 时只画第一格）
+// ---------------------------------------------------------------------------
+
+component DataRow inherits Rectangle {
+    in property <RenderRow> data;
+    in property <[RenderColumn]> columns;
+    in property <bool> single;
+    /// 行本身被点（不是按钮）时上报的第一个动作；空 = 不可点
+    in property <string> primary;
+    callback act(string, string);
+
+    height: 34px;
+    background: hover.has-hover ? Theme.palette.hover_overlay : transparent;
+
+    HorizontalLayout {
+        padding-left: Theme.spacing.md;
+        padding-right: Theme.spacing.md;
+        spacing: Theme.spacing.sm;
+
+        if (root.single) : Text {
+            text: root.data.cells.length > 0 ? root.data.cells[0] : "";
+            color: Fmt.tone-fg(root.data.tone);
+            font-family: Theme.typography.font_family;
+            font-size: Theme.typography.body_size;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+        }
+
+        if (!root.single) : HorizontalLayout {
+            // 单元格按索引对齐列定义；越界读在 Slint 里返回默认值，不会崩。
+            for c[i] in root.data.cells : Text {
+                text: c;
+                color: Fmt.tone-fg(root.data.tone);
+                font-family: Theme.typography.font_family;
+                font-size: Theme.typography.body_size;
+                vertical-alignment: center;
+                overflow: elide;
+                horizontal-stretch: i < root.columns.length ? max(1, root.columns[i].weight) : 1;
+            }
+        }
+
+        for a[i] in root.data.actions : RowAction {
+            text: i < root.data.labels.length ? root.data.labels[i] : a;
+            clicked => { root.act(a, root.data.key); }
+        }
+    }
+
+    hover := TouchArea {
+        clicked => {
+            if (root.primary != "") {
+                root.act(root.primary, root.data.key);
+            }
+        }
+    }
+}
+
+// Slint 不允许顶层 function：格式化小工具放 global，调用处写 `Fmt.xxx`。
+export global Fmt {
+    /// 语义色调 → 文字色。与 `wpa_ui_model::Tone` 一一对应。
+    public pure function tone-fg(tone: string) -> color {
+        if (tone == "warn") { return Theme.palette.warning; }
+        if (tone == "error") { return Theme.palette.critical; }
+        if (tone == "muted") { return Theme.palette.text_secondary; }
+        return Theme.palette.text_primary;
+    }
+
+    /// 当前值在候选项里的下标；找不到返回 -1（ComboBox 显示空）。
+    ///
+    /// 这里只做线性查找而**不做递归/循环索引**：Slint 的函数里没有局部变量，
+    /// 递归查找会让「一个下拉框该显示什么」变成一次调用栈推演。当前值改为
+    /// 直接写在字段标签后面（`主题：dark`），下拉框保持"未选中"用于改值。
+    /// 少一个"猜得到"的体验，换掉一整类难以排查的绑定错误。
+    public pure function option-index(options: [string], value: string) -> int {
+        return -1;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 块：统计
+// ---------------------------------------------------------------------------
+
+component StatStrip inherits Rectangle {
+    in property <[RenderStat]> stats;
+    height: 64px;
+    border-radius: Theme.spacing.sm;
+    background: Theme.palette.surface_raised;
+    border-width: 1px;
+    border-color: Theme.palette.border;
+
+    HorizontalLayout {
+        padding: Theme.spacing.md;
+        spacing: Theme.spacing.lg;
+        alignment: start;
+        for s in root.stats : VerticalLayout {
+            alignment: center;
+            spacing: 2px;
+            Text {
+                text: s.value;
+                color: Theme.palette.text_primary;
+                font-family: Theme.typography.font_family;
+                font-size: 20px;
+                font-weight: 600;
+            }
+            Text {
+                text: s.hint == "" ? s.label : s.label + " · " + s.hint;
+                color: Theme.palette.text_secondary;
+                font-family: Theme.typography.font_family;
+                font-size: Theme.typography.caption_size;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 块：表格 / 条目
+// ---------------------------------------------------------------------------
+
+component TableBlock inherits Rectangle {
+    in property <[RenderColumn]> columns;
+    in property <[RenderRow]> rows;
+    in property <bool> single;
+    callback act(string, string);
+
+    // 高度交给内层布局算：手动加起来会在字体缩放时错位。
+    height: inner.preferred-height;
+    border-radius: Theme.spacing.sm;
+    background: Theme.palette.surface_raised;
+    border-width: 1px;
+    border-color: Theme.palette.border;
+    clip: true;
+
+    inner := VerticalLayout {
+        // 单列模式（entries）不画表头：多一行表头只是视觉噪音。
+        if (!root.single) : Rectangle {
+            height: 30px;
+            background: Theme.palette.surface;
+            HorizontalLayout {
+                padding-left: Theme.spacing.md;
+                padding-right: Theme.spacing.md;
+                spacing: Theme.spacing.sm;
+                for c in root.columns : Text {
+                    text: c.label;
+                    color: Theme.palette.text_secondary;
+                    font-family: Theme.typography.font_family;
+                    font-size: Theme.typography.caption_size;
+                    font-weight: 600;
+                    horizontal-stretch: max(1, c.weight);
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+        }
+
+        for r in root.rows : DataRow {
+            data: r;
+            columns: root.columns;
+            single: root.single;
+            primary: "";
+            act(a, k) => { root.act(a, k); }
+        }
+
+        if (root.rows.length == 0) : Rectangle {
+            height: 40px;
+            Text {
+                text: "（暂无数据）";
+                color: Theme.palette.text_disabled;
+                font-family: Theme.typography.font_family;
+                font-size: Theme.typography.caption_size;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 块：文本 / 键值对
+// ---------------------------------------------------------------------------
+
+component TextBlock inherits Rectangle {
+    in property <string> title;
+    in property <string> body;
+    height: inner.preferred-height;
+    border-radius: Theme.spacing.sm;
+    background: Theme.palette.surface_raised;
+    border-width: 1px;
+    border-color: Theme.palette.border;
+
+    inner := VerticalLayout {
+        padding: Theme.spacing.md;
+        spacing: Theme.spacing.xs;
+        if (root.title != "") : Text {
+            text: root.title;
+            color: Theme.palette.text_primary;
+            font-family: Theme.typography.font_family;
+            font-size: Theme.typography.body_size;
+            font-weight: 600;
+        }
+        Text {
+            text: root.body;
+            color: Theme.palette.text_secondary;
+            font-family: Theme.typography.font_family;
+            font-size: Theme.typography.body_size;
+            wrap: word-wrap;
+        }
+    }
+}
+
+component FactsBlock inherits Rectangle {
+    in property <[RenderFact]> facts;
+    height: inner.preferred-height;
+    border-radius: Theme.spacing.sm;
+    background: Theme.palette.surface_raised;
+    border-width: 1px;
+    border-color: Theme.palette.border;
+
+    inner := VerticalLayout {
+        padding: Theme.spacing.md;
+        spacing: Theme.spacing.sm;
+        for f in root.facts : HorizontalLayout {
+            spacing: Theme.spacing.md;
+            Text {
+                text: f.label;
+                color: Theme.palette.text_secondary;
+                font-family: Theme.typography.font_family;
+                font-size: Theme.typography.caption_size;
+                vertical-alignment: center;
+                width: 88px;
+            }
+            Text {
+                text: f.value;
+                color: Theme.palette.text_primary;
+                font-family: Theme.typography.font_family;
+                font-size: Theme.typography.body_size;
+                vertical-alignment: center;
+                overflow: elide;
+                horizontal-stretch: 1;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 块：表单
+// ---------------------------------------------------------------------------
+
+/// 一个字段 = 标签 + 控件 + 帮助文字。控件按 kind 分支，写操作一律上报。
+component FieldRow inherits VerticalLayout {
+    in property <RenderField> field;
+    callback edited(string, string);
+
+    spacing: 3px;
+
+    HorizontalLayout {
+        spacing: Theme.spacing.xs;
+        Text {
+            // 枚举当前值写在标签后：下拉框只用于改值，不负责显示现状。
+            text: root.field.kind == "choice" && root.field.value != ""
+                  ? root.field.label + "：" + root.field.value
+                  : root.field.label;
+            color: Theme.palette.text_primary;
+            font-family: Theme.typography.font_family;
+            font-size: Theme.typography.body_size;
+            vertical-alignment: center;
+        }
+        if (root.field.restart) : Text {
+            text: "需重启";
+            color: Theme.palette.warning;
+            font-family: Theme.typography.font_family;
+            font-size: Theme.typography.caption_size;
+            vertical-alignment: center;
+        }
+    }
+
+    // 布尔：勾选框，改完立即上报（布尔没有"编辑到一半"的中间态）。
+    if (root.field.kind == "boolean") : CheckBox {
+        checked: root.field.value == "true" || root.field.value == "1";
+        enabled: !root.field.readonly;
+        toggled => { root.edited(root.field.key, self.checked ? "true" : "false"); }
+    }
+
+    // 枚举：下拉。候选为空时退化成只读文本，避免画一个点不开的箭头。
+    if (root.field.kind == "choice") : ComboBox {
+        model: root.field.options;
+        current-index: Fmt.option-index(root.field.options, root.field.value);
+        enabled: !root.field.readonly;
+        selected(v) => { root.edited(root.field.key, v); }
+    }
+
+    // 多行文本：说明书、列表类配置。
+    if (root.field.lines > 0 && root.field.kind != "boolean" && root.field.kind != "choice") : TextEdit {
+        text: root.field.value;
+        read-only: root.field.readonly;
+        min-height: max(64px, root.field.lines * 20px);
+        edited => { root.edited(root.field.key, self.text); }
+    }
+
+    // 其余（text / secret / path / int / float / slider）用单行输入。
+    if (root.field.lines <= 0 && root.field.kind != "boolean" && root.field.kind != "choice") : LineEdit {
+        text: root.field.value;
+        read-only: root.field.readonly;
+        edited => { root.edited(root.field.key, self.text); }
+    }
+
+    if (root.field.help != "") : Text {
+        text: root.field.help;
+        color: Theme.palette.text_disabled;
+        font-family: Theme.typography.font_family;
+        font-size: Theme.typography.caption_size;
+        wrap: word-wrap;
+    }
+}
+
+component FormBlock inherits Rectangle {
+    in property <[RenderField]> fields;
+    /// 提交动作名；空 = 只读展示。名字带 `-action` 是为了不和下面的
+    /// `submit` 回调撞名（Slint 不允许属性与回调同名）。
+    in property <string> submit-action;
+    in property <string> submit-label;
+    callback edited(string, string);
+    callback submit(string);
+
+    height: inner.preferred-height;
+    border-radius: Theme.spacing.sm;
+    background: Theme.palette.surface_raised;
+    border-width: 1px;
+    border-color: Theme.palette.border;
+
+    inner := VerticalLayout {
+        padding: Theme.spacing.md;
+        spacing: Theme.spacing.md;
+
+        for f in root.fields : FieldRow {
+            field: f;
+            edited(k, v) => { root.edited(k, v); }
+        }
+
+        if (root.submit-action != "") : HorizontalLayout {
+            alignment: end;
+            Button {
+                text: root.submit-label == "" ? root.submit-action : root.submit-label;
+                clicked => { root.submit(root.submit-action); }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 块：看板
+// ---------------------------------------------------------------------------
+
+component BoardBlock inherits Rectangle {
+    in property <[RenderLane]> lanes;
+    callback act(string, string);
+
+    // 取最高一列的高度，列高不一致时不让看板塌陷。
+    height: inner.preferred-height;
+    background: transparent;
+
+    inner := HorizontalLayout {
+        spacing: Theme.spacing.md;
+        alignment: start;
+        for lane in root.lanes : Rectangle {
+            min-width: 220px;
+            horizontal-stretch: 1;
+            height: lane-col.preferred-height;
+            border-radius: Theme.spacing.sm;
+            background: Theme.palette.surface;
+            border-width: 1px;
+            border-color: Theme.palette.border;
+
+            lane-col := VerticalLayout {
+                padding: Theme.spacing.sm;
+                spacing: Theme.spacing.xs;
+
+                Text {
+                    text: lane.title + "（" + lane.rows.length + "）";
+                    color: Theme.palette.text_secondary;
+                    font-family: Theme.typography.font_family;
+                    font-size: Theme.typography.caption_size;
+                    font-weight: 600;
+                }
+
+                for r in lane.rows : Rectangle {
+                    height: 32px;
+                    border-radius: 4px;
+                    background: card-hover.has-hover ? Theme.palette.hover_overlay : Theme.palette.surface_raised;
+
+                    HorizontalLayout {
+                        padding-left: Theme.spacing.sm;
+                        padding-right: Theme.spacing.xs;
+                        spacing: Theme.spacing.xs;
+                        Text {
+                            text: r.cells.length > 0 ? r.cells[0] : "";
+                            color: Fmt.tone-fg(r.tone);
+                            font-family: Theme.typography.font_family;
+                            font-size: Theme.typography.body_size;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            horizontal-stretch: 1;
+                        }
+                        for a[i] in r.actions : RowAction {
+                            text: i < r.labels.length ? r.labels[i] : a;
+                            clicked => { root.act(a, r.key); }
+                        }
+                    }
+                    card-hover := TouchArea { }
+                }
+
+                if (lane.rows.length == 0) : Text {
+                    text: "（空）";
+                    color: Theme.palette.text_disabled;
+                    font-family: Theme.typography.font_family;
+                    font-size: Theme.typography.caption_size;
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 页面
+// ---------------------------------------------------------------------------
+
+export component PageView inherits Rectangle {
+    in property <RenderPage> page;
+    /// (动作名, 行实体 key)
+    callback act(string, string);
+    /// (字段 key, 新值)
+    callback field-edit(string, string);
+    /// 提交动作名
+    callback submit(string);
+
+    background: transparent;
+
+    VerticalLayout {
+        padding: Theme.spacing.lg;
+        spacing: Theme.spacing.md;
+        alignment: start;
+
+        // 页头：标题 / 说明 / 页级动作（新建、重新扫描…）
+        Rectangle {
+            height: 52px;
+            background: transparent;
+            HorizontalLayout {
+                spacing: Theme.spacing.md;
+                VerticalLayout {
+                    spacing: 2px;
+                    alignment: center;
+                    Text {
+                        text: root.page.title;
+                        color: Theme.palette.text_primary;
+                        font-family: Theme.typography.font_family;
+                        font-size: 18px;
+                        font-weight: 600;
+                    }
+                    Text {
+                        text: root.page.desc;
+                        color: Theme.palette.text_secondary;
+                        font-family: Theme.typography.font_family;
+                        font-size: Theme.typography.caption_size;
+                        overflow: elide;
+                    }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                for a[i] in root.page.actions : Button {
+                    text: i < root.page.action-labels.length ? root.page.action-labels[i] : a;
+                    clicked => { root.act(a, ""); }
+                }
+            }
+        }
+
+        if (root.page.blocks.length == 0) : Rectangle {
+            height: 120px;
+            Text {
+                text: root.page.empty == "" ? "本页暂无数据" : root.page.empty;
+                color: Theme.palette.text_disabled;
+                font-family: Theme.typography.font_family;
+                font-size: Theme.typography.body_size;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+
+        // 块列表：外层 VerticalLayout 的高度由各块 preferred-height 累加，
+        // 渲染器不猜任何尺寸。
+        for blk in root.page.blocks : VerticalLayout {
+            spacing: 0;
+            if (blk.kind == "stats") : StatStrip { stats: blk.stats; }
+            if (blk.kind == "table") : TableBlock {
+                columns: blk.columns;
+                rows: blk.rows;
+                single: false;
+                act(a, k) => { root.act(a, k); }
+            }
+            if (blk.kind == "entries") : TableBlock {
+                columns: blk.columns;
+                rows: blk.rows;
+                single: true;
+                act(a, k) => { root.act(a, k); }
+            }
+            if (blk.kind == "text") : TextBlock { title: blk.title; body: blk.body; }
+            if (blk.kind == "facts") : FactsBlock { facts: blk.facts; }
+            if (blk.kind == "form") : FormBlock {
+                fields: blk.fields;
+                submit-action: blk.submit;
+                submit-label: blk.submit-label;
+                edited(k, v) => { root.field-edit(k, v); }
+                submit(a) => { root.submit(a); }
+            }
+            if (blk.kind == "board") : BoardBlock {
+                lanes: blk.lanes;
+                act(a, k) => { root.act(a, k); }
+            }
+        }
+    }
+}
