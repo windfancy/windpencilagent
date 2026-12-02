@@ -140,14 +140,6 @@ export struct ModelRow {
     active: bool,
 }
 
-export struct TaskRow {
-    /// 任务 id（删除/移动用；来自 TaskRecord.id）
-    id: string,
-    title: string,
-    status: string,
-    col: int,          // 0 待规划 / 1 待办 / 2 进行中 / 3 已完成
-}
-
 /// 技能行（能力页技能列表）：一个 Claude 式 SKILL.md 技能包。
 /// `state` 由 Rust 拼好（已启用 / 已安装未启用 / 未安装 / 损坏），界面不做状态推导。
 export struct SkillItem {
@@ -183,11 +175,6 @@ export struct SessionRow {
 export struct KnowledgeRow {
     name: string,
     excerpt: string,
-}
-
-export struct DayRow {
-    date: string,
-    chars: int,
 }
 
 // ---------------------------------------------------------------------------
@@ -699,213 +686,7 @@ component ChatPage {
     changed msg-count => { chat-scroll-timer.running = true; }
 }
 
-// ---------------------------------------------------------------------------
-// 页面：任务板
-// ---------------------------------------------------------------------------
 
-component StatCard inherits Rectangle {
-    in property <string> label;
-    in property <int> value;
-    in property <int> tone;
-    horizontal-stretch: 1;
-    height: 68px;
-    border-radius: 8px;
-    border-width: 1px;
-    border-color: Theme.palette.border;
-    background: Theme.palette.surface_raised;
-    VerticalLayout {
-        padding: 10px;
-        spacing: 2px;
-        Text {
-            text: root.label;
-            color: Theme.palette.text_secondary;
-            font-size: 11px;
-        }
-        Text {
-            text: root.value;
-            color: root.tone == 3 ? Theme.palette.success : (root.tone == 2 ? Theme.palette.primary : Theme.palette.text_primary);
-            font-size: 22px;
-            font-weight: 600;
-        }
-    }
-}
-
-component TaskColumn inherits Rectangle {
-    in property <string> title;
-    in property <int> col-index;
-    in property <[TaskRow]> tasks;
-    callback task-move(string, int);
-    callback task-delete(string);
-
-    border-radius: 8px;
-    border-width: 1px;
-    border-color: Theme.palette.border;
-    background: Theme.palette.surface_raised;
-    VerticalLayout {
-        padding: 10px;
-        spacing: 6px;
-        Text {
-            text: root.title + "　" + root.tasks.length;
-            color: Theme.palette.text_primary;
-            font-size: 13px;
-            font-weight: 600;
-        }
-        ScrollView {
-            vertical-stretch: 1;
-            content-width: self.width;
-            VerticalLayout {
-                spacing: 6px;
-                for t in root.tasks : Rectangle {
-                    height: 62px;
-                    border-radius: 6px;
-                    border-width: 1px;
-                    border-color: Theme.palette.border;
-                    background: Theme.palette.surface;
-                    VerticalLayout {
-                        padding: 8px;
-                        spacing: 4px;
-                        Text {
-                            text: t.title;
-                            color: Theme.palette.text_primary;
-                            font-size: 12px;
-                            vertical-alignment: center;
-                            overflow: elide;
-                        }
-                        HorizontalLayout {
-                            spacing: 4px;
-                            // 左移/右移：在本列内改状态——用按钮明确可操作，不依赖拖拽
-                            if root.col-index > 0 : Button {
-                                text: "←";
-                                width: 30px; height: 22px; outlined: true;
-                                clicked => { root.task-move(t.id, root.col-index - 1); }
-                            }
-                            if root.col-index < 3 : Button {
-                                text: "→";
-                                width: 30px; height: 22px; outlined: true;
-                                clicked => { root.task-move(t.id, root.col-index + 1); }
-                            }
-                            Rectangle { horizontal-stretch: 1; }
-                            Button {
-                                text: "删除";
-                                width: 40px; height: 22px; outlined: true;
-                                clicked => { root.task-delete(t.id); }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-component TaskPage {
-    in property <[TaskRow]> tasks;
-    in property <int> c0;
-    in property <int> c1;
-    in property <int> c2;
-    in property <int> c3;
-    in-out property <string> new-title;
-    callback task-add(string);
-    callback task-move(string, int);
-    callback task-delete(string);
-
-    // 四列视图：从快照按 col 过滤（本版 Slint 不支持 for+if 嵌套，用 Rust 下发四份列表更稳；
-    // 这里退而用一份列表 + 每列本地过滤函数式的 selector 属性，交给 AppWindow 下发 col0..col3）
-    in property <[TaskRow]> col0;
-    in property <[TaskRow]> col1;
-    in property <[TaskRow]> col2;
-    in property <[TaskRow]> col3;
-
-    Rectangle {
-        x: 0;
-        y: 0;
-        width: 100%;
-        height: 100%;
-
-        VerticalLayout {
-            x: 0;
-            y: 0;
-            width: parent.width;
-            height: parent.height;
-            padding: 20px;
-            spacing: 12px;
-
-            HorizontalLayout {
-                spacing: 10px;
-                StatCard { label: "待规划"; value: root.c0; tone: 0; }
-                StatCard { label: "待办"; value: root.c1; tone: 1; }
-                StatCard { label: "进行中"; value: root.c2; tone: 2; }
-                StatCard { label: "已完成"; value: root.c3; tone: 3; }
-            }
-
-            // 新建任务条
-            Rectangle {
-                height: 48px;
-                border-radius: 8px;
-                background: Theme.palette.surface_raised;
-                HorizontalLayout {
-                    padding: 8px;
-                    spacing: 8px;
-                    Input {
-                        placeholder-text: "新任务标题（回车或点添加）";
-                        text <=> root.new-title;
-                        height: 32px;
-                        horizontal-stretch: 1;
-                        accepted => { root.task-add(root.new-title); root.new-title = ""; }
-                    }
-                    Button {
-                        text: "添加任务";
-                        width: 92px; height: 32px;
-                        clicked => { root.task-add(root.new-title); root.new-title = ""; }
-                    }
-                }
-            }
-
-            HorizontalLayout {
-                spacing: 10px;
-                vertical-stretch: 1;
-                TaskColumn {
-                    title: "待规划"; col-index: 0; tasks: root.col0;
-                    task-move(id, c) => { root.task-move(id, c); }
-                    task-delete(id) => { root.task-delete(id); }
-                }
-                TaskColumn {
-                    title: "待办"; col-index: 1; tasks: root.col1;
-                    task-move(id, c) => { root.task-move(id, c); }
-                    task-delete(id) => { root.task-delete(id); }
-                }
-                TaskColumn {
-                    title: "进行中"; col-index: 2; tasks: root.col2;
-                    task-move(id, c) => { root.task-move(id, c); }
-                    task-delete(id) => { root.task-delete(id); }
-                }
-                TaskColumn {
-                    title: "已完成"; col-index: 3; tasks: root.col3;
-                    task-move(id, c) => { root.task-move(id, c); }
-                    task-delete(id) => { root.task-delete(id); }
-                }
-            }
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// 页面：智能树（树包 / 四类群组）
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// 页面：工具面
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// 页面：知识 / 技能（空态 + 说明）
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// 页面：空间
-// ---------------------------------------------------------------------------
-
-/// 两档分段选择器：明确显示两项，当前项高亮（避免下拉框显示占位符）。
 component Seg2 inherits Rectangle {
     in property <string> a-label;
     in property <string> b-label;
@@ -1418,141 +1199,6 @@ component SpacePage {
 // 页面：记忆
 // ---------------------------------------------------------------------------
 
-component MemoryPage {
-    in property <[DayRow]> days;
-    in property <string> curated;
-    in property <string> daily-date;
-    in property <string> daily-text;
-    in property <string> space-name;
-
-    callback load(string);
-    callback append-daily(string);
-
-    Rectangle {
-        x: 0;
-        y: 0;
-        width: 100%;
-        height: 100%;
-
-        VerticalLayout {
-            x: 0;
-            y: 0;
-            width: parent.width;
-            height: parent.height;
-            padding: 20px;
-            spacing: 10px;
-
-            Text {
-                text: root.space-name == ""
-                    ? "无活跃空间：记忆按空间隔离，请先在「空间」页切换或创建空间"
-                    : "空间 " + root.space-name + " 的记忆（daily 追加日志 / curated 精炼笔记）";
-                color: Theme.palette.text_secondary;
-                font-size: 12px;
-            }
-
-            // 嵌套布局在 VerticalLayout 里不会横向拉伸（实测被压成首选宽 455px），
-            // 所以这里不用布局，直接用显式 x/y/width/height 摆两张卡片。
-            Rectangle {
-                vertical-stretch: 1;
-
-                Rectangle {
-                    x: 0;
-                    y: 0;
-                    width: 200px;
-                    height: parent.height;
-                    border-radius: 8px;
-                    border-width: 1px;
-                    border-color: Theme.palette.border;
-                    background: Theme.palette.surface_raised;
-                    VerticalLayout {
-                        padding: 8px;
-                        spacing: 2px;
-                        Text {
-                            text: "每日日志";
-                            color: Theme.palette.text_secondary;
-                            font-size: 11px;
-                            height: 22px;
-                            vertical-alignment: center;
-                        }
-                        ScrollView {
-                            vertical-stretch: 1;
-                            content-width: self.width;
-                            VerticalLayout {
-                                spacing: 2px;
-                                for d in root.days : Rectangle {
-                                    height: 28px;
-                                    border-radius: 4px;
-                                    background: (root.daily-date == d.date) ? Theme.palette.hover_overlay
-                                              : (d-ta.has-hover ? Theme.palette.hover_overlay : Colors.transparent);
-                                    HorizontalLayout {
-                                        padding-left: 8px;
-                                        padding-right: 8px;
-                                        Text {
-                                            text: d.date;
-                                            color: Theme.palette.text_primary;
-                                            font-size: 12px;
-                                            vertical-alignment: center;
-                                            horizontal-stretch: 1;
-                                        }
-                                        Text {
-                                            text: d.chars + " 字";
-                                            color: Theme.palette.text_disabled;
-                                            font-size: 10px;
-                                            vertical-alignment: center;
-                                        }
-                                    }
-                                    d-ta := TouchArea {
-                                        clicked => { root.load(d.date); }
-                                    }
-                                }
-                                if root.days.length == 0 : Text {
-                                    text: "暂无日志";
-                                    color: Theme.palette.text_disabled;
-                                    font-size: 11px;
-                                }
-                            }
-                        }
-                        // 写入口放在 daily 卡片里：它写的确实是每日日志，
-                        // 放在右侧 curated 卡片下会让人以为写精炼笔记。
-                        Button {
-                            text: "把对话要点写入今日";
-                            height: 32px;
-                            clicked => { root.append-daily(""); }
-                        }
-                    }
-                }
-
-                Rectangle {
-                    x: 212px;
-                    y: 0;
-                    width: parent.width - 212px;
-                    height: parent.height;
-                    border-radius: 8px;
-                    border-width: 1px;
-                    border-color: Theme.palette.border;
-                    background: Theme.palette.surface_raised;
-                    VerticalLayout {
-                        padding: 12px;
-                        spacing: 8px;
-                        Text {
-                            text: root.daily-date == "" ? "精炼笔记 MEMORY.md（每空间 ≤3000 字）" : "日志 " + root.daily-date;
-                            color: Theme.palette.text_secondary;
-                            font-size: 11px;
-                        }
-                        Text {
-                            text: root.daily-date == "" ? (root.curated == "" ? "（空）" : root.curated) : root.daily-text;
-                            color: Theme.palette.text_primary;
-                            font-size: 12px;
-                            wrap: word-wrap;
-                            vertical-stretch: 1;
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // 页面：模型
 // ---------------------------------------------------------------------------
@@ -1787,7 +1433,6 @@ component RightRail {
     in property <[TraceRow]> traces;
     // 轨迹条数变化触发自动滚屏
     property <int> trace-count: root.traces.length;
-    in property <[TaskRow]> tasks;
     in property <string> status-line;
     in property <int> tool-count;
     in property <float> ctx-ratio;
@@ -3824,21 +3469,9 @@ export component AppWindow inherits Window {
     in-out property <float> ctx-pct: 0.0;
     in-out property <int> tokens-in: 0;
     in-out property <int> tokens-out: 0;
-    in-out property <[TaskRow]> tasks: [];
-    // 任务看板四列（Rust 按 col 分好下发，Slint 侧不做过滤）
-    in-out property <[TaskRow]> col0: [];
-    in-out property <[TaskRow]> col1: [];
-    in-out property <[TaskRow]> col2: [];
-    in-out property <[TaskRow]> col3: [];
-    in-out property <string> task-new-title: "";
-    in-out property <[DayRow]> memory-days: [];
     in-out property <[string]> isolated: [];
     in-out property <[string]> knowledge-names: [];
     in-out property <[string]> skill-names: [];
-    in-out property <int> c0: 0;
-    in-out property <int> c1: 0;
-    in-out property <int> c2: 0;
-    in-out property <int> c3: 0;
 
     // 技能（技能页列表 + 领域页引用 chips）
     in-out property <[SkillItem]> skills: [];
@@ -3900,9 +3533,6 @@ export component AppWindow inherits Window {
     in-out property <bool> ai-busy: false;
 
     // 记忆
-    in-out property <string> curated-text: "";
-    in-out property <string> daily-date: "";
-    in-out property <string> daily-text: "";
 
     // 空间表单
     in-out property <string> new-space-name: "";
@@ -3932,8 +3562,6 @@ export component AppWindow inherits Window {
     callback space-remove(string);
     callback model-use(string);
     callback model-test(string);
-    callback memory-load(string);
-    callback memory-append(string);
     callback theme-change(bool);
     callback font-change(int);
     // 保存授权范围（一行一条规则；写回 [scope] authorized）
@@ -3967,9 +3595,6 @@ export component AppWindow inherits Window {
     callback show-detail(string, string);
     callback stop-requested();
     // 任务看板（#11）
-    callback task-add(string);
-    callback task-move(string, int);
-    callback task-delete(string);
     // 空间 + 会话（#9/#9.1/#14/#15）
     callback space-save(string);
     callback space-pick(string);
@@ -4067,7 +3692,7 @@ export component AppWindow inherits Window {
                         title: "主界面";
                         NavItem { label: "对话"; icon: Icons.chat; index: 0; current: root.page; picked(p) => { root.page = p; } }
                         NavItem { label: "会话"; icon: Icons.history; index: 10; current: root.page; picked(p) => { root.page = p; root.page-show("sessions"); root.session-list(""); } }
-                        NavItem { label: "任务板"; icon: Icons.task-board; index: 1; current: root.page; picked(p) => { root.page = p; } }
+                        NavItem { label: "任务板"; icon: Icons.task-board; index: 1; current: root.page; picked(p) => { root.page = p; root.page-show("core.todo.tasks"); } }
                     }
                     NavGroup {
                         title: "领域与能力";
@@ -4078,7 +3703,7 @@ export component AppWindow inherits Window {
                     }
                     NavGroup {
                         title: "数据";
-                        NavItem { label: "记忆"; icon: Icons.memory; index: 4; current: root.page; picked(p) => { root.page = p; } }
+                        NavItem { label: "记忆"; icon: Icons.memory; index: 4; current: root.page; picked(p) => { root.page = p; root.page-show("core.memory.board"); } }
                         NavItem { label: "空间"; icon: Icons.space; index: 5; current: root.page; picked(p) => { root.page = p; } }
                     }
                     // 配置是"组"，不是页面：4 个二级项各自是一页，每页只有 1~5 张卡。
@@ -4202,20 +3827,6 @@ export component AppWindow inherits Window {
                         jump-model() => { root.page = 6; }
                         jump-config() => { root.page = 7; }
                     }
-                    TaskPage {
-                        visible: root.page == 1;
-                        x: 0;
-                        y: 0;
-                        width: view-area.width;
-                        height: view-area.height;
-                        tasks: root.tasks;
-                        col0: root.col0; col1: root.col1; col2: root.col2; col3: root.col3;
-                        c0: root.c0; c1: root.c1; c2: root.c2; c3: root.c3;
-                        new-title <=> root.task-new-title;
-                        task-add(t) => { root.task-add(t); }
-                        task-move(id, c) => { root.task-move(id, c); }
-                        task-delete(id) => { root.task-delete(id); }
-                    }
                     // 领域：列表 + 组件引用 + 工具面预览 + 四文件（§8.6）
                     DomainPage {
                         visible: root.page == 2;
@@ -4315,20 +3926,6 @@ export component AppWindow inherits Window {
                         remove(n) => { root.skill-remove(n); }
                         import() => { root.skill-import(); }
                         open-dir() => { root.skill-open-dir(); }
-                    }
-                    MemoryPage {
-                        visible: root.page == 4;
-                        x: 0;
-                        y: 0;
-                        width: view-area.width;
-                        height: view-area.height;
-                        days: root.memory-days;
-                        curated: root.curated-text;
-                        daily-date: root.daily-date;
-                        daily-text: root.daily-text;
-                        space-name: root.space-name;
-                        load(d) => { root.memory-load(d); }
-                        append-daily(t) => { root.memory-append(t); }
                     }
                     SpacePage {
                         visible: root.page == 5;
@@ -4458,7 +4055,8 @@ export component AppWindow inherits Window {
                     // 会话页：R2 起由通用渲染器接管（表格 + 行内动作 + 页级动作）。
                     // 手写实现已删除；行为差异靠"点开一条会话"验收，不再留旧代码对照。
                     PageView {
-                        visible: root.page == 10;
+                        // 1=任务板、4=记忆、10=会话：三页都由组件声明，前端只画。
+                        visible: root.page == 10 || root.page == 1 || root.page == 4;
                         x: 0;
                         y: 0;
                         width: view-area.width;
@@ -4552,7 +4150,6 @@ export component AppWindow inherits Window {
                 width: parent.width;
                 height: parent.height;
                 traces: root.traces;
-                tasks: root.tasks;
                 status-line: root.status-line;
                 tool-count: root.tool-count;
                 ctx-ratio: root.ctx-ratio;

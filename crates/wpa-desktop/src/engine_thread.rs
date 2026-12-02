@@ -39,9 +39,9 @@ use wpa_engine::{
 };
 
 use crate::{
-    AppWindow, CapGroupRow, CfgCard, CfgItem, ChatMsg, DayRow, DomainCardRow, DomainExtRow,
+    AppWindow, CapGroupRow, CfgCard, CfgItem, ChatMsg, DomainCardRow, DomainExtRow,
     DomainGroupChip, DomainSkillChip, FileRow, KbStoreRow, ModelRow, RegEntryRow, RegGroupRow,
-    SessionRow, SkillItem, SpaceRow, TaskRow, ToolRow, TraceRow,
+    SessionRow, SkillItem, SpaceRow, ToolRow, TraceRow,
 };
 
 /// 取消令牌：与内核 `Agent::with_cancel_token` 同一类型。
@@ -64,8 +64,6 @@ pub enum Cmd {
     RemoveSpace(String),
     UseModel(String),
     TestModel(String),
-    LoadMemory(String),
-    AppendDaily(String),
     ToolTest(String),
     ReloadTree,
     ScanPlugins,
@@ -108,9 +106,6 @@ pub enum Cmd {
     DeleteModel(String),
     SwitchDomain(String),
     CopyMessage(String),
-    TaskAdd(String),
-    TaskMove { id: String, col: i32 },
-    TaskDelete(String),
     SkillImport { path: String },
     SkillRemove { name: String },
     SkillPick(String),
@@ -792,14 +787,8 @@ impl Engine {
             })
             .collect();
 
-        // 任务板：读 todo 组件的 kv（落盘文件，不必实例化组件）
-        let kv = read_kv(&self.cfg, "core.todo");
-        if let Some(raw) = kv.get("todos") {
-            snap.todos = parse_todos(raw);
-        }
-
-        // 记忆：`<data>/memory/` 下的 markdown
-        snap.memories = read_memories(&self.cfg.data_root());
+        // 任务板与记忆不再由宿主直读：它们的页由组件声明，数据在组件自己手里。
+        // 宿主只负责把 `all_views()` 的声明渲染出来（见下面的 attach_pages）。
 
         // 技能：`<data>/skills/` 下的目录式技能包
         snap.skills = scan_skills(&self.cfg.data_root());
@@ -976,53 +965,7 @@ impl Engine {
             )));
             app.set_domain_dirty(dirty);
 
-            // 任务板
-            let tasks: Vec<TaskRow> = snap
-                .todos
-                .iter()
-                .map(|t| TaskRow {
-                    id: t.id.to_string().into(),
-                    title: t.text.clone().into(),
-                    status: if t.done { "已完成".into() } else { "待办".into() },
-                    col: if t.done { 3 } else { 1 },
-                })
-                .collect();
-            app.set_c0(tasks.iter().filter(|t| t.col == 0).count() as i32);            app.set_c1(tasks.iter().filter(|t| t.col == 1).count() as i32);
-            app.set_c2(tasks.iter().filter(|t| t.col == 2).count() as i32);
-            app.set_c3(tasks.iter().filter(|t| t.col == 3).count() as i32);
-            app.set_col0(ModelRc::new(VecModel::from(
-                tasks.iter().filter(|t| t.col == 0).cloned().collect::<Vec<_>>(),
-            )));
-            app.set_col1(ModelRc::new(VecModel::from(
-                tasks.iter().filter(|t| t.col == 1).cloned().collect::<Vec<_>>(),
-            )));
-            app.set_col2(ModelRc::new(VecModel::from(
-                tasks.iter().filter(|t| t.col == 2).cloned().collect::<Vec<_>>(),
-            )));
-            app.set_col3(ModelRc::new(VecModel::from(
-                tasks.iter().filter(|t| t.col == 3).cloned().collect::<Vec<_>>(),
-            )));
-            app.set_tasks(ModelRc::new(VecModel::from(tasks)));
 
-            // 记忆页
-            let days: Vec<DayRow> = snap
-                .memories
-                .iter()
-                .filter(|m| m.kind == "daily")
-                .map(|m| DayRow {
-                    date: m.date.clone().into(),
-                    chars: m.text.chars().count() as i32,
-                })
-                .collect();
-            app.set_memory_days(ModelRc::new(VecModel::from(days)));
-            let curated = snap
-                .memories
-                .iter()
-                .filter(|m| m.kind == "curated")
-                .map(|m| format!("- {}", m.text))
-                .collect::<Vec<_>>()
-                .join("\n");
-            app.set_curated_text(curated.into());
 
             // 会话列表
             let rows: Vec<SessionRow> = snap
@@ -1325,12 +1268,65 @@ impl Engine {
     /// "点按钮"和"点旧界面的按钮"走同一条代码路径，不会出现两套行为。
     /// 动作名已经在装配层过白名单，这里再查一次是为了**接线漏了要看得见**
     /// （toast + 轨迹），而不是静默无反应。
+    /// 草稿键：`<页 id>::<字段 key>`。
+    ///
+    /// 不带页前缀的话，任务板和记忆页的输入框都叫 `text`，切页就串了。
+    fn draft_key(&self, key: &str) -> String {
+        format!("{}::{}", self.page_id, key)
+    }
+
+    /// 取走草稿（一次性）：提交成功后输入框应当清空，留着会让用户以为没写进去。
+    fn take_draft(&mut self, key: &str) -> String {
+        let k = self.draft_key(key);
+        self.page_drafts.remove(&k).unwrap_or_default()
+    }
+
     fn page_action(&mut self, action: &str, key: &str) {
         match action {
             "session.new" => self.handle(Cmd::NewSession),
             "session.open" => self.handle(Cmd::SessionOpen(key.to_string())),
             "session.delete" => self.handle(Cmd::SessionDelete(key.to_string())),
             "session.export" => self.handle(Cmd::SessionExport(key.to_string())),
+            // ---- 组件页动作 ----
+            // 动作落到**组件自己的工具**上，宿主不解析组件的存储格式：
+            // 任务板的第一列是 `0|3|标题` 还是 JSON，是组件的事。走工具还顺带
+            // 保留了风险分级与审计——这是"宿主替组件写 kv"给不了的。
+            "todo.add" => {
+                let text = self.take_draft("text");
+                if text.trim().is_empty() {
+                    toast(&self.window, "先写点内容再提交");
+                } else {
+                    self.tool_call("todo.write", serde_json::json!({"action":"add","text":text}));
+                }
+            }
+            "todo.toggle" => {
+                let id: u32 = key.trim().parse().unwrap_or(0);
+                if id == 0 {
+                    toast(&self.window, "这一行没有任务 id，无法切换");
+                } else {
+                    self.tool_call("todo.write", serde_json::json!({"action":"toggle","id":id}));
+                }
+            }
+            "todo.remove" => {
+                let id: u32 = key.trim().parse().unwrap_or(0);
+                if id == 0 {
+                    toast(&self.window, "这一行没有任务 id，无法删除");
+                } else {
+                    self.tool_call("todo.write", serde_json::json!({"action":"remove","id":id}));
+                }
+            }
+            "memory.append" => {
+                let text = self.take_draft("text");
+                if text.trim().is_empty() {
+                    toast(&self.window, "先写点内容再提交");
+                } else {
+                    // 界面上这条路径的语义是"记一笔今天的事"，所以固定 daily。
+                    self.tool_call(
+                        "memory.add",
+                        serde_json::json!({"text": text, "kind": "daily"}),
+                    );
+                }
+            }
             other => {
                 push_trace(
                     &self.window,
@@ -1380,7 +1376,8 @@ impl Engine {
             Cmd::PageAction { action, key } => self.page_action(&action, &key),
             Cmd::PageField { key, value } => {
                 // 草稿只在内存里：改字段不落盘，切页/刷新都还在，退出即丢。
-                self.page_drafts.insert(key, value);
+                let k = self.draft_key(&key);
+                self.page_drafts.insert(k, value);
             }
             Cmd::PageSubmit(action) => self.page_action(&action, ""),
             Cmd::SetTheme(dark) => {
@@ -1446,37 +1443,6 @@ impl Engine {
             Cmd::SessionView(id) => self.preview_session(&id),
             Cmd::SessionDelete(id) => self.delete_session(&id),
             Cmd::SessionExport(id) => self.export_session(&id),
-            Cmd::TaskAdd(title) => self.tool_call("todo.write", serde_json::json!({"action":"add","text":title})),
-            Cmd::TaskMove { id, col } => {
-                let action = if col >= 3 { "done" } else { "undone" };
-                let id: u32 = id.trim().parse().unwrap_or(0);
-                self.tool_call(
-                    "todo.write",
-                    serde_json::json!({"action": action, "id": id}),
-                );
-            }
-            Cmd::TaskDelete(id) => {
-                let id: u32 = id.trim().parse().unwrap_or(0);
-                self.tool_call("todo.write", serde_json::json!({"action":"remove","id": id}));
-            }
-            Cmd::LoadMemory(date) => {
-                let path = self
-                    .cfg
-                    .data_root()
-                    .join("memory")
-                    .join("daily")
-                    .join(format!("{date}.md"));
-                let text = std::fs::read_to_string(&path)
-                    .unwrap_or_else(|_| format!("（{} 没有记录）", date));
-                ui_set(&self.window, move |app| {
-                    app.set_daily_text(text.into());
-                    app.set_daily_date(date.into());
-                });
-            }
-            Cmd::AppendDaily(text) => self.tool_call(
-                "memory.add",
-                serde_json::json!({"text": text, "kind": "daily"}),
-            ),
             Cmd::SwitchSpace(name) => self.switch_space(&name),
             Cmd::CreateSpace { name, note } => self.create_space(&name, &note),
             Cmd::RemoveSpace(name) => self.remove_space(&name),
@@ -2553,17 +2519,6 @@ fn field_options(k: &FieldKind, cfg: &AppConfig) -> Vec<String> {
     }
 }
 
-/// 读组件 kv 的落盘文件（`<kv_dir>/<id>.json`）。
-///
-/// 直接读文件而不是问宿主：看板要的是"它记录了什么"，组件没装载/正在跑
-/// 长任务时也应该读得出来。
-fn read_kv(cfg: &AppConfig, id: &str) -> std::collections::BTreeMap<String, String> {
-    let path = cfg.components_kv_dir().join(format!("{id}.json"));
-    let Ok(raw) = std::fs::read(&path) else {
-        return Default::default();
-    };
-    serde_json::from_slice(&raw).unwrap_or_default()
-}
 
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -2600,65 +2555,6 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     (y + if m <= 2 { 1 } else { 0 }, m, d)
-}
-
-/// `todos` kv（行式：`0|id|标题`）→ 任务行。
-fn parse_todos(raw: &str) -> Vec<wpa_engine::TodoRow> {
-    let mut out = Vec::new();
-    for line in raw.lines() {
-        let mut it = line.splitn(3, '|');
-        let done = it.next().unwrap_or("").trim() == "1";
-        let id = it
-            .next()
-            .and_then(|s| s.trim().parse::<u32>().ok())
-            .unwrap_or(0);
-        let text = it.next().unwrap_or("").to_string();
-        if id == 0 || text.trim().is_empty() {
-            continue;
-        }
-        out.push(wpa_engine::TodoRow { id, text, done });
-    }
-    out.sort_by_key(|t| t.id);
-    out
-}
-
-/// `<data>/memory/` → 记忆行（`curated.md` 是长期，`daily/<date>.md` 是当日）。
-fn read_memories(data_root: &Path) -> Vec<wpa_engine::MemoryRow> {
-    let dir = data_root.join("memory");
-    let mut out = Vec::new();
-    let mut push_doc = |path: &Path, kind: &str, date: &str| {
-        let Ok(text) = std::fs::read_to_string(path) else {
-            return;
-        };
-        for line in text.lines() {
-            let l = line.trim();
-            if let Some(rest) = l.strip_prefix("- ") {
-                if !rest.trim().is_empty() {
-                    out.push(wpa_engine::MemoryRow {
-                        kind: kind.to_string(),
-                        date: date.to_string(),
-                        text: rest.trim().to_string(),
-                    });
-                }
-            }
-        }
-    };
-    push_doc(&dir.join("curated.md"), "curated", "");
-    if let Ok(rd) = std::fs::read_dir(dir.join("daily")) {
-        let mut dates: Vec<(String, PathBuf)> = rd
-            .flatten()
-            .filter_map(|e| {
-                let p = e.path();
-                let stem = p.file_stem()?.to_str()?.to_string();
-                Some((stem, p))
-            })
-            .collect();
-        dates.sort();
-        for (date, p) in dates {
-            push_doc(&p, "daily", &date);
-        }
-    }
-    out
 }
 
 /// 扫 `<data>/skills/`：目录式（`<name>/SKILL.md`）与单文件式（`<name>.md`）都认。

@@ -99,28 +99,6 @@ fn human_size(n: u64) -> String {
     }
 }
 
-/// 单个任务行（任务板页）。
-///
-/// 数据源是 `core.todo` 组件的 kv（`todos` 键，行式格式），由宿主直接读，
-/// 不经过模型调用。
-#[derive(Debug, Clone, Default, Serialize)]
-pub struct TodoRow {
-    pub id: u32,
-    pub text: String,
-    pub done: bool,
-}
-
-/// 单条记忆（记忆页）。
-///
-/// 数据源是 `core.memory` 组件写在 `<data>/memory/*.md` 的条目：
-/// `kind = curated`（长期）/ `daily`（当日，带 `date`）。
-#[derive(Debug, Clone, Default, Serialize)]
-pub struct MemoryRow {
-    pub kind: String,
-    pub date: String,
-    pub text: String,
-}
-
 /// 单条会话（会话页列表）。
 ///
 /// 数据源是 `base-store` 的 `sess` 库（`SessionPersist::list`）。UI 只需要
@@ -367,10 +345,6 @@ pub struct Snapshot {
     pub reg_entries: Vec<RegEntryRow>,
     /// 注册表统计摘要（一行文字）
     pub reg_summary: String,
-    /// 任务板（`core.todo` 组件的 kv）
-    pub todos: Vec<TodoRow>,
-    /// 记忆页（`core.memory` 组件的 markdown 文件）
-    pub memories: Vec<MemoryRow>,
     /// 会话页（`base-store` 的 `sess` 库）
     pub sessions: Vec<SessionRow>,
     /// 组件库页：已装载组件（世界层级 / 工具数 / 声明页数）

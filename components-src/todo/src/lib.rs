@@ -21,8 +21,8 @@
 //! ## 两条通道
 //!
 //! - **工具**：`todo.write` / `todo.list`，模型自己维护清单；
-//! - **kv**：宿主用 `kv_read("core.todo")` 直接读 `todos` 键渲染任务板，
-//!   不需要实例化组件，也不会触发模型调用。
+//! - **页面声明**：本组件导出 `ui.view`，把统计、新增表单与看板交给宿主渲染。
+//!   宿主**不读**这里的 kv——行式格式是本组件的私事，改格式不该让宿主跟着改。
 
 #![no_std]
 
@@ -163,6 +163,26 @@ fn write(args: &str) -> Result<ToolReply, ToolError> {
                 duration_ms: 0,
             })
         }
+        // 界面上的"切换"按钮只知道行 id：完成状态属于组件自己，
+        // 宿主若去解析 kv 猜状态，就把组件的存储格式复制进了宿主。
+        "toggle" => {
+            let id = arg_u32(args, "id")?;
+            let Some(it) = items.iter_mut().find(|i| i.id == id) else {
+                return Err(ToolError::InvalidArgs(format!("没有 id 为 {id} 的任务")));
+            };
+            it.done = !it.done;
+            let (text, done) = (it.text.clone(), it.done);
+            save(&items)?;
+            Ok(ToolReply {
+                ok: true,
+                summary: format!(
+                    "任务 #{id} 已标记为{}：{text}",
+                    if done { "完成" } else { "未完成" }
+                ),
+                detail: None,
+                duration_ms: 0,
+            })
+        }
         "done" | "undone" => {
             let id = arg_u32(args, "id")?;
             let Some(it) = items.iter_mut().find(|i| i.id == id) else {
@@ -207,7 +227,7 @@ fn write(args: &str) -> Result<ToolReply, ToolError> {
             })
         }
         other => Err(ToolError::InvalidArgs(format!(
-            "action 只能是 add / done / undone / remove / clear，收到：{other}"
+            "action 只能是 add / done / undone / toggle / remove / clear，收到：{other}"
         ))),
     }
 }
@@ -299,8 +319,8 @@ impl Guest for Todo {
                 brief: "维护任务清单（新增/完成/删除/清空）".to_string(),
                 description: "维护当前会话的任务清单。多步任务开始时先 add 拆成条目，\
 每完成一步用 done 标记；不要用它记录已完成的一次性小事。\
-action：add（需 text）/ done（需 id）/ undone（需 id）/ remove（需 id）/ clear。".to_string(),
-                input_schema: r#"{"type":"object","required":["action"],"properties":{"action":{"type":"string","enum":["add","done","undone","remove","clear"]},"id":{"type":"integer","description":"任务 id（done/undone/remove 必填）"},"text":{"type":"string","description":"任务标题（add 必填，一行）"}}}"#
+action：add（需 text）/ done（需 id）/ undone（需 id）/ toggle（需 id，翻转完成状态）/ remove（需 id）/ clear。".to_string(),
+                input_schema: r#"{"type":"object","required":["action"],"properties":{"action":{"type":"string","enum":["add","done","undone","toggle","remove","clear"]},"id":{"type":"integer","description":"任务 id（done/undone/toggle/remove 必填）"},"text":{"type":"string","description":"任务标题（add 必填，一行）"}}}"#
                     .to_string(),
                 capabilities: vec!["todo".to_string()],
                 risk: RiskTier::Low,
@@ -383,7 +403,8 @@ impl exports::windpencil::wpa::hooks::Guest for Todo {
 /// 反过来，组件声明页也只是"读自己的 kv"，申请不到任何新权限。
 impl exports::windpencil::wpa::ui::Guest for Todo {
     fn views() -> Vec<exports::windpencil::wpa::ui::View> {
-        use exports::windpencil::wpa::ui::{Block, Lane, Row, Stat, View};
+        use exports::windpencil::wpa::ui::{Block, Form, Lane, Row, Stat, View};
+        use windpencil::wpa::types::{Field, FieldKind};
 
         let items = load();
         let done = items.iter().filter(|i| i.done).count();
@@ -419,9 +440,8 @@ impl exports::windpencil::wpa::ui::Guest for Todo {
             desc: "模型维护的任务清单，落盘在本组件的 kv。".to_string(),
             icon: "task-board".to_string(),
             order: 30,
-            // 页头"新增"按钮：动作名属于宿主，宿主决定点击后弹输入框，
-            // 组件只声明"这一页应该有一个新增入口"。
-            actions: alloc::vec!["todo.add".to_string()],
+            // 页头不放"新增"：新增需要文字，入口就是下面的表单块。
+            actions: Vec::new(),
             blocks: alloc::vec![
                 Block::Stats(alloc::vec![
                     Stat {
@@ -440,6 +460,19 @@ impl exports::windpencil::wpa::ui::Guest for Todo {
                         hint: String::new(),
                     },
                 ]),
+                // 输入框和提交按钮是同一个块：页头放"新增"按钮的话，用户
+                // 点按钮后还得在页面中间找输入框——中间隔着统计和看板。
+                Block::Form(Form {
+                    fields: alloc::vec![Field {
+                        key: "text".to_string(),
+                        label: "新任务".to_string(),
+                        help: "一行一件事；换行会被压成空格".to_string(),
+                        kind: FieldKind::Text,
+                        section: "tasks".to_string(),
+                        restart: false,
+                    }],
+                    submit: Some("todo.add".to_string()),
+                }),
                 Block::Board(lanes),
             ],
         }]

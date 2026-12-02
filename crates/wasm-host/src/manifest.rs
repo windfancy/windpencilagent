@@ -19,10 +19,10 @@ pub const SUPPORTED_ABI_PREFIX: &str = "wpa@1.";
 /// 旧组件重新编译即可，但旧 `.wasm` 的 `view` 记录布局与新宿主不同，
 /// 实例化会在字段偏移上出错——所以按 minor 提前拦，错误信息才说得清原因。
 /// （1.2 是 `ui` 接口引入 `board` 与 `row.key`。）
-pub const ABI_VERSION: &str = "wpa@1.3.0";
+pub const ABI_VERSION: &str = "wpa@1.4.0";
 
-/// full world 要求的最小 ABI minor（1.1 起才有 `ui` 导出；1.3 起 `view` 带 `actions`）。
-const FULL_MIN_MINOR: u32 = 3;
+/// full world 要求的最小 ABI minor（1.1 起才有 `ui` 导出；1.4 起 `form` 带 `submit`）。
+const FULL_MIN_MINOR: u32 = 4;
 
 /// 组件清单。字段逐项对齐 `wpa_api::GroupManifest`，少一个就会丢一类装配能力：
 /// `capabilities` 供能力解析、`depends_on` 供拓扑启停、`phases` 供阶段收敛、

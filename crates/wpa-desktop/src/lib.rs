@@ -156,18 +156,6 @@ fn run_inner(config_path: PathBuf) -> anyhow::Result<()> {
         });
     }
     // 记忆
-    {
-        let h = handle.tx.clone();
-        app.on_memory_load(move |date| {
-            let _ = h.send(Cmd::LoadMemory(date.to_string()));
-        });
-    }
-    {
-        let h = handle.tx.clone();
-        app.on_memory_append(move |text| {
-            let _ = h.send(Cmd::AppendDaily(text.to_string()));
-        });
-    }
     // 外观（先本地生效，再落盘）
     {
         let h = handle.tx.clone();
@@ -434,18 +422,6 @@ fn run_inner(config_path: PathBuf) -> anyhow::Result<()> {
         app.on_copy_message(move |text| { let _ = h.send(Cmd::CopyMessage(text.to_string())); });
     }
     // 任务看板
-    {
-        let h = handle.tx.clone();
-        app.on_task_add(move |t| { let _ = h.send(Cmd::TaskAdd(t.to_string())); });
-    }
-    {
-        let h = handle.tx.clone();
-        app.on_task_move(move |id, col| { let _ = h.send(Cmd::TaskMove { id: id.to_string(), col }); });
-    }
-    {
-        let h = handle.tx.clone();
-        app.on_task_delete(move |id| { let _ = h.send(Cmd::TaskDelete(id.to_string())); });
-    }
     // 空间编辑 + 目录浏览
     {
         let h = handle.tx.clone();

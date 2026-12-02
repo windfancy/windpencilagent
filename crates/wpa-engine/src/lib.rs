@@ -46,8 +46,8 @@ pub use minimal::{
 pub use prompt_files::{agents_md_sections, refresh_prompt_files};
 pub use session_persist::{sessions_dir, SessionMeta, SessionPersist};
 pub use snapshot::{
-    list_workspace_files, CapGroupRow, ComponentRow, DomainCardRow, FileRow, MemoryRow, ModelRow,
-    SessionRow, SkillRow, Snapshot, SpaceRow, TodoRow, ToolRow,
+    list_workspace_files, CapGroupRow, ComponentRow, DomainCardRow, FileRow, ModelRow, SessionRow,
+    SkillRow, Snapshot, SpaceRow, ToolRow,
 };
 
 /// 打包链路（CLI / 桌面端共用）：给裸组件烧清单、读清单。

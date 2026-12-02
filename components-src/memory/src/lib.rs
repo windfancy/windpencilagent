@@ -326,7 +326,8 @@ impl exports::windpencil::wpa::hooks::Guest for Memory {
 /// 记忆的存储格式归组件所有，界面跟着格式走才能"改格式不改宿主"。
 impl exports::windpencil::wpa::ui::Guest for Memory {
     fn views() -> Vec<exports::windpencil::wpa::ui::View> {
-        use exports::windpencil::wpa::ui::{Block, Row, Stat, View};
+        use exports::windpencil::wpa::ui::{Block, Form, Row, Stat, View};
+        use windpencil::wpa::types::{Field, FieldKind};
 
         let curated = curated_path().map(|p| read_file(&p)).unwrap_or_default();
         let daily = daily_path(&today()).map(|p| read_file(&p)).unwrap_or_default();
@@ -357,8 +358,8 @@ impl exports::windpencil::wpa::ui::Guest for Memory {
             desc: "长期记忆与当日记录：模型跨会话能记住的东西。".to_string(),
             icon: "memory".to_string(),
             order: 70,
-            // 追加一条记忆：宿主弹多行输入，写进当日文件。
-            actions: vec!["memory.append".to_string()],
+            // 页头不放"追加"：入口是下面的表单块。
+            actions: Vec::new(),
             blocks: vec![
                 Block::Stats(vec![
                     Stat {
@@ -377,6 +378,19 @@ impl exports::windpencil::wpa::ui::Guest for Memory {
                         hint: format!("≤{MAX_INJECT_CHARS} 字"),
                     },
                 ]),
+                // 追加记忆需要一段文字：输入框+提交按钮放在统计下方、清单上方，
+                // 与"从上往下写一条"的读法一致。
+                Block::Form(Form {
+                    fields: vec![Field {
+                        key: "text".to_string(),
+                        label: "新记忆".to_string(),
+                        help: "只记稳定信息：偏好、项目约定、环境限制".to_string(),
+                        kind: FieldKind::Text,
+                        section: "memory".to_string(),
+                        restart: false,
+                    }],
+                    submit: Some("memory.append".to_string()),
+                }),
                 Block::Entries(rows),
             ],
         }]

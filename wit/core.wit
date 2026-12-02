@@ -1,4 +1,4 @@
-package windpencil:wpa@1.3.0;
+package windpencil:wpa@1.4.0;
 
 // 核心接口：所有组件都必须实现（base world 的全部导出面）。
 

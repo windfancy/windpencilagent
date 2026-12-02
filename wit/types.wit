@@ -1,4 +1,4 @@
-package windpencil:wpa@1.3.0;
+package windpencil:wpa@1.4.0;
 
 // 稳定层类型：wpa@1.x 承诺向后兼容。
 // 改动规则：只能加字段/加变体，不得改名或删除；破坏性变更走 wpa@2.0.0。

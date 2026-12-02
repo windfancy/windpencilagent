@@ -1278,7 +1278,10 @@ fn convert_block(b: bindings_full::exports::windpencil::wpa::ui::Block) -> ViewB
                 .collect(),
             rows: rows.into_iter().map(convert_row).collect(),
         },
-        B::Form(v) => ViewBlock::Form(v.into_iter().map(convert_field).collect()),
+        B::Form(f) => ViewBlock::Form {
+            fields: f.fields.into_iter().map(convert_field).collect(),
+            submit: f.submit,
+        },
         B::Board(v) => ViewBlock::Board(
             v.into_iter()
                 .map(|l| ViewLane {
@@ -2375,7 +2378,8 @@ pub enum ViewBlock {
     Stats(Vec<ViewStat>),
     Entries(Vec<ViewRow>),
     Table { columns: Vec<ViewColumn>, rows: Vec<ViewRow> },
-    Form(Vec<ViewField>),
+    /// 表单：字段 + 提交动作名（None = 只读展示）。
+    Form { fields: Vec<ViewField>, submit: Option<String> },
     /// 分列看板（任务板）：列是结构，不是样式。
     Board(Vec<ViewLane>),
 }

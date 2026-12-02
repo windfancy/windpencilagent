@@ -609,8 +609,11 @@ fn convert_block(b: &wasm_host::ViewBlock) -> Result<Block, String> {
                 .collect(),
             rows: rows.iter().map(convert_row).collect(),
         },
-        wasm_host::ViewBlock::Form(v) => Block::Form {
-            fields: v
+        // 组件表单可以带提交动作（1.4 起）。动作名同样过白名单：不在表内
+        // 就地降级成只读表单，一个 payload 也不外传。提交后走的是宿主的
+        // 动作路由，最终仍落到组件自己的工具上——风险分级与审计不绕过。
+        wasm_host::ViewBlock::Form { fields, submit } => Block::Form {
+            fields: fields
                 .iter()
                 .map(|f| FormField {
                     key: f.key.clone(),
@@ -624,10 +627,7 @@ fn convert_block(b: &wasm_host::ViewBlock) -> Result<Block, String> {
                     lines: 0,
                 })
                 .collect(),
-            // 组件声明的表单**不给提交按钮**：组件没有"接收用户输入"的接口，
-            // 给个按钮只能连到某个模糊的工具调用，等于绕过审批写入。
-            // 组件要写数据，请暴露工具让模型调——那条路上有风险分级与审计。
-            submit: None,
+            submit: submit.clone(),
         },
         wasm_host::ViewBlock::Board(v) => Block::Board(
             v.iter()
@@ -652,11 +652,17 @@ fn convert_row(r: &wasm_host::ViewRow) -> Row {
 
 /// 收集块里所有未登记的动作名（用于拒因）。
 fn unknown_actions(b: &Block) -> Vec<String> {
-    rows_of(b)
+    let mut out: Vec<String> = rows_of(b)
         .flat_map(|r| r.actions.iter())
         .filter(|a| !is_known_action(a))
         .cloned()
-        .collect()
+        .collect();
+    if let Block::Form { submit: Some(a), .. } = b {
+        if !is_known_action(a) {
+            out.push(a.clone());
+        }
+    }
+    out
 }
 
 /// 把块里未登记的动作清空：宁可不可点，也不给一个点了没反应的假按钮。
@@ -680,6 +686,10 @@ fn strip_unknown_actions(b: Block) -> Block {
                 })
                 .collect(),
         ),
+        Block::Form { fields, submit } => Block::Form {
+            fields,
+            submit: submit.filter(|a| is_known_action(a)),
+        },
         other => other,
     }
 }
@@ -760,6 +770,47 @@ mod tests {
         assert_eq!(pages.len(), 1);
         // 认识的留下，重复的去掉一个，不认识的一个字都不留。
         assert_eq!(pages[0].actions, vec!["todo.add"]);
+        assert!(
+            rejects.iter().any(|r| r.contains("file.delete_all")),
+            "拒因应点名那个动作：{rejects:?}"
+        );
+    }
+
+    /// 组件声明的表单提交：登记过的动作原样留下（按钮贴在输入框下面），
+    /// 没登记的一律降级成只读表单——否则组件凭一个字符串就能造出"点了会写盘"的按钮。
+    #[test]
+    fn component_form_submit_goes_through_whitelist() {
+        let mut v = view("core.probe.page", &[]);
+        v.blocks = vec![
+            wasm_host::ViewBlock::Form {
+                fields: vec![wasm_host::ViewField {
+                    key: "text".into(),
+                    label: "新任务".into(),
+                    help: String::new(),
+                    kind: "text".into(),
+                    options: Vec::new(),
+                    section: "tasks".into(),
+                    restart: false,
+                }],
+                submit: Some("todo.add".into()),
+            },
+            wasm_host::ViewBlock::Form {
+                fields: vec![],
+                submit: Some("file.delete_all".into()),
+            },
+        ];
+        let (pages, rejects) = from_component_views(&[v]);
+        match &pages[0].blocks[0] {
+            Block::Form { fields, submit } => {
+                assert_eq!(fields.len(), 1);
+                assert_eq!(submit.as_deref(), Some("todo.add"));
+            }
+            other => panic!("第一块应是表单：{other:?}"),
+        }
+        match &pages[0].blocks[1] {
+            Block::Form { submit, .. } => assert!(submit.is_none(), "未登记的动作必须被清空"),
+            other => panic!("第二块应是表单：{other:?}"),
+        }
         assert!(
             rejects.iter().any(|r| r.contains("file.delete_all")),
             "拒因应点名那个动作：{rejects:?}"
