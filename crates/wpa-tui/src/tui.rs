@@ -904,7 +904,7 @@ impl App {
                     }
                     lines.push(Line::from(""));
                 }
-                Block::Form(fields) => {
+                Block::Form { fields, submit } => {
                     for fd in fields {
                         let val = if fd.value.is_empty() { "（空）".to_string() } else { fd.value.clone() };
                         lines.push(Line::from(vec![
@@ -912,6 +912,17 @@ impl App {
                             Span::raw(val),
                             Span::styled("  （终端只读，改配置请用桌面端）", Style::default().fg(Color::DarkGray)),
                         ]));
+                    }
+                    // 提交按钮在终端里不画（只读），但要显示"这一块是可保存的"，
+                    // 否则同一份页面契约在 TUI 与 GUI 里看起来像两种结构。
+                    if let Some(s) = submit {
+                        lines.push(Line::from(Span::styled(
+                            format!(
+                                "  [{}]（桌面端可提交）",
+                                wpa_engine::pages::action_label(s).unwrap_or(s)
+                            ),
+                            Style::default().fg(Color::DarkGray),
+                        )));
                     }
                     lines.push(Line::from(""));
                 }

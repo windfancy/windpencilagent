@@ -419,6 +419,9 @@ impl exports::windpencil::wpa::ui::Guest for Todo {
             desc: "模型维护的任务清单，落盘在本组件的 kv。".to_string(),
             icon: "task-board".to_string(),
             order: 30,
+            // 页头"新增"按钮：动作名属于宿主，宿主决定点击后弹输入框，
+            // 组件只声明"这一页应该有一个新增入口"。
+            actions: alloc::vec!["todo.add".to_string()],
             blocks: alloc::vec![
                 Block::Stats(alloc::vec![
                     Stat {

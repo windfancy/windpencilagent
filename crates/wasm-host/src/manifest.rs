@@ -15,13 +15,14 @@ pub const SUPPORTED_ABI_PREFIX: &str = "wpa@1.";
 
 /// 当前 ABI 版本。打包链路（`windpencilagent-tui pack`）与组件 `describe()` 都写这个值。
 ///
-/// 为什么 1.2：`ui` 接口在 1.2 增加了 `board` 块与 `row.key`，是**类型变更**
-/// （不是可选字段）。按 1.1 编出来的 full 组件，其 `block` variant 与宿主
-/// 期望的不同，实例化会失败且报错位置离原因很远——所以按 minor 提前拦。
-pub const ABI_VERSION: &str = "wpa@1.2.0";
+/// Why 1.3: `view` 在 1.3 增加了 `actions`（页级按钮）。这是**记录加字段**，
+/// 旧组件重新编译即可，但旧 `.wasm` 的 `view` 记录布局与新宿主不同，
+/// 实例化会在字段偏移上出错——所以按 minor 提前拦，错误信息才说得清原因。
+/// （1.2 是 `ui` 接口引入 `board` 与 `row.key`。）
+pub const ABI_VERSION: &str = "wpa@1.3.0";
 
-/// full world 要求的最小 ABI minor（1.1 起才有 `ui` 导出）。
-const FULL_MIN_MINOR: u32 = 2;
+/// full world 要求的最小 ABI minor（1.1 起才有 `ui` 导出；1.3 起 `view` 带 `actions`）。
+const FULL_MIN_MINOR: u32 = 3;
 
 /// 组件清单。字段逐项对齐 `wpa_api::GroupManifest`，少一个就会丢一类装配能力：
 /// `capabilities` 供能力解析、`depends_on` 供拓扑启停、`phases` 供阶段收敛、

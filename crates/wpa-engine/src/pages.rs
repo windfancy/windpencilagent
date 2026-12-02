@@ -40,19 +40,63 @@ pub const ORDER: &[(&str, u32)] = &[
     (ids::CFG_DATA, 130),
 ];
 
-/// 宿主页允许的行内动作。
+/// 宿主页允许的行内/页级动作。
 ///
 /// **组件只能引用这里已有的名字**：`from_component_views` 会把不在表内的动作
 /// 直接丢弃并记一条拒因。否则一个第三方组件只要写 `action = "file.delete_all"`，
 /// 前端就可能把它接到某个真实处理器上——动作名属于宿主，不属于组件。
+///
+/// 命名规则：`<对象>.<动词>`，对象是页面的数据属主（会话/领域/空间/模型/组件）。
+/// 动词只允许**低风险且可逆**的那几种；破坏性动作（删领域、删空间）在表里，
+/// 但前端必须先弹确认——名字能登记，不等于点了就执行。
 pub const ACTIONS: &[(&str, &str)] = &[
+    // —— 会话（数据在 base-store）——
+    ("session.new", "新会话"),
     ("session.open", "打开"),
     ("session.delete", "删除"),
-    ("domain.activate", "启用"),
-    ("space.open", "打开目录"),
+    ("session.export", "导出"),
+    // —— 任务板（数据在 core.todo 组件）——
+    ("todo.add", "新增"),
     ("todo.toggle", "切换完成"),
     ("todo.remove", "删除"),
+    // —— 记忆（数据在 core.memory 组件）——
+    ("memory.append", "追加"),
+    ("memory.load", "载入"),
+    // —— 技能（数据在 domains/<id>/skills）——
+    ("skill.import", "导入"),
     ("skill.toggle", "启用/停用"),
+    ("skill.remove", "移除"),
+    // —— 领域（数据在 domains/<id>/domain.toml）——
+    ("domain.activate", "启用"),
+    ("domain.create", "新建"),
+    ("domain.delete", "删除"),
+    ("domain.edit", "编辑说明书"),
+    ("domain.save", "保存"),
+    ("domain.toggle-component", "引用组件"),
+    ("domain.toggle-skill", "引用技能"),
+    ("domain.ext-add", "添加扩展"),
+    ("domain.ext-remove", "移除扩展"),
+    // —— 空间（数据在 spaces/<name>/）——
+    ("space.activate", "切换"),
+    ("space.create", "新建"),
+    ("space.delete", "删除"),
+    ("space.save", "保存"),
+    ("space.pick-dir", "选目录"),
+    ("space.open-dir", "打开目录"),
+    ("space.init-dir", "初始化"),
+    // —— 配置（数据在 config.toml）——
+    ("config.save", "保存"),
+    // —— 模型档案（数据在 [[llm.profiles]]）——
+    ("model.use", "启用"),
+    ("model.test", "测试"),
+    ("model.new", "新建"),
+    ("model.save", "保存"),
+    ("model.delete", "删除"),
+    // —— 组件运行时（数据在 components/ 目录）——
+    ("components.rescan", "重新扫描"),
+    ("components.open-dir", "打开目录"),
+    ("components.disable", "停用"),
+    ("components.reset-breaker", "复位熔断"),
 ];
 
 /// 动作 id 是否属于宿主。
@@ -141,6 +185,8 @@ fn chat(snap: &Snapshot) -> PageSpec {
         ("工具".into(), format!("{} 个", snap.tool_count)),
         ("数据目录".into(), snap.data_root.clone()),
     ]))
+    // 对话页的页头只放一个动作：换会话。其余（导出、删除）属于会话页。
+    .action("session.new")
     .when_empty("还没有对话");
 
     if !snap.warnings.is_empty() {
@@ -168,6 +214,7 @@ fn sessions(snap: &Snapshot) -> PageSpec {
         order_of(ids::SESSIONS),
     )
     .with(Block::Table { columns: cols, rows: snap.sessions.iter().map(session_row).collect() })
+    .action("session.new")
     .when_empty("还没有会话")
 }
 
@@ -182,7 +229,8 @@ fn session_row(s: &SessionRow) -> Row {
             format_time(s.updated_ms),
         ],
         tone: if s.turns == 0 { Tone::Muted } else { Tone::Ok },
-        actions: vec!["session.open".into()],
+        // 打开与删除都挂在行上：删会话是破坏性的，前端必须二次确认。
+        actions: vec!["session.open".into(), "session.delete".into()],
     }
 }
 
@@ -210,6 +258,7 @@ fn domain(snap: &Snapshot) -> PageSpec {
         columns: cols,
         rows: snap.domains.iter().map(domain_row).collect(),
     })
+    .action("domain.create")
     .when_empty("domains/ 下还没有领域");
 
     // 激活领域的说明书正文：领域页的核心是"这个领域把模型当成谁"。
@@ -245,7 +294,13 @@ fn domain_row(d: &DomainCardRow) -> Row {
             d.knowledge_entries.to_string(),
         ],
         tone,
-        actions: vec!["domain.activate".into()],
+        // 三个动作都挂在行上：当前领域那一行的"启用"前端会置灰，不靠数据层过滤
+        // （数据层过滤会让同一行的按钮数量随状态变化，表格会跳）。
+        actions: vec![
+            "domain.activate".into(),
+            "domain.edit".into(),
+            "domain.delete".into(),
+        ],
     }
 }
 
@@ -266,6 +321,7 @@ fn space(snap: &Snapshot) -> PageSpec {
         ],
         rows: snap.spaces.iter().map(space_row).collect(),
     })
+    .action("space.create")
     .when_empty("还没有工作区")
 }
 
@@ -279,7 +335,12 @@ fn space_row(s: &SpaceRow) -> Row {
             if s.root.is_empty() { s.cwd.clone() } else { s.root.clone() },
         ],
         tone: if s.active { Tone::Ok } else { Tone::Muted },
-        actions: vec!["space.open".into()],
+        // 切换空间会重建装配，属"重"操作；选目录与打开目录是纯本地动作。
+        actions: vec![
+            "space.activate".into(),
+            "space.pick-dir".into(),
+            "space.open-dir".into(),
+        ],
     }
 }
 
@@ -331,6 +392,8 @@ fn components(snap: &Snapshot) -> PageSpec {
         ],
         rows: tool_rows,
     })
+    .action("components.rescan")
+    .action("components.open-dir")
     .when_empty("没有装载任何组件")
 }
 
@@ -344,7 +407,9 @@ fn component_row(c: &ComponentRow) -> Row {
             c.views.to_string(),
         ],
         tone: if c.tools == 0 && c.views == 0 { Tone::Muted } else { Tone::Ok },
-        actions: Vec::new(),
+        // 停用 = 改名 `x.wasm.disabled`，不删文件：这是可逆的，
+        // 所以不需要前端二次确认，但按钮文案要用"停用"而不是"删除"。
+        actions: vec!["components.disable".into()],
     }
 }
 
@@ -362,6 +427,10 @@ fn config_page(
     page: ConfigPage,
 ) -> PageSpec {
     let mut out = PageSpec::host(id, title, desc, icon, order);
+    if page == ConfigPage::Model {
+        // 模型页的页头动作是"新建档案"：档案不是配置项，不能塞进某张卡片。
+        out = out.action("model.new");
+    }
     for card in cards() {
         if card.page != page {
             continue;
@@ -371,7 +440,9 @@ fn config_page(
             title: card.title.to_string(),
             body: card.desc.to_string(),
         });
-        out = out.with(Block::Form(fields));
+        // 每张卡一个提交按钮：一次只保存一卡，失败时用户知道是哪张卡没存上。
+        // submit 名是宿主登记的 `config.save`，前端据此把该块字段值交回来。
+        out = out.with(Block::form_submit(fields, "config.save"));
     }
     out.when_empty("这一页没有可配置项")
 }
@@ -404,6 +475,8 @@ fn form_field(cfg: &AppConfig, f: &crate::config_schema::Field) -> FormField {
     } else {
         raw
     };
+    // 列表类字段一行一条，单行输入框里编辑多行条目等于让人用逗号猜语法。
+    let lines = if matches!(f.kind, FieldKind::List) { 4 } else { 0 };
     FormField {
         key: f.key.to_string(),
         label: f.label.to_string(),
@@ -414,6 +487,7 @@ fn form_field(cfg: &AppConfig, f: &crate::config_schema::Field) -> FormField {
         // 分区不可热更新 = 改完要重启，与卡片上的「需重启」提示同源。
         restart: !f.section.is_hot(),
         readonly: false,
+        lines,
     }
 }
 
@@ -479,6 +553,17 @@ pub fn from_component_views(
             }
         }
 
+        // 页级动作与行内动作同一套规则：只留宿主登记过的名字。
+        // 去重是因为"同一页声明两次新增"只会让前端画两个一模一样的按钮。
+        let mut actions: Vec<String> = Vec::new();
+        for a in &v.actions {
+            if !is_known_action(a) {
+                rejects.push(format!("页 `{}` 引用了未登记的动作 `{a}`（已丢弃）", v.id));
+            } else if !actions.contains(a) {
+                actions.push(a.clone());
+            }
+        }
+
         out.push(PageSpec {
             id: v.id.clone(),
             title: if v.title.trim().is_empty() { v.id.clone() } else { v.title.clone() },
@@ -491,6 +576,7 @@ pub fn from_component_views(
             source: v.component.clone(),
             blocks,
             empty: "该组件的这一页暂无数据".into(),
+            actions,
         });
     }
     out.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.id.cmp(&b.id)));
@@ -523,8 +609,9 @@ fn convert_block(b: &wasm_host::ViewBlock) -> Result<Block, String> {
                 .collect(),
             rows: rows.iter().map(convert_row).collect(),
         },
-        wasm_host::ViewBlock::Form(v) => Block::Form(
-            v.iter()
+        wasm_host::ViewBlock::Form(v) => Block::Form {
+            fields: v
+                .iter()
                 .map(|f| FormField {
                     key: f.key.clone(),
                     label: f.label.clone(),
@@ -534,9 +621,14 @@ fn convert_block(b: &wasm_host::ViewBlock) -> Result<Block, String> {
                     options: f.options.clone(),
                     restart: f.restart,
                     readonly: false,
+                    lines: 0,
                 })
                 .collect(),
-        ),
+            // 组件声明的表单**不给提交按钮**：组件没有"接收用户输入"的接口，
+            // 给个按钮只能连到某个模糊的工具调用，等于绕过审批写入。
+            // 组件要写数据，请暴露工具让模型调——那条路上有风险分级与审计。
+            submit: None,
+        },
         wasm_host::ViewBlock::Board(v) => Block::Board(
             v.iter()
                 .map(|l| Lane {
@@ -639,4 +731,80 @@ pub fn format_time(ms: u64) -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = y + if m <= 2 { 1 } else { 0 };
     format!("{y:04}-{m:02}-{d:02} {:02}:{:02}", tod / 3600, (tod % 3600) / 60)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn view(id: &str, actions: &[&str]) -> wasm_host::ComponentView {
+        wasm_host::ComponentView {
+            id: id.to_string(),
+            title: "T".into(),
+            desc: String::new(),
+            icon: String::new(),
+            order: 200,
+            actions: actions.iter().map(|s| s.to_string()).collect(),
+            blocks: Vec::new(),
+            component: "core.probe".into(),
+        }
+    }
+
+    /// 组件写了一个没登记的动作名：必须丢弃并留拒因，不能画出一个点不动的按钮。
+    #[test]
+    fn unknown_page_action_is_dropped_with_reason() {
+        let (pages, rejects) = from_component_views(&[view(
+            "core.probe.page",
+            &["todo.add", "file.delete_all", "todo.add"],
+        )]);
+        assert_eq!(pages.len(), 1);
+        // 认识的留下，重复的去掉一个，不认识的一个字都不留。
+        assert_eq!(pages[0].actions, vec!["todo.add"]);
+        assert!(
+            rejects.iter().any(|r| r.contains("file.delete_all")),
+            "拒因应点名那个动作：{rejects:?}"
+        );
+    }
+
+    /// 宿主自己声明的页级动作必须全部在表内——否则 TUI/GUI 会画出一个
+    /// 宿主自己都路由不到的按钮（这类错误只有前端点了才会发现）。
+    #[test]
+    fn host_pages_only_declare_registered_actions() {
+        let pages = host_pages(&Snapshot::default(), &AppConfig::default());
+        for p in &pages {
+            for a in &p.actions {
+                assert!(is_known_action(a), "页 `{}` 声明了未登记的动作 `{a}`", p.id);
+            }
+        }
+    }
+
+    /// 宿主页的每个动作都必须有中文名，否则按钮会显示成 `space.activate` 这种。
+    #[test]
+    fn every_host_action_has_a_label() {
+        let pages = host_pages(&Snapshot::default(), &AppConfig::default());
+        for p in &pages {
+            for a in &p.actions {
+                assert!(action_label(a).is_some(), "动作 `{a}` 缺中文名");
+            }
+        }
+    }
+
+    /// 配置页的每张卡都应可保存：`submit` 指向 `config.save`。
+    #[test]
+    fn config_forms_are_submittable() {
+        let pages = host_pages(&Snapshot::default(), &AppConfig::default());
+        let cfg_pages: Vec<&PageSpec> = pages
+            .iter()
+            .filter(|p| p.id.starts_with("config."))
+            .collect();
+        assert_eq!(cfg_pages.len(), 4, "宿主配置页应为 4 页");
+        for p in cfg_pages {
+            let forms = p
+                .blocks
+                .iter()
+                .filter(|b| matches!(b, Block::Form { submit: Some(_), .. }))
+                .count();
+            assert!(forms > 0, "配置页 `{}` 没有可提交表单", p.id);
+        }
+    }
 }

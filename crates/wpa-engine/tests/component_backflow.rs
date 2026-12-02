@@ -17,9 +17,15 @@ use wpa_api::{RiskTier, Tool, ToolCtx, ToolResult};
 use wpa_core::ToolRegistry;
 use wpa_engine::{InvokePolicy, RegistryServices};
 
-const MANIFEST: &str = r#"{"id":"full.probe","name":"全能力探针","version":"0.1.0",
-    "abi":"wpa@1.2.0","sandbox":"full","description":"验收 full world","capabilities":[],
-    "depends-on":[],"phases":[],"hook-priority":20}"#;
+/// full 夹具的 abi 必须等于宿主当前版本（写死会在升 minor 时静默失效）。
+fn manifest() -> String {
+    format!(
+        r#"{{"id":"full.probe","name":"全能力探针","version":"0.1.0",
+    "abi":"{}","sandbox":"full","description":"验收 full world","capabilities":[],
+    "depends-on":[],"phases":[],"hook-priority":20}}"#,
+        wpa_engine::ABI_VERSION
+    )
+}
 
 /// 组件会回调 `echo.echo`，这个替身把它真的执行一遍并回报上下文。
 struct Echo;
@@ -111,7 +117,7 @@ fn setup(tag: &str, allow: &[&str]) -> (ComponentHost, String, PathBuf) {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../wasm-host/tests/fixtures/full.wasm");
     let wasm = std::fs::read(&src).expect("夹具 full.wasm 缺失");
     let path = work.join("full.wasm");
-    std::fs::write(&path, inject_manifest(wasm, MANIFEST)).unwrap();
+    std::fs::write(&path, inject_manifest(wasm, &manifest())).unwrap();
 
     let id = host.load(&path).expect("full world 组件应能加载");
     (host, id, work)

@@ -43,10 +43,13 @@ fn inject_manifest(mut wasm: Vec<u8>, json: &str) -> Vec<u8> {
 }
 
 fn manifest() -> String {
-    r#"{"id":"full.probe","name":"全能力探针","version":"0.1.0","abi":"wpa@1.2.0",
+    // abi 跟着宿主走：写死会在每次升 minor 时让整个 full world 用例集体失效。
+    format!(
+        r#"{{"id":"full.probe","name":"全能力探针","version":"0.1.0","abi":"{}",
         "sandbox":"full","description":"验收 full world","capabilities":[],
-        "depends-on":[],"phases":[],"hook-priority":20}"#
-        .to_string()
+        "depends-on":[],"phases":[],"hook-priority":20}}"#,
+        wasm_host::ABI_VERSION
+    )
 }
 
 fn tmp(tag: &str) -> PathBuf {

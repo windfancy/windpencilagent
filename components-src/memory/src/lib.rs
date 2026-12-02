@@ -357,6 +357,8 @@ impl exports::windpencil::wpa::ui::Guest for Memory {
             desc: "长期记忆与当日记录：模型跨会话能记住的东西。".to_string(),
             icon: "memory".to_string(),
             order: 70,
+            // 追加一条记忆：宿主弹多行输入，写进当日文件。
+            actions: vec!["memory.append".to_string()],
             blocks: vec![
                 Block::Stats(vec![
                     Stat {

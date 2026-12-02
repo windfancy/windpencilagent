@@ -172,6 +172,9 @@ constraints = '''
 #
 # 注意：这里是**声明**，不是开关。组件装不装看 components/ 目录；
 # 写在这里只是让本领域的工具面与 prompt 收敛到这几项。
+#
+# `core` = 内核内置四个工具（read / write / edit / bash），它不是组件，
+# 不带 wasm；其余四项各自对应 components/ 下的一个 .wasm。
 # ---------------------------------------------------------------------------
 components = [
     "core",            # 内核内置：read / write / edit / bash

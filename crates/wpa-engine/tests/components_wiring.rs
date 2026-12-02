@@ -38,12 +38,12 @@ fn stage(dir: &Path, names: &[&str]) {
     for n in names {
         let bytes = std::fs::read(fixtures().join(n)).expect("读夹具");
         let json = match *n {
-            "plan.wasm" => PLAN_MANIFEST,
-            "todo.wasm" => TODO_MANIFEST,
-            "full.wasm" => FULL_MANIFEST,
+            "plan.wasm" => PLAN_MANIFEST.to_string(),
+            "todo.wasm" => TODO_MANIFEST.to_string(),
+            "full.wasm" => full_manifest(),
             other => panic!("没有为 {other} 准备清单"),
         };
-        let m: wasm_host::PluginManifest = serde_json::from_str(json).expect("清单 JSON");
+        let m: wasm_host::PluginManifest = serde_json::from_str(&json).expect("清单 JSON");
         let out = wasm_host::attach_manifest(&bytes, &m).expect("补清单");
         std::fs::write(dir.join(n), out).expect("写组件");
     }
@@ -57,9 +57,15 @@ const TODO_MANIFEST: &str = r#"{"id":"core.todo","name":"待办清单","version"
  "abi":"wpa@1.0.0","sandbox":"standard","description":"跨回合待办","capabilities":[],
  "depends-on":[],"phases":[],"hook-priority":5}"#;
 
-const FULL_MANIFEST: &str = r#"{"id":"core.full","name":"全套能力","version":"0.1.0",
- "abi":"wpa@1.2.0","sandbox":"full","description":"全套能力探针","capabilities":[],
- "depends-on":[],"phases":[],"hook-priority":1}"#;
+/// full 夹具的 abi 必须等于宿主当前版本：写死会在升 minor 时静默失效。
+fn full_manifest() -> String {
+    format!(
+        r#"{{"id":"core.full","name":"全套能力","version":"0.1.0",
+ "abi":"{}","sandbox":"full","description":"全套能力探针","capabilities":[],
+ "depends-on":[],"phases":[],"hook-priority":1}}"#,
+        wpa_engine::ABI_VERSION
+    )
+}
 
 fn cfg_for(dir: &Path, kv: &Path) -> AppConfig {
     let mut cfg = AppConfig::default();

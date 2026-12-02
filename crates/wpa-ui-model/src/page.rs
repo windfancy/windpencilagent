@@ -104,6 +104,31 @@ pub struct FormField {
     pub restart: bool,
     /// 本页只展示不可改（TUI 只读模式用）。
     pub readonly: bool,
+    /// 多行行数：0 = 单行；>0 = 画这么多行的文本框。
+    ///
+    /// 说明书、系统提示这类字段塞进单行输入框等于让人用放大镜编辑。
+    /// 由声明方给出（它才知道这段文字该有多长），前端不再猜。
+    pub lines: u8,
+}
+
+impl FormField {
+    /// 单行字段（绝大多数配置项）。
+    pub fn new(key: &str, label: &str, value: String, kind: &str) -> Self {
+        Self {
+            key: key.to_string(),
+            label: label.to_string(),
+            value,
+            kind: kind.to_string(),
+            lines: 0,
+            ..Default::default()
+        }
+    }
+
+    /// 多行字段（说明书 / 提示词 / 备注）。
+    pub fn multiline(mut self, lines: u8) -> Self {
+        self.lines = lines;
+        self
+    }
 }
 
 /// 看板的一列。
@@ -123,7 +148,14 @@ pub enum Block {
     /// 单列条目：只取 `cells[0]`。
     Entries(Vec<Row>),
     Table { columns: Vec<Column>, rows: Vec<Row> },
-    Form(Vec<FormField>),
+    /// 表单块。`submit` 非空时前端在块尾画一个提交按钮，点击后把
+    /// `(页 id, submit, 各字段当前值)` 交给宿主——**表单值不上报给组件**，
+    /// 组件拿不到用户输入，这是刻意的：写入必须走受审批的工具。
+    Form {
+        fields: Vec<FormField>,
+        /// 提交动作名（必须在宿主动作表里）；`None` = 只读展示。
+        submit: Option<String>,
+    },
     /// 分列看板：列 + 列内卡片（任务板）。
     Board(Vec<Lane>),
     /// 纯文本块（说明书原文、关于信息、诊断输出）。
@@ -136,13 +168,23 @@ pub enum Block {
 }
 
 impl Block {
+    /// 只读表单（展示当前值，无提交按钮）。
+    pub fn form(fields: Vec<FormField>) -> Self {
+        Block::Form { fields, submit: None }
+    }
+
+    /// 可提交表单：`submit` 是宿主动作名（如 `config.save`）。
+    pub fn form_submit(fields: Vec<FormField>, submit: &str) -> Self {
+        Block::Form { fields, submit: Some(submit.to_string()) }
+    }
+
     /// 该块是否没有任何内容（前端据此跳过，避免渲染空卡片）。
     pub fn is_empty(&self) -> bool {
         match self {
             Block::Stats(v) => v.is_empty(),
             Block::Entries(v) => v.is_empty(),
             Block::Table { rows, .. } => rows.is_empty(),
-            Block::Form(v) => v.is_empty(),
+            Block::Form { fields, .. } => fields.is_empty(),
             Block::Board(v) => v.iter().all(|l| l.rows.is_empty()),
             Block::Text { body, .. } => body.trim().is_empty(),
             Block::Facts(v) => v.is_empty(),
@@ -155,7 +197,7 @@ impl Block {
             Block::Stats(_) => "stats",
             Block::Entries(_) => "entries",
             Block::Table { .. } => "table",
-            Block::Form(_) => "form",
+            Block::Form { .. } => "form",
             Block::Board(_) => "board",
             Block::Text { .. } => "text",
             Block::Facts(_) => "facts",
@@ -168,7 +210,7 @@ impl Block {
             Block::Stats(v) => v.len(),
             Block::Entries(v) => v.len(),
             Block::Table { rows, .. } => rows.len(),
-            Block::Form(v) => v.len(),
+            Block::Form { fields, .. } => fields.len(),
             Block::Board(v) => v.iter().map(|l| l.rows.len()).sum(),
             Block::Text { .. } | Block::Facts(_) => 1,
         }
@@ -195,6 +237,11 @@ pub struct PageSpec {
     ///
     /// 空状态文案必须由声明方给：前端猜不出"0 条"是因为没数据还是没装组件。
     pub empty: String,
+    /// 页级动作名（页头按钮，如"新建会话""重新扫描"）。
+    ///
+    /// 与行内动作同一张白名单：**动作名属于宿主**。组件若写了未登记的名字，
+    /// 装配层直接丢弃并记拒因——组件不能凭一个字符串凭空造出按钮。
+    pub actions: Vec<String>,
 }
 
 impl PageSpec {
@@ -210,12 +257,19 @@ impl PageSpec {
             source: String::new(),
             blocks: Vec::new(),
             empty: String::new(),
+            actions: Vec::new(),
         }
     }
 
     /// 追加一块内容。
     pub fn with(mut self, block: Block) -> Self {
         self.blocks.push(block);
+        self
+    }
+
+    /// 追加一个页级动作。
+    pub fn action(mut self, name: &str) -> Self {
+        self.actions.push(name.to_string());
         self
     }
 
@@ -264,9 +318,36 @@ mod tests {
         assert_eq!(Block::Stats(vec![]).kind(), "stats");
         assert_eq!(Block::Entries(vec![]).kind(), "entries");
         assert_eq!(Block::Table { columns: vec![], rows: vec![] }.kind(), "table");
-        assert_eq!(Block::Form(vec![]).kind(), "form");
+        assert_eq!(Block::form(vec![]).kind(), "form");
         assert_eq!(Block::Board(vec![]).kind(), "board");
         assert_eq!(Block::Text { title: String::new(), body: String::new() }.kind(), "text");
         assert_eq!(Block::Facts(vec![]).kind(), "facts");
+    }
+
+    #[test]
+    fn form_submit_is_optional() {
+        let fs = vec![FormField::new("a", "A", "1".into(), "text")];
+        assert!(matches!(Block::form(fs.clone()), Block::Form { submit: None, .. }));
+        match Block::form_submit(fs, "config.save") {
+            Block::Form { submit, .. } => assert_eq!(submit.as_deref(), Some("config.save")),
+            _ => panic!("应为 form 块"),
+        }
+    }
+
+    #[test]
+    fn page_actions_are_ordered_and_deduped_by_construction() {
+        let p = PageSpec::host("x", "X", "", "i", 1)
+            .action("session.new")
+            .action("session.new");
+        // 契约层不去重：去重属于装配层（它才知道哪些动作真的可用）。
+        // 这里只保证顺序即声明顺序，前端照序画按钮。
+        assert_eq!(p.actions, vec!["session.new", "session.new"]);
+    }
+
+    #[test]
+    fn multiline_field_keeps_line_count() {
+        let f = FormField::new("k", "K", String::new(), "text").multiline(6);
+        assert_eq!(f.lines, 6);
+        assert_eq!(FormField::new("k", "K", String::new(), "text").lines, 0);
     }
 }

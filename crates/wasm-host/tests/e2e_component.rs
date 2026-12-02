@@ -59,10 +59,13 @@ fn fixture(tag: &str) -> (std::path::PathBuf, Vec<u8>) {
 }
 
 fn manifest(sandbox: &str) -> String {
+    // abi 取宿主的当前版本：写死会在每次升 minor 时让"world 不符"的用例
+    // 提前死在 ABI 闸上，验不到它本意要验的那件事。
     format!(
-        r#"{{"id":"hello.echo","name":"回声","version":"0.1.0","abi":"wpa@1.2.0",
+        r#"{{"id":"hello.echo","name":"回声","version":"0.1.0","abi":"{}",
             "sandbox":"{sandbox}","description":"夹具","capabilities":["text_echo"],
-            "depends-on":[],"phases":[],"hook-priority":100}}"#
+            "depends-on":[],"phases":[],"hook-priority":100}}"#,
+        wasm_host::ABI_VERSION
     )
 }
 

@@ -525,7 +525,15 @@ fn dump_pages(
         let blocks: Vec<String> = p
             .blocks
             .iter()
-            .map(|b| format!("{}({})", b.kind(), b.len()))
+            .map(|b| match b {
+                // 可提交表单要标出提交动作：否则"这页能不能改"在 dump 里看不出来。
+                wpa_ui_model::Block::Form { fields, submit: Some(s) } => format!(
+                    "form({}→{})",
+                    fields.len(),
+                    wpa_engine::pages::action_label(s).unwrap_or(s)
+                ),
+                other => format!("{}({})", other.kind(), other.len()),
+            })
             .collect();
         println!(
             "{:>4}  {:<22} {:<8} {}",
@@ -533,6 +541,14 @@ fn dump_pages(
         );
         if !p.desc.is_empty() {
             println!("        {}", p.desc);
+        }
+        if !p.actions.is_empty() {
+            let names: Vec<&str> = p
+                .actions
+                .iter()
+                .map(|a| wpa_engine::pages::action_label(a).unwrap_or(a.as_str()))
+                .collect();
+            println!("        动作：{}", names.join(" / "));
         }
         if blocks.is_empty() {
             println!("        （无内容块，空状态：{}）", p.empty);

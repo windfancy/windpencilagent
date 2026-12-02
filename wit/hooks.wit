@@ -1,4 +1,4 @@
-package windpencil:wpa@1.2.0;
+package windpencil:wpa@1.3.0;
 
 // 事件钩子：扩展不仅能观察，还能改变流程本身。
 //

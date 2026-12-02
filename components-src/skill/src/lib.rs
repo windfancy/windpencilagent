@@ -495,6 +495,8 @@ impl exports::windpencil::wpa::ui::Guest for Skill {
             desc: "装好的技能：名字、触发场景、正文规模。".to_string(),
             icon: "skill".to_string(),
             order: 60,
+            // 导入技能：宿主弹文件选择器，把 .md 拷进当前领域的 skills/。
+            actions: vec!["skill.import".to_string()],
             blocks: vec![
                 Block::Stats(vec![
                     Stat {

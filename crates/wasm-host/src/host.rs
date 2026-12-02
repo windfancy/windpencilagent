@@ -1254,6 +1254,7 @@ impl Instance {
                 desc: v.desc,
                 icon: v.icon,
                 order: v.order,
+                actions: v.actions,
                 blocks: v.blocks.into_iter().map(convert_block).collect(),
                 component: String::new(),
             })
@@ -2360,6 +2361,8 @@ pub struct ComponentView {
     pub desc: String,
     pub icon: String,
     pub order: u32,
+    /// 页级动作名（页头按钮）。宿主白名单外的名字会被装配层丢弃。
+    pub actions: Vec<String>,
     /// 页内内容块，自上而下。空 = 该页暂无数据（宿主显示空状态）。
     pub blocks: Vec<ViewBlock>,
     /// 声明它的组件 id（宿主填，组件自己拿不到也改不了）。
@@ -2681,9 +2684,10 @@ mod tests {
         let p = dir.join("std.wasm");
         std::fs::write(
             &p,
-            wasm_with_manifest(
-                r#"{"id":"x.z","name":"x","version":"0.1.0","abi":"wpa@1.2.0","sandbox":"full"}"#,
-            ),
+            wasm_with_manifest(&format!(
+                r#"{{"id":"x.z","name":"x","version":"0.1.0","abi":"{}","sandbox":"full"}}"#,
+                manifest::ABI_VERSION
+            )),
         )
         .unwrap();
 
