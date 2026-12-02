@@ -46,6 +46,20 @@ impl ToolRegistry {
         self.tools.read().unwrap().get(name).cloned()
     }
 
+    /// 覆盖插入（同名替换），返回是否替换了旧的。
+    ///
+    /// 与 [`insert`] 的分工：`insert` 把重名当装配错误——组件静默顶掉内置
+    /// `read` 是必须被拦下的事故；`upsert` 用于**同一次装配的整表刷新**
+    /// （领域切换后重建 `use` 的目录）。用一次写锁完成替换，避免
+    /// `remove` + `insert` 之间出现"工具不存在"的空窗：组件恰好在这个
+    /// 窗口回调，会拿到一个本不该出现的"未注册"。
+    ///
+    /// 调用方必须自己保证只在"确实是同一个工具的新版本"时使用。
+    pub fn upsert(&self, tool: Arc<dyn Tool>) -> bool {
+        let name = tool.name().to_string();
+        self.tools.write().unwrap().insert(name, tool).is_some()
+    }
+
     pub fn contains(&self, name: &str) -> bool {
         self.tools.read().unwrap().contains_key(name)
     }
@@ -112,6 +126,9 @@ impl ToolRegistry {
     /// 错误有 N 种说法，模型学不到统一规律；而且工具实现一旦漏检，缺参就会
     /// 变成"用默认值跑一遍"——静默执行比报错危险得多。
     ///
+    /// 判定本体在 [`wpa_api::missing_required`]：`use` 转调内层工具时用的是
+    /// 同一份实现，不允许两条路径出现"一个拦、一个放"。
+    ///
     /// `null` 视为缺失（模型常用 `null` 表示"这个字段我不给"）。
     /// 未知工具返回空：那是"不在可见工具面"的问题，由调用方单独报错。
     pub fn missing_required(&self, name: &str, args: &serde_json::Value) -> Vec<String> {
@@ -119,18 +136,7 @@ impl ToolRegistry {
         let Some(tool) = tool else {
             return Vec::new();
         };
-        let schema = tool.input_schema();
-        let Some(req) = schema.get("required").and_then(|v| v.as_array()) else {
-            return Vec::new();
-        };
-        req.iter()
-            .filter_map(|v| v.as_str())
-            .filter(|k| match args.get(*k) {
-                Some(v) => v.is_null(),
-                None => true,
-            })
-            .map(str::to_string)
-            .collect()
+        wpa_api::missing_required(&tool.input_schema(), args)
     }
 }
 
@@ -172,6 +178,16 @@ mod tests {
     fn unknown_tool_risk_is_critical() {
         let r = ToolRegistry::new();
         assert_eq!(r.risk_for("nope", &json!({})), RiskTier::Critical);
+    }
+
+    #[test]
+    fn upsert_replaces_without_the_insert_conflict() {
+        let r = ToolRegistry::new();
+        r.insert(Arc::new(Dummy("x"))).unwrap();
+        assert!(r.upsert(Arc::new(Dummy("x"))), "应报告替换了旧的");
+        assert_eq!(r.len(), 1, "替换不该让数量增加");
+        assert!(!r.upsert(Arc::new(Dummy("y"))), "新名字不该报告替换");
+        assert_eq!(r.len(), 2);
     }
 
     #[test]

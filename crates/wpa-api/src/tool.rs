@@ -49,6 +49,26 @@ pub trait Tool: Send + Sync + 'static {
     async fn call(&self, ctx: &ToolCtx, args: Value) -> ToolResult;
 }
 
+/// 按 JSON Schema 的 `required` 检查缺参，返回缺失的字段名。
+///
+/// 放在契约层而不是各调用方：注册表（直接调用）与 `use`（转调）必须用**同一套**
+/// 判定，否则"直接调会报缺参、转调却拿着空值跑一遍"——静默执行比报错危险。
+///
+/// `null` 视为缺失（模型常用 `null` 表示"这个字段我不给"）。
+pub fn missing_required(schema: &Value, args: &Value) -> Vec<String> {
+    let Some(req) = schema.get("required").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    req.iter()
+        .filter_map(|v| v.as_str())
+        .filter(|k| match args.get(*k) {
+            Some(v) => v.is_null(),
+            None => true,
+        })
+        .map(str::to_string)
+        .collect()
+}
+
 /// 一次工具调用的上下文。**纯数据**：不持有任何运行时句柄，
 /// 这样 `wpa-api` 仍然可以被独立 workspace 的树引用。
 #[derive(Debug, Clone, Default)]

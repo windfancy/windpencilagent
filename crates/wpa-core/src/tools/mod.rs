@@ -1,14 +1,19 @@
-//! 内置四件套：`read` / `write` / `edit` / `bash`。
+//! 内置工具：`read` / `write` / `edit` / `bash`，外加一个**条件性**的 `use`。
 //!
 //! 只保留 pi 式内核必需的最小集合（§2.4 的减法）：
 //! 文件读、文件写、文件改、命令执行。其余能力（搜索、抓取、todo、plan …）
 //! 一律做成组件——内核不预留"以后可能会用"的钩子。
+//!
+//! `use` 是例外，但也不破坏这条：它不带任何业务能力，只是"按名字转调一个
+//! 已经装好的 [`Tool`]"。没有扩展工具时装配层根本不注册它。
 
 pub mod bash;
 pub mod fs;
+pub mod r#use;
 
 pub use bash::BashTool;
 pub use fs::{EditTool, ReadTool, WriteTool};
+pub use r#use::UseTool;
 
 /// 单次工具输出给模型的字符上限。超出被截断并显式标注。
 pub const MAX_TOOL_OUTPUT: usize = 16_000;

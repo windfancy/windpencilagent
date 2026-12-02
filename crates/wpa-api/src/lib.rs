@@ -32,7 +32,7 @@ pub mod tool;
 pub use constraint::{Constraint, ConstraintSeverity};
 pub use hooks::{Decision, EventKind, PluginEvent, Verdict};
 pub use risk::RiskTier;
-pub use tool::{Tool, ToolCtx, ToolResult};
+pub use tool::{missing_required, Tool, ToolCtx, ToolResult};
 
 /// 契约层统一错误类型。
 #[derive(Debug, thiserror::Error)]

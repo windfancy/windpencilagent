@@ -582,9 +582,36 @@ impl Engine {
                 self.views = report.views;
                 self.host = report.host;
 
-                // 领域注入：persona + 工作范式 + 红线 与 AGENTS.md 并列
-                let sections = domain_sections(&self.cfg, root.as_deref());
+                // 领域注入：persona + 工作范式 + 红线 与 AGENTS.md 并列。
+                // 只装载一次：同一份 pack 还要用来装配 `[[external]]` 外部工具，
+                // 再 load 一遍虽然不贵，但"prompt 里的领域"和"工具面的领域"
+                // 万一是两份不同的文件（用户正在编辑），就会各说各话。
+                let pack = load_domain_pack(&self.cfg);
+                let sections = domain_sections(pack.as_ref(), root.as_deref());
                 agent.set_prompt_sections(sections);
+                if let Some(pack) = &pack {
+                    // 领域私有本机程序 → 内核的 `use`。不走 bash：命令行拼接
+                    // 会把参数里的 `&`、`|`、引号变成 shell 语法。
+                    let rep = wpa_engine::install_external_use(&mut agent, &pack.dir, &pack.external);
+                    for w in &rep.warnings {
+                        tracing::warn!("外部工具：{w}");
+                        push_trace(&self.window, &self.ui.traces, "gear", "外部工具", w.clone(), "warn");
+                    }
+                    if !rep.targets.is_empty() {
+                        push_trace(
+                            &self.window,
+                            &self.ui.traces,
+                            "tool",
+                            "工具",
+                            format!(
+                                "`use` 可调用 {} 个外部工具：{}",
+                                rep.targets.len(),
+                                rep.targets.join("、")
+                            ),
+                            "ok",
+                        );
+                    }
+                }
 
                 // 会话恢复
                 let meta = wpa_engine::SessionMeta {
@@ -1754,15 +1781,23 @@ impl Engine {
         }
 
         let root = self.workspace_root();
-        let sections = domain_sections(&self.cfg, root.as_deref());
+        // 每回合重读领域：prompt 段与外部工具都按当前 `domain.toml` 重建，
+        // 改完下一轮生效，不用重启。
+        let pack = load_domain_pack(&self.cfg);
+        let sections = domain_sections(pack.as_ref(), root.as_deref());
 
         push_msg(&self.window, &self.ui.messages, "user", text.clone());
         set_busy(&self.window, true);
 
         let out = {
             let agent = self.agent.as_mut().expect("checked above");
-            // 每回合重读领域 + AGENTS.md：改完下一轮生效，不用重启。
             agent.set_prompt_sections(sections);
+            if let Some(pack) = &pack {
+                let rep = wpa_engine::install_external_use(agent, &pack.dir, &pack.external);
+                for w in &rep.warnings {
+                    tracing::warn!("外部工具：{w}");
+                }
+            }
             self.rt.block_on(agent.turn(&text))
         };
         set_busy(&self.window, false);
@@ -2434,10 +2469,26 @@ impl Engine {
 // ---------------------------------------------------------------------------
 
 /// 领域说明书三段 + AGENTS.md 拼成的提示词段。
-fn domain_sections(cfg: &AppConfig, root: Option<&Path>) -> Vec<String> {
-    let dir = cfg.active_domain_dir();
+/// 当前领域的完整包。`None` = 没有可读的 `domain.toml`（纯内置工具形态合法）。
+///
+/// 单独抽一个函数而不是在调用点 `load().ok()`：`ensure_agent` 里既要用它生成
+/// prompt 段，又要用它装外部工具，两处必须拿到同一份。
+fn load_domain_pack(cfg: &AppConfig) -> Option<wpa_engine::domain::DomainPack> {
+    match wpa_engine::domain::load(&cfg.active_domain_dir()) {
+        Ok(p) => Some(p),
+        Err(e) => {
+            tracing::warn!("领域装载失败：{e}");
+            None
+        }
+    }
+}
+
+fn domain_sections(
+    pack: Option<&wpa_engine::domain::DomainPack>,
+    root: Option<&Path>,
+) -> Vec<String> {
     let mut sections: Vec<String> = Vec::new();
-    if let Ok(pack) = wpa_engine::domain::load(&dir) {
+    if let Some(pack) = pack {
         if let Some(p) = pack.persona() {
             sections.push(format!("【角色】\n{p}"));
         }

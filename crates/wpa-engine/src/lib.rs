@@ -24,6 +24,7 @@ pub mod config;
 pub mod config_schema;
 pub mod core_services;
 pub mod domain;
+pub mod external_tool;
 pub mod hooks_bridge;
 pub mod llm;
 pub mod minimal;
@@ -35,6 +36,7 @@ pub mod wasm_services;
 
 pub use approval_ui::{ApprovalBridge, ApprovalChoice, ApprovalMode, PendingApproval};
 pub use component_tool::{install_component_tools, ComponentTool};
+pub use external_tool::{install_external_use, ExternalTool, UseInstall};
 pub use config::{AppConfig, ChangeSet, ConfigSection};
 pub use config_schema::{cards, field, fields, Card, ConfigPage, Field, FieldKind};
 pub use core_services::{InvokePolicy, RegistryServices};

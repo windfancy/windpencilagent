@@ -129,6 +129,7 @@ fn print_tools(cfg: &AppConfig) -> anyhow::Result<()> {
     println!("  write · 写文件");
     println!("  edit  · 按片段替换（避免整文件重写）");
     println!("  bash  · 执行命令（默认需审批）");
+    println!("  use   · 按名字转调扩展工具（仅在领域声明了可用外部工具时注册）");
 
     let cwd = std::env::current_dir().ok();
     let registry = Arc::new(wpa_core::ToolRegistry::new());
@@ -143,6 +144,39 @@ fn print_tools(cfg: &AppConfig) -> anyhow::Result<()> {
         }
         Ok(_) => println!("\n组件工具：无（components/ 为空或未启用）"),
         Err(e) => println!("\n组件装配失败：{e}"),
+    }
+
+    // 领域私有外部工具：模型只能通过 `use` 调它们，不经过 shell。
+    // 这里只做"装载期能不能变成工具"的判定（文件在不在、名字合不合法），
+    // 不启动任何进程——自检不该有副作用。
+    println!("\n扩展工具（`use` 的目标，不经 bash）：");
+    use wpa_api::Tool as _;
+    match wpa_engine::domain::load(&cfg.active_domain_dir()) {
+        Ok(pack) => {
+            let mut n = 0;
+            for d in &pack.external {
+                if d.kind_norm() != "exe" {
+                    println!("  {} · 跳过：声明式插件已停止支持", d.display_name());
+                    continue;
+                }
+                match wpa_engine::ExternalTool::build(d, &pack.dir) {
+                    Ok((t, _)) => {
+                        println!(
+                            "  {} · {}（风险 {}）",
+                            t.name(),
+                            t.brief(),
+                            t.risk().as_str()
+                        );
+                        n += 1;
+                    }
+                    Err(e) => println!("  {} · 不可用：{e}", d.display_name()),
+                }
+            }
+            if n == 0 && pack.external.is_empty() {
+                println!("  （无：domain.toml 没有 [[external]] 声明）");
+            }
+        }
+        Err(e) => println!("  （领域未装载：{e}）"),
     }
     Ok(())
 }

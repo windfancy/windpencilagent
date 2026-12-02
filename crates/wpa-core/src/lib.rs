@@ -46,4 +46,4 @@ pub use policy::Policy;
 pub use prompt::{system_prompt, PROMPT_VERSION};
 pub use registry::ToolRegistry;
 pub use tokens::estimate as estimate_tokens;
-pub use tools::{BashTool, EditTool, ReadTool, WriteTool};
+pub use tools::{BashTool, EditTool, ReadTool, UseTool, WriteTool};

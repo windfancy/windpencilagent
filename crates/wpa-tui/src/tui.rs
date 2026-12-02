@@ -102,6 +102,7 @@ impl App {
         };
         let (mut agent, report) = wpa_engine::minimal_agent_report(&cfg, opts)
             .map_err(|e| anyhow::anyhow!("装配失败：{e}"))?;
+        attach_external_use(&mut agent, &cfg);
 
         // 事件 → 共享队列。闭包里只做 push，渲染线程负责解释。
         {
@@ -195,6 +196,7 @@ impl App {
                 return;
             }
         };
+        attach_external_use(&mut agent, &self.cfg);
         {
             let shared = self.shared.clone();
             agent = agent.with_events(Arc::new(move |e: &wpa_core::AgentEvent| {
@@ -1038,6 +1040,23 @@ impl App {
             .block(TuiBlock::default().borders(Borders::ALL).title(format!(" {} ", page.id)))
             .wrap(Wrap { trim: false });
         f.render_widget(para, area);
+    }
+}
+
+/// 领域私有外部工具 → 内核的 `use`（与桌面端同一口径）。
+///
+/// 不做"TUI 才走 bash"的分叉：两个前端对同一份 `domain.toml` 必须得出
+/// 同一个工具面，否则同一句话在两端能做成的事不一样，排查时无从下手。
+fn attach_external_use(agent: &mut wpa_core::Agent, cfg: &AppConfig) {
+    let Ok(pack) = wpa_engine::domain::load(&cfg.active_domain_dir()) else {
+        return;
+    };
+    let rep = wpa_engine::install_external_use(agent, &pack.dir, &pack.external);
+    for w in &rep.warnings {
+        tracing::warn!("外部工具：{w}");
+    }
+    if !rep.targets.is_empty() {
+        tracing::info!("`use` 可调用：{}", rep.targets.join("、"));
     }
 }
 
