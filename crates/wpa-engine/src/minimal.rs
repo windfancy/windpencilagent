@@ -248,6 +248,26 @@ pub fn load_components(
             roots.push(w.to_path_buf());
         }
     }
+
+    // 组件数据区的三个固定落点：记忆 / 知识 / 技能。
+    //
+    // 必须**无条件**授权，且装配时就建出来。理由：宿主给组件预置了
+    // `app.data`（"你的内容目录在这"），却把它排除在文件授权根之外，
+    // 结果是 `core.memory` 在默认配置下必然写失败——而用户看到的只是
+    // "写入失败：<路径>"，根本猜不到是授权问题。
+    //
+    // 只给这三个子目录，不给整个 `<data>`：`sessions`（会话库）与
+    // `components`（组件 kv）不在组件的能力范围内。
+    let data_root = cfg.data_root();
+    for sub in ["memory", "knowledge", "skills"] {
+        let p = data_root.join(sub);
+        if std::fs::create_dir_all(&p).is_ok() {
+            roots.push(p.canonicalize().unwrap_or(p));
+        } else {
+            warnings.push(format!("组件数据目录创建失败，相关能力将不可用：{}", p.display()));
+        }
+    }
+
     roots.sort();
     roots.dedup();
     if roots.is_empty() {

@@ -5,7 +5,8 @@
 //!
 //! 覆盖的是三条容易静默失败的路径：
 //! 1. `app.data` 预置没送到组件 → 组件不知道该读哪个目录；
-//! 2. `[components].fs_roots` 没配 → 组件读文件被拒（要报得清楚，不能"读到空库"）；
+//! 2. 组件数据区是空的 → 必须直说"没有可检索"，不能装作查过了、也不能在提示词里
+//!    宣称"有知识库"（模型会照着提示词反复试探，白烧 token）；
 //! 3. 提示词注入没接上 → 工具在、但模型不知道有技能/知识库。
 
 use std::path::{Path, PathBuf};
@@ -39,10 +40,15 @@ fn write(path: &Path, text: &str) {
     std::fs::write(path, text).unwrap();
 }
 
-/// 造一个"装了应用"的目录：components/ + data/knowledge + data/skills。
-///
-/// `with_roots=false` 模拟"用户没配 fs_roots"——组件必须**报错**而不是返回空结果。
+/// 造一个"装了应用"的目录：components/ + 有内容的数据区。
 fn app(tag: &str, with_roots: bool) -> AppConfig {
+    app_with(tag, with_roots, true)
+}
+
+/// `with_data=false` 造"刚装好、数据区还是空的"初态——R19 之后组件数据区
+/// 由装配层**无条件**授权，所以"空库"这个前提只能靠磁盘上真的没文件来表达，
+/// 不再靠"没配 fs_roots"。
+fn app_with(tag: &str, with_roots: bool, with_data: bool) -> AppConfig {
     let root = scratch(tag);
     let comps = root.join("components");
     std::fs::create_dir_all(&comps).unwrap();
@@ -53,23 +59,28 @@ fn app(tag: &str, with_roots: bool) -> AppConfig {
     }
 
     let data = root.join("data");
-    write(
-        &data.join("knowledge/demo/knowledge.md"),
-        "# 攻击面速查\n\n## SMB 空会话枚举\n空会话可列出共享与用户。\n适用于匿名访问未关闭的主机。\n\n## Log4Shell\nCVE-2021-44228：Log4j2 JNDI 注入，可 RCE。\n",
-    );
-    write(
-        &data.join("knowledge/demo/learn.jsonl"),
-        "{\"id\":\"exp-00001\",\"title\":\"445 端口经验\",\"body\":\"对 445 开放的主机优先试空会话\"}\n",
-    );
-    write(
-        &data.join("skills/pdf/SKILL.md"),
-        "---\nname: pdf\ntrigger: 需要读写 PDF 时\n---\n第一步：用 pdftotext 抽文本。\n第二步：按页处理。\n",
-    );
-    // 单文件式 + 无 front-matter：名字取文件名，触发场景取正文首行。
-    write(
-        &data.join("skills/quick.md"),
-        "# 快速复盘\n每次线上变更后写三行复盘。\n",
-    );
+    if with_data {
+        write(
+            &data.join("knowledge/demo/knowledge.md"),
+            "# 攻击面速查\n\n## SMB 空会话枚举\n空会话可列出共享与用户。\n适用于匿名访问未关闭的主机。\n\n## Log4Shell\nCVE-2021-44228：Log4j2 JNDI 注入，可 RCE。\n",
+        );
+        write(
+            &data.join("knowledge/demo/learn.jsonl"),
+            "{\"id\":\"exp-00001\",\"title\":\"445 端口经验\",\"body\":\"对 445 开放的主机优先试空会话\"}\n",
+        );
+        write(
+            &data.join("skills/pdf/SKILL.md"),
+            "---\nname: pdf\ntrigger: 需要读写 PDF 时\n---\n第一步：用 pdftotext 抽文本。\n第二步：按页处理。\n",
+        );
+        // 单文件式 + 无 front-matter：名字取文件名，触发场景取正文首行。
+        write(
+            &data.join("skills/quick.md"),
+            "# 快速复盘\n每次线上变更后写三行复盘。\n",
+        );
+    } else {
+        std::fs::create_dir_all(data.join("knowledge")).unwrap();
+        std::fs::create_dir_all(data.join("skills")).unwrap();
+    }
 
     let mut cfg = AppConfig::default();
     cfg.components.enabled = true;
@@ -203,9 +214,15 @@ fn components_inject_prompt_sections() {
 }
 
 #[test]
-fn without_fs_roots_file_access_is_denied_loudly() {
-    let host = host_of(&app("denied", false));
-    let err = host
+fn empty_knowledge_dir_is_not_reported_as_knowledge() {
+    // R19 改了文件授权口径：装配层**无条件**授权 `<data>/{memory,knowledge,skills}`
+    // 三个组件数据区（宿主既然预置了 `app.data`，就得让组件写进去）。
+    // 所以"没配 fs_roots"不再等于"读不到"，"空库"这个前提只能靠磁盘上真没文件。
+    //
+    // 真正要守住的不变式在这里：**空库不许在提示词里宣称"有知识库"**。
+    // 宣称了而检索不到，模型会反复试探，白烧 token。
+    let host = host_of(&app_with("empty", false, false));
+    let reply = host
         .call(
             "knowledge.tools",
             ComponentRequest {
@@ -213,16 +230,14 @@ fn without_fs_roots_file_access_is_denied_loudly() {
                 args: r#"{"query":"smb"}"#.into(),
             },
         )
-        .unwrap_err()
-        .to_string();
-    // 关键不是"失败"，而是**失败原因可读**：用户得知道是 fs_roots 没配。
-    // 两种拒绝文案都算合格：能力没授予（未授予 …）、授权根为空（未配置授权根）。
+        .expect("空知识库检索不该报错");
+    assert!(reply.ok, "空库应返回 ok + 说明，而不是错误：{}", reply.summary);
     assert!(
-        err.contains("未授予") || err.contains("授权根"),
-        "应给出权限原因：{err}"
+        reply.summary.contains("没有可检索"),
+        "说明里要讲清「为什么是 0 条」：{}",
+        reply.summary
     );
 
-    // 读不到就不该注入提示词：写着"有知识库"却调不动，模型会反复尝试。
     let sections = host.prompt_sections();
     assert!(
         sections.iter().all(|s| s.title != "知识库"),

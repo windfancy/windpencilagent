@@ -106,7 +106,14 @@ fn default_policies_deny_everything_even_though_components_load() {
     assert!(joined.contains("http 能力对所有组件都是拒绝的"), "{joined}");
     assert!(joined.contains("process 能力对所有组件都是拒绝的"), "{joined}");
     assert!(joined.contains("tools.invoke 对组件是拒绝的"), "{joined}");
-    assert!(joined.contains("组件文件访问根为空"), "{joined}");
+    // 文件根**不再**是空的：装配层无条件授权 `<data>/{memory,knowledge,skills}`
+    // 这三个组件数据区（宿主既然给组件预置了 `app.data`，就必须让它写进去，
+    // 否则 core.memory 在默认配置下必然失败）。
+    // 但工作区没给——`workspace_root = None` 时文件工具仍然全拒。
+    assert!(
+        !joined.contains("组件文件访问根为空"),
+        "组件数据区应当默认授权：{joined}"
+    );
 }
 
 #[test]
