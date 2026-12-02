@@ -589,7 +589,15 @@ impl ComponentState {
 
     fn fs_write(&mut self, path: &str, data: &[u8]) -> Result<(), WitToolError> {
         self.require(Capability::Fs)?;
+        // 先做路径裁决再建目录：只有**已授权**的路径才允许落盘，
+        // 不能"先 mkdir 再校验"——那等于给了组件任意建目录的能力。
         let real = self.fs.resolve_write(path).map_err(denied)?;
+        if let Some(parent) = real.parent() {
+            // 父目录不在就补：组件写 `<data>/memory/daily/<date>.md` 时
+            // `daily/` 通常还不存在，否则每次首写都要组件自己先建目录，
+            // 而 `filesystem` 契约里没有 mkdir。
+            std::fs::create_dir_all(parent).map_err(|e| WitToolError::Runtime(e.to_string()))?;
+        }
         std::fs::write(&real, data).map_err(|e| WitToolError::Runtime(e.to_string()))
     }
 

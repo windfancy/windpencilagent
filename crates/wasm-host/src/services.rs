@@ -259,7 +259,13 @@ impl FsPolicy {
         Ok(real)
     }
 
-    /// 解析一个待写路径：文件可能还不存在，因此规范化父目录再拼回文件名。
+    /// 解析一个待写路径：文件与它的父目录都可能还不存在。
+    ///
+    /// 从最近的**已存在**祖先开始规范化，再把剩下的普通段接回去。
+    /// 这样既能让"首次写 `<data>/memory/daily/x.md`"成立，又不放松前缀校验：
+    /// - `prepare` 已拒绝 `..`，接回去的段不含上跳；
+    /// - 已存在的段全部走过 `canonicalize`，所以中间某一级是指向外部的符号链接
+    ///   时，会先在那一级被解析成真实路径，随后前缀校验直接拒绝。
     pub fn resolve_write(&self, path: &str) -> Result<PathBuf, String> {
         if !self.writable {
             return Err(format!("文件写入未授权：{path}"));
@@ -269,9 +275,31 @@ impl FsPolicy {
         let name = p
             .file_name()
             .ok_or_else(|| format!("路径缺少文件名：{path}"))?;
-        let real_parent = parent
-            .canonicalize()
-            .map_err(|e| format!("无法解析目录 {parent:?}：{e}"))?;
+
+        let mut anchor = parent.to_path_buf();
+        let mut tail: Vec<std::ffi::OsString> = Vec::new();
+        let real_parent = loop {
+            match anchor.canonicalize() {
+                Ok(real) => {
+                    let mut full = real;
+                    for seg in tail.iter().rev() {
+                        full.push(seg);
+                    }
+                    break full;
+                }
+                Err(_) => {
+                    // 这一级还不存在：记下来，退到上一级再试。
+                    let Some(seg) = anchor.file_name().map(|s| s.to_os_string()) else {
+                        return Err(format!("无法解析目录 {parent:?}：没有可用的已存在祖先"));
+                    };
+                    tail.push(seg);
+                    if !anchor.pop() {
+                        return Err(format!("无法解析目录 {parent:?}：没有可用的已存在祖先"));
+                    }
+                }
+            }
+        };
+
         let real = real_parent.join(name);
         self.ensure_within(&real)?;
         Ok(real)
@@ -416,6 +444,33 @@ mod tests {
 
         let back = pol.resolve_read(target.to_str().unwrap()).unwrap();
         assert_eq!(std::fs::read(back).unwrap(), b"hi");
+    }
+
+    #[test]
+    fn write_into_missing_parent_chain_is_allowed_inside_root() {
+        // 首次写 `<root>/memory/daily/2026-12-02.md`：整条父目录链都不存在。
+        // 之前 `resolve_write` 直接 canonicalize 父目录会失败，组件因此
+        // 永远写不出第一天的日志（错误文案还只是"写入失败"）。
+        let root = tmp("fs-newchain");
+        let pol = FsPolicy::rooted(vec![root.clone()], true);
+        let target = root.join("memory").join("daily").join("a.md");
+        let resolved = pol
+            .resolve_write(target.to_str().unwrap())
+            .expect("根内新建目录链应放行");
+        assert!(resolved.starts_with(&root), "落点必须在根内：{resolved:?}");
+        assert!(resolved.ends_with("memory/daily/a.md") || resolved.ends_with("memory\\daily\\a.md"));
+    }
+
+    #[test]
+    fn missing_parent_chain_cannot_escape_root() {
+        // 父链不存在也不能靠它绕过前缀校验：真实落点仍在根外就拒绝。
+        let root = tmp("fs-newchain-out");
+        let other = tmp("fs-newchain-other");
+        let pol = FsPolicy::rooted(vec![root], true);
+        let outside = other.join("deep").join("x.md");
+        // `..` 会先被 prepare 拒绝；这里构造一条绝对路径的旁路，确认仍然越界
+        let err = pol.resolve_write(outside.to_str().unwrap()).unwrap_err();
+        assert!(err.contains("越出授权根"), "实际：{err}");
     }
 
     #[test]

@@ -39,13 +39,34 @@ pub struct MinimalOpts {
     pub tool_filter: Option<Arc<dyn wpa_core::ToolFilter>>,
     /// 每回合重解析工作区根（`ws.switch` 之后下一回合生效）。
     pub root_resolver: Option<Arc<dyn wpa_core::WorkspaceRoot>>,
+    /// 取消令牌：界面线程置位即中断正在跑的回合。
+    ///
+    /// 必须由装配层注入而不是调用方事后 `set`：`Agent` 的令牌只在构造期可写，
+    /// 事后换一个 Arc 会让界面按钮按的是"另一个旗子"——点了没反应，且不报错。
+    pub cancel_token: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 /// 从应用配置装配一个极简 Agent。
 ///
 /// 返回 `(agent, warnings)`：warnings 是"配置里写了但没能生效"的条目，
 /// 例如模型档案初始化失败。调用方应展示它们，而不是静默吞掉。
+///
+/// 需要组件明细（组视图、每个组件带了哪些工具）时用
+/// [`minimal_agent_report`]——它多返回一份 [`InstallReport`]。
 pub fn minimal_agent(cfg: &AppConfig, opts: MinimalOpts) -> Result<(Agent, Vec<String>), String> {
+    minimal_agent_report(cfg, opts).map(|(agent, report)| (agent, report.warnings))
+}
+
+/// 同 [`minimal_agent`]，但把装配报告一起返回。
+///
+/// **为什么不让调用方自己再调一次 `load_components`**：那会造出第二个宿主、
+/// 把每个组件再实例化一遍。两个宿主各自持有 kv 的内存副本，谁后写谁覆盖，
+/// 界面改一条待办会被对话里的那次调用抹掉——这是"看起来能用，偶尔丢数据"
+/// 那类最难查的缺陷。宿主必须全进程唯一，所以决定权留在装配层。
+pub fn minimal_agent_report(
+    cfg: &AppConfig,
+    opts: MinimalOpts,
+) -> Result<(Agent, InstallReport), String> {
     let mut warnings = Vec::new();
 
     let chain = cfg.llm.resolve_chain(None);
@@ -64,6 +85,9 @@ pub fn minimal_agent(cfg: &AppConfig, opts: MinimalOpts) -> Result<(Agent, Vec<S
         .with_scope(cfg.scope.authorized.clone())
         .with_denylist(cfg.scope.denylist.clone())
         .with_read_only(opts.read_only);
+    if let Some(token) = opts.cancel_token.clone() {
+        agent = agent.with_cancel_token(token);
+    }
     if let Some(ref root) = opts.workspace_root {
         agent = agent.with_root(root.clone());
     } else {
@@ -95,20 +119,25 @@ pub fn minimal_agent(cfg: &AppConfig, opts: MinimalOpts) -> Result<(Agent, Vec<S
 
     // 组件：先内置工具、后组件。顺序反了会让"组件回调 read"变成
     // "工具不存在"，那是装载顺序问题，却长得像组件缺陷。
-    let report = install_components(
+    let mut report = install_components(
         &mut agent,
         cfg,
         opts.workspace_root.as_deref(),
         opts.read_only,
     )?;
-    warnings.extend(report.warnings);
-    match (&report.dir, report.components.is_empty()) {
+    warnings.append(&mut report.warnings);
+    match (&report.dir, report.loaded.is_empty()) {
         (Some(dir), false) => warnings.push(format!(
             "已装载 {} 个组件（{}），共 {} 个工具：{}",
-            report.components.len(),
+            report.loaded.len(),
             dir.display(),
             report.tool_count,
-            report.components.join(", ")
+            report
+                .loaded
+                .iter()
+                .map(|c| c.id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
         )),
         (Some(dir), true) => {
             warnings.push(format!("组件目录为空或全部装载失败：{}", dir.display()))
@@ -116,8 +145,9 @@ pub fn minimal_agent(cfg: &AppConfig, opts: MinimalOpts) -> Result<(Agent, Vec<S
         // 未启用/目录不存在：静默。纯内置工具的形态是合法的，不该报警。
         (None, _) => {}
     }
+    report.warnings = warnings;
 
-    Ok((agent, warnings))
+    Ok((agent, report))
 }
 
 /// 把额外工具接进已装配好的 Agent（组件工具、外部实现都走这里）。
@@ -269,6 +299,10 @@ pub fn load_components(
                 "app.data".to_string(),
                 cfg.data_root().display().to_string(),
             ),
+            // 组件读不到系统时间（`no_std` + 无 clock 能力），但"今天"是记忆类
+            // 组件的必需品。按装配时刻预置，跨零点不刷新——一次会话不会跨天，
+            // 跨了也就是当日日志写到昨天，比"写进 unknown-date.md"好得多。
+            ("app.today".to_string(), today_ymd()),
         ]
         .into_iter()
         .collect(),
@@ -396,6 +430,32 @@ pub fn load_components(
     }))
 }
 
+/// 今天的日期 `YYYY-MM-DD`（本地时区按 UTC 近似）。
+///
+/// 不引 `chrono`：只需要"年月日"三个数，20 行算术换掉一个依赖是划算的。
+/// 时区按 UTC 处理——差了 8 小时最多让跨零点前后的一小时落到前一天，
+/// 而这条数据只用于"记忆写在哪个文件"，不参与任何判定。
+fn today_ymd() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let local = secs + 8 * 3600; // 东八区近似（判定不入库，只决定写进哪个文件）
+    let days = local.div_euclid(86_400);
+    // Howard Hinnant 的 civil_from_days：无闰年表、无查表、纯整数
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = y + if m <= 2 { 1 } else { 0 };
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
 /// 组件装配摘要（`minimal_agent` 的返回值之一）。
 #[derive(Debug, Clone, Default)]
 pub struct InstallReport {
@@ -406,6 +466,8 @@ pub struct InstallReport {
     pub prompt_sections: usize,
     /// 组视图（UI 插件页读这个）。`None` = 组件系统未启用/目录不存在。
     pub groups: Option<crate::components::GroupIndex>,
+    /// 已装载的组件明细（每个组件带了哪些工具）。界面靠它把工具名归到组件上。
+    pub loaded: Vec<LoadedComponent>,
     pub warnings: Vec<String>,
 }
 
@@ -429,6 +491,7 @@ pub fn install_components(
         dir: Some(c.dir.clone()),
         warnings: c.warnings.clone(),
         groups: Some(c.groups.clone()),
+        loaded: c.loaded.clone(),
         ..Default::default()
     };
 

@@ -99,6 +99,46 @@ fn human_size(n: u64) -> String {
     }
 }
 
+/// 单个任务行（任务板页）。
+///
+/// 数据源是 `core.todo` 组件的 kv（`todos` 键，行式格式），由宿主直接读，
+/// 不经过模型调用。
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct TodoRow {
+    pub id: u32,
+    pub text: String,
+    pub done: bool,
+}
+
+/// 单条记忆（记忆页）。
+///
+/// 数据源是 `core.memory` 组件写在 `<data>/memory/*.md` 的条目：
+/// `kind = curated`（长期）/ `daily`（当日，带 `date`）。
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct MemoryRow {
+    pub kind: String,
+    pub date: String,
+    pub text: String,
+}
+
+/// 单条会话（会话页列表）。
+///
+/// 数据源是 `base-store` 的 `sess` 库（`SessionPersist::list`）。UI 只需要
+/// "标题 / 时间 / 轮次 / 归属空间"四件事，不要在界面层接触到 `SessionRecord`
+/// ——它是存储结构，字段会随落盘格式变。
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct SessionRow {
+    pub id: String,
+    pub title: String,
+    /// 最后更新时间（毫秒时间戳；0 = 未知）
+    pub updated_ms: u64,
+    pub turns: u64,
+    /// 归属空间名（空 = 全局）
+    pub workspace: String,
+    /// 归属模型档案（空 = 未配置）
+    pub profile: String,
+}
+
 /// 单个模型档案行（模型页）。
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct ModelRow {
@@ -235,15 +275,25 @@ pub fn is_managed_group(id: &str) -> bool {
     // 技能不进能力页：它有自己的一级页（与「能力」平级）。
     // 把 skills 组混在工具组里，用户会以为技能是某个组的附属物——
     // 这正是"技能只能看不能管"那版的问题。
-    if id == plugin_host::adopt::SKILLS_DIR {
+    if id == SKILLS_GROUP {
         return false;
     }
     !matches!(id, "core" | "sandbox" | "shell" | "space" | "memory" | "kb")
 }
 
+/// 技能组 id。旧实现从 `plugin_host::adopt` 取，那个 crate 已随 dll 插件树删除。
+pub const SKILLS_GROUP: &str = "skills";
+
+/// 保留的「未分配」组 id。
+///
+/// **只能指向装配层的同一个常量**：这里曾经自己写了一份 `"__unassigned__"`，
+/// 而 `components::UNASSIGNED_GROUP` 是 `"unassigned"`，两处不一致的后果是
+/// 界面上"未分配"组永远匹配不上（组存在、条目数为 0，且没有任何报错）。
+pub const UNASSIGNED: &str = crate::components::UNASSIGNED_GROUP;
+
 /// 是否为保留的「未分配」组。
 pub fn is_unassigned(id: &str) -> bool {
-    id == crate::registry::UNASSIGNED_GROUP
+    id == UNASSIGNED
 }
 
 /// 注册表里的一个条目（能力页中栏）。
@@ -291,6 +341,8 @@ pub struct Snapshot {
     pub domain: String,
     /// 领域页：`domains/` 下全部领域（含未激活）
     pub domains: Vec<DomainCardRow>,
+    /// 模型页：`[[llm.profiles]]` 全部档案（`active` = 当前生效）
+    pub models: Vec<ModelRow>,
     /// 能力页：基座能力组（8 组固定存在，`declared=false` 表示被领域收敛掉）
     pub cap_groups: Vec<CapGroupRow>,
     /// 能力页（注册表视图）：组与条目来自 `<data>/registry.toml`，含插件
@@ -298,6 +350,12 @@ pub struct Snapshot {
     pub reg_entries: Vec<RegEntryRow>,
     /// 注册表统计摘要（一行文字）
     pub reg_summary: String,
+    /// 任务板（`core.todo` 组件的 kv）
+    pub todos: Vec<TodoRow>,
+    /// 记忆页（`core.memory` 组件的 markdown 文件）
+    pub memories: Vec<MemoryRow>,
+    /// 会话页（`base-store` 的 `sess` 库）
+    pub sessions: Vec<SessionRow>,
 }
 
 impl Snapshot {
@@ -331,16 +389,16 @@ mod tests {
         assert!(is_managed_group("net"));
         assert!(is_managed_group("text"));
         assert!(is_managed_group("my_plugin"));
-        assert!(is_managed_group(crate::registry::UNASSIGNED_GROUP), "未分配组也归管理 UI 使用");
+        assert!(is_managed_group(UNASSIGNED), "未分配组也归管理 UI 使用");
         assert!(
-            !is_managed_group(plugin_host::adopt::SKILLS_DIR),
+            !is_managed_group(SKILLS_GROUP),
             "技能组归「技能」页，不进能力页的组树"
         );
     }
 
     #[test]
     fn is_unassigned_only_matches_reserved_id() {
-        assert!(is_unassigned(crate::registry::UNASSIGNED_GROUP));
+        assert!(is_unassigned(UNASSIGNED));
         assert!(!is_unassigned("__unassigned__"), "旧 id 已迁移，不再视为未分配");
         assert!(!is_unassigned("core"));
         assert!(!is_unassigned("未分配"));

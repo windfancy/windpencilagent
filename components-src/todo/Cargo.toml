@@ -1,0 +1,25 @@
+[package]
+name = "todo-component"
+version = "0.1.0"
+edition = "2021"
+
+# 独立于主 workspace：组件必须能单独交给第三方编译，不共享主仓依赖图。
+[workspace]
+
+[lib]
+name = "todo"
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen = { version = "0.57.1", default-features = false, features = [
+    "macros",
+    "realloc",
+    "bitflags",
+    "macro-string",
+] }
+
+[profile.release]
+opt-level = "s"
+strip = true
+lto = true
+panic = "abort"

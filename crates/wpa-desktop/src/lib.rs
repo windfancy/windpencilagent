@@ -1,7 +1,6 @@
 //! windpencilagent 桌面端（Slint）：UI 线程只做渲染，引擎在独立线程（见 `engine_thread`）。
 
 pub mod clipboard;
-pub mod engine_minimal;
 pub mod engine_thread;
 pub mod native_dialog;
 
@@ -98,22 +97,16 @@ fn run_inner(config_path: PathBuf) -> anyhow::Result<()> {
     }
     // 审批裁决（同时关闭浮层）
     {
-        // 裁决器只捕获两个 Arc：旧内核的 Sender<bool> 与新内核的桥槽。
-        // 不直接发 Sender，是因为 minimal 后端根本不用那个通道 —— 只发旧通道的话，
-        // 新后端下用户点了"放行"等于没点（卡片关掉、调用照样超时被拒）。
+        // 裁决器捕获审批槽：choice 原值透传给桥，三档（拒绝 / 只放行一次 /
+        // 本会话都允许）都在槽里落到 `ApprovalChoice`。
+        // 之前只传 `choice != 0`，'本会话都允许'就被压成了'放行一次'。
         let approve = handle.approver();
         let cmd = handle.tx.clone();
         let weak = app.as_weak();
         // choice: 0=拒绝 1=本次放行 2=本轮会话生效 3=加入空间授权白名单
         app.on_approve(move |choice| {
-            approve(choice != 0);
-            let tool = weak
-                .upgrade()
-                .map(|a| a.get_approval_tool().to_string())
-                .unwrap_or_default();
-            if choice == 2 {
-                let _ = cmd.send(Cmd::ApprovalGrantSession(tool));
-            } else if choice == 3 {
+            approve(choice);
+            if choice == 3 {
                 let args = weak
                     .upgrade()
                     .map(|a| a.get_approval_args().to_string())

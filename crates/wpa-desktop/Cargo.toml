@@ -32,16 +32,16 @@ slint = { version = "=1.19.0", default-features = false, features = [
 ] }
 wpa-engine = { path = "../wpa-engine" }
 base-store = { path = "../base-store" }
-plugin-host = { path = "../plugin-host" }
-knowledge-core = { path = "../knowledge-core" }
-kern-core = { path = "../kern-core" }
 base-llm = { path = "../base-llm" }
-agent-core = { path = "../agent-core" }
 # 新内核（[engine].backend = "minimal"）：Agent / AgentEvent / AgentError 都在这里。
 wpa-core = { path = "../wpa-core" }
+# 工具契约：界面动作直接调 `agent.tools()` 里的工具，需要构造 ToolCtx。
+wpa-api = { path = "../wpa-api" }
 workspace-core = { path = "../workspace-core" }
 tokio = { workspace = true }
 serde_json = { workspace = true }
+# 技能包导入（zip）：README 里的"把技能包拖进来"就是把 zip 解到 <data>/skills
+zip = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 anyhow = { workspace = true }

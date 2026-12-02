@@ -12,10 +12,7 @@ mod types;
 
 pub use anthropic::{AnthropicProvider, ANTHROPIC_VERSION};
 pub use gemini::GeminiProvider;
-pub use profiles::{
-    builtin_profiles, LlmProfile, LlmProfilesTool, LlmSettingsComponent, LlmTestTool,
-    ProfileRegistry,
-};
+pub use profiles::{builtin_profiles, LlmProfile, ProfileRegistry};
 pub use types::{
     assistant_message, build_provider, canonical_driver, default_component, probe_provider,
     sanitize_tool_name, system_message, user_message, ChatMessage, ChatRole, Completion,

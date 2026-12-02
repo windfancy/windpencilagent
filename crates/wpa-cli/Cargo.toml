@@ -15,8 +15,8 @@ wpa-api = { path = "../wpa-api" }
 wpa-engine = { path = "../wpa-engine" }
 wpa-core = { path = "../wpa-core" }
 kern-core = { path = "../kern-core" }
-toolkit-core = { path = "../toolkit-core" }
-agent-core = { path = "../agent-core" }
+base-llm = { path = "../base-llm" }
+wasm-host = { path = "../wasm-host" }
 tokio = { workspace = true }
 serde_json = { workspace = true }
 tracing-subscriber = { workspace = true }

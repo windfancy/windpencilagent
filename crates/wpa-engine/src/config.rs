@@ -561,18 +561,10 @@ impl Default for ContextSection {
     }
 }
 
-impl ContextSection {
-    pub fn to_budget(&self) -> crate::context::Budget {
-        crate::context::Budget {
-            system: self.system,
-            knowledge: self.knowledge,
-            experience: self.experience,
-            tools: self.tools,
-            dialog: self.dialog,
-        }
-        .normalized()
-    }
-}
+// `ContextSection → Budget` 的换算随旧内核的 `context.rs` 一起删除（R19）：
+// 新内核用 `AgentConfig::{context_budget, max_tool_output}` 两个硬阈值，
+// 不再按 system/knowledge/experience/tools/dialog 五段分配。
+// 本段字段暂时保留只为兼容既有 config.toml，UI 卡片不再暴露，后续整段删除。
 
 /// 外观与窗口（UI 设置页写入，无需手编）。
 #[derive(Debug, Clone, Deserialize, Serialize)]

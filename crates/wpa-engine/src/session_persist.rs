@@ -167,6 +167,21 @@ pub fn sessions_dir(data_root: &Path) -> std::path::PathBuf {
     data_root.join("sessions")
 }
 
+/// 只读列出全部会话（按更新时间倒序）。
+///
+/// 供"还没有打开任何会话"的界面使用（首屏渲染会话页）。已有
+/// [`SessionPersist`] 句柄时应当直接用 [`SessionPersist::list`]，少开一次库
+/// ——`base-store` 对同进程同目录做了句柄复用，二次打开是安全的，但没必要。
+///
+/// 库打不开（目录不可写、被另一个进程锁住）返回错误而不是空表：空表会让用户
+/// 以为"会话全丢了"，而实际只是读不到。
+pub fn list_sessions(data_root: &Path) -> Result<Vec<SessionRecord>, String> {
+    let dir = sessions_dir(data_root);
+    let store =
+        SessionStore::open(&dir).map_err(|e| format!("打开会话库失败 {}：{e}", dir.display()))?;
+    Ok(store.all())
+}
+
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

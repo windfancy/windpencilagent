@@ -1,29 +1,24 @@
 [workspace]
 resolver = "2"
 members = [
+    # 契约层
     "crates/wpa-api",
-    "crates/plugin-abi",
-    "crates/browser-core",
-    "crates/wpa-kit",
-    "crates/plugin-host",
     "crates/kern-core",
-    "crates/base-store",
-    "crates/toolkit-core",
+    # 能力层
     "crates/base-llm",
-    "crates/agent-core",
-    "crates/shell-core",
+    "crates/wasm-host",
+    # 内核
+    "crates/wpa-core",
+    "crates/base-store",
+    # 装配层的数据组织（多空间 / 空间记忆），不进内核
     "crates/workspace-core",
-    "crates/knowledge-core",
-    "crates/data-core",
-    "crates/tree-core",
-    "crates/net-core",
-    "crates/text-core",
+    # 装配与入口
     "crates/wpa-engine",
     "crates/wpa-desktop",
     "crates/wpa-cli",
-    "crates/wasm-host",
-    "crates/wpa-core",
 ]
+# 2026-12-02 R19：旧链路（dll 插件树 + 双内核）整体移除，见 docs/后续开发路线.md。
+# 删掉的 13 个 crate 都在 _backup/windpencilagent_20261202_R19-pre-remove-legacy.tar.gz 里。
 
 # 依赖方向铁律（CI 检查）：
 # 1) 本 workspace 任何 crate 不得依赖 pentest-tree 或任何 feat-*/ext-* 业务 crate；

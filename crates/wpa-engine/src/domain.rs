@@ -248,6 +248,11 @@ pub fn kb_abs(dir: &Path, location: &str) -> PathBuf {
 }
 
 /// 把声明解析成可展示的行（含条目数统计）。
+///
+/// `entries` 只统计**基座能自己算清的格式**（csv / md / txt / 目录）。
+/// SQLite 需要驱动，而驱动已随 `data-core` 移除——那条分支明确报
+/// "由 knowledge 组件统计"，而不是填一个看起来正常的 0：
+/// 0 会让用户以为库是空的。
 pub fn kb_rows(dir: &Path, decls: &[KbDecl]) -> Vec<KbRow> {
     decls
         .iter()
@@ -255,13 +260,17 @@ pub fn kb_rows(dir: &Path, decls: &[KbDecl]) -> Vec<KbRow> {
         .map(|(index, d)| {
             let kind = d.kind.trim().to_ascii_lowercase();
             let path = kb_abs(dir, &d.location);
-            let (entries, error) = match data_core::count_entries(&kind, &path) {
-                Ok(n) => (n, String::new()),
-                Err(e) => (0, e),
+            let (entries, error) = if !path.exists() {
+                (0usize, format!("路径不存在：{}", path.display()))
+            } else {
+                match count_entries(&path, &kind) {
+                    Ok(n) => (n, String::new()),
+                    Err(e) => (0usize, e),
+                }
             };
             KbRow {
                 index,
-                label: data_core::kind_label(&kind).to_string(),
+                label: kb_kind_label(&kind),
                 kind,
                 location: d.location.trim().to_string(),
                 purpose: d.purpose.trim().to_string(),
@@ -271,6 +280,44 @@ pub fn kb_rows(dir: &Path, decls: &[KbDecl]) -> Vec<KbRow> {
             }
         })
         .collect()
+}
+
+/// 就地数条目（不引数据库驱动）。
+fn count_entries(path: &Path, kind: &str) -> Result<usize, String> {
+    match kind {
+        // 首行当表头，不计入条目
+        "csv" => {
+            let text = std::fs::read_to_string(path).map_err(|e| format!("读取失败：{e}"))?;
+            Ok(text.lines().filter(|l| !l.trim().is_empty()).count().saturating_sub(1))
+        }
+        // 知识条目按 `## 标题` 切分（与 knowledge.md 的口径一致）
+        "md" | "markdown" => {
+            let text = std::fs::read_to_string(path).map_err(|e| format!("读取失败：{e}"))?;
+            Ok(text.lines().filter(|l| l.trim_start().starts_with("## ")).count())
+        }
+        "txt" | "text" => {
+            let text = std::fs::read_to_string(path).map_err(|e| format!("读取失败：{e}"))?;
+            Ok(text.lines().filter(|l| !l.trim().is_empty()).count())
+        }
+        "dir" | "directory" => {
+            let rd = std::fs::read_dir(path).map_err(|e| format!("列目录失败：{e}"))?;
+            Ok(rd.flatten().filter(|e| e.path().is_file()).count())
+        }
+        "sqlite" | "db" => Err("SQLite 条目数由 knowledge 组件统计（基座不再内置数据库驱动）".into()),
+        other => Err(format!("未知知识库类型：{other}（条目数无法统计）")),
+    }
+}
+
+/// 知识来源类型的中文标签（旧实现由 data-core 提供，该 crate 已删除）。
+fn kb_kind_label(kind: &str) -> String {
+    match kind {
+        "dir" | "directory" => "目录".to_string(),
+        "md" | "markdown" => "markdown".to_string(),
+        "txt" | "text" => "纯文本".to_string(),
+        "csv" => "csv 数据".to_string(),
+        "sqlite" | "db" => "sqlite 数据".to_string(),
+        other => other.to_string(),
+    }
 }
 
 /// 领域元信息。
@@ -555,13 +602,15 @@ pub fn load(dir: &Path) -> Result<DomainPack, String> {
         .cloned()
         .into_iter()
         .collect();
-    let knowledge_entries = if entries.is_empty() {
-        0
-    } else {
-        let loaded = knowledge_core::load_files(dir, &entries, None);
-        warnings.extend(loaded.warnings.iter().cloned());
-        loaded.entries.len()
-    };
+    // 知识库检索已转组件；这里只数标题，供领域页显示"这个领域挂了几条常识"。
+    let mut knowledge_entries = 0usize;
+    for rel in &entries {
+        let p = kb_abs(dir, rel);
+        match std::fs::read_to_string(&p) {
+            Ok(text) => knowledge_entries += text.lines().filter(|l| l.starts_with("## ")).count(),
+            Err(e) => warnings.push(format!("领域知识文件读取失败（{rel}）：{e}")),
+        }
+    }
 
     Ok(DomainPack {
         manifest: file.domain,
@@ -702,7 +751,9 @@ pub fn load_active(cfg: &AppConfig) -> (Option<DomainPack>, Vec<String>) {    le
 
 /// 领域私有外部工具的展示行（含存在性与实际工具名）。
 ///
-/// 只做"读"：文件在不在、能产出哪些工具名。真正构建工具见 [`external_tools`]。
+/// 只做"读"：文件在不在、声明了什么。
+///
+/// dll 插件已随 D4 决策移除（R19），这里不再构建可执行工具，只给领域页一个可见性视图。
 pub fn external_rows(dir: &Path, decls: &[ExternalDecl]) -> Vec<ExternalRow> {
     decls
         .iter()
@@ -720,23 +771,18 @@ pub fn external_rows(dir: &Path, decls: &[ExternalDecl]) -> Vec<ExternalRow> {
                     if ok { String::new() } else { format!("找不到程序：{}", abs.display()) },
                 )
             } else {
+                // dll 插件体系已随 D4 决策整体移除（R19）：这里只保留声明行的可见性，
+                // 不再读 `PnC.toml` —— 那个清单格式属于已删除的 plugin-host。
                 let ok = abs.join("PnC.toml").is_file();
-                let mut names = Vec::new();
-                let mut err = if ok { String::new() } else {
-                    format!("找不到清单：{}", abs.join("PnC.toml").display())
-                };
-                if ok {
-                    match tree_core::PnCManifest::load(&abs) {
-                        Ok(m) => {
-                            names = m.tool.iter().map(|t| t.name.clone()).collect();
-                            if names.is_empty() {
-                                err = "清单里没有 [[tool]]".to_string();
-                            }
-                        }
-                        Err(e) => err = e,
-                    }
-                }
-                (ok, names, err)
+                (
+                    false,
+                    Vec::new(),
+                    if ok {
+                        "dll 插件已停止支持：请改写为 wasm 组件".to_string()
+                    } else {
+                        format!("找不到清单：{}", abs.join("PnC.toml").display())
+                    },
+                )
             };
             ExternalRow {
                 index: i,
@@ -760,140 +806,6 @@ pub fn resolve_external_path(dir: &Path, path: &str) -> PathBuf {
         return p.to_path_buf();
     }
     dir.join(p)
-}
-
-/// 从声明构建工具（领域私有，不进注册表、不进能力页）。
-///
-/// 返回 `(工具, 问题)`。任何一条声明出问题都只影响它自己：别的工具照常可用，
-/// 问题进装配告警，领域页也能看到具体原因（见 [`external_rows`]）。
-pub fn external_tools(
-    dir: &Path,
-    decls: &[ExternalDecl],
-    domain_id: &str,
-    invoker: Option<std::sync::Arc<dyn tree_core::exec::PrimitiveInvoker>>,
-) -> (Vec<std::sync::Arc<dyn wpa_api::ApiTool>>, Vec<String>) {
-    let mut out = Vec::new();
-    let mut problems = Vec::new();
-    for d in decls {
-        if d.path.trim().is_empty() {
-            problems.push(format!("领域 {domain_id}：外部工具 `{}` 未填路径", d.display_name()));
-            continue;
-        }
-        let abs = resolve_external_path(dir, &d.path);
-        match d.kind_norm() {
-            "exe" => {
-                if !abs.is_file() {
-                    problems.push(format!(
-                        "领域 {domain_id}：外部程序不存在 {}",
-                        abs.display()
-                    ));
-                    continue;
-                }
-                let decl = exe_tool_decl(d);
-                if decl.name.trim().is_empty() {
-                    problems.push(format!("领域 {domain_id}：外部程序 `{}` 工具名为空", d.path));
-                    continue;
-                }
-                let mut tools = tree_core::exec::build_tools(
-                    &[decl],
-                    dir,
-                    &format!("ext:{domain_id}"),
-                    invoker.clone(),
-                );
-                out.append(&mut tools);
-            }
-            _ => {
-                let pnc = match tree_core::PnCManifest::load(&abs) {
-                    Ok(m) => m,
-                    Err(e) => {
-                        problems.push(format!(
-                            "领域 {domain_id}：声明式插件 `{}` 不可用：{e}",
-                            d.path
-                        ));
-                        continue;
-                    }
-                };
-                if pnc.tool.is_empty() {
-                    problems.push(format!(
-                        "领域 {domain_id}：声明式插件 `{}` 没有 [[tool]]",
-                        d.path
-                    ));
-                    continue;
-                }
-                let errs = pnc.validate();
-                if !errs.is_empty() {
-                    problems.push(format!(
-                        "领域 {domain_id}：声明式插件 `{}` 校验失败：{}",
-                        d.path,
-                        errs.join("；")
-                    ));
-                    continue;
-                }
-                let mut tools = tree_core::exec::build_tools(
-                    &pnc.tool,
-                    &abs,
-                    &format!("ext:{domain_id}"),
-                    invoker.clone(),
-                );
-                out.append(&mut tools);
-            }
-        }
-    }
-    (out, problems)
-}
-
-/// 把一条 `[external]` 声明翻成 `ToolDecl`（只支持 exe 这一路）。
-fn exe_tool_decl(d: &ExternalDecl) -> tree_core::ToolDecl {
-    // 参数表 → JSON Schema 形状（与 PnC.toml 里 `parameters = { ... }` 等价）
-    let mut props = toml::map::Map::new();
-    for (k, v) in &d.params {
-        let mut one = toml::map::Map::new();
-        one.insert("type".into(), toml::Value::String("string".into()));
-        if !v.trim().is_empty() {
-            one.insert("description".into(), toml::Value::String(v.clone()));
-        }
-        props.insert(k.clone(), toml::Value::Table(one));
-    }
-    let mut schema = toml::map::Map::new();
-    schema.insert("type".into(), toml::Value::String("object".into()));
-    schema.insert("properties".into(), toml::Value::Table(props));
-
-    let desc = {
-        let name = d.display_name();
-        let usage = d.usage.trim();
-        if usage.is_empty() {
-            name
-        } else {
-            format!("{name}——{usage}")
-        }
-    };
-    let risk = {
-        let r = d.risk.trim().to_ascii_lowercase();
-        if r.is_empty() {
-            // 外部程序 fail-closed：默认高风险，仍然逐次审批
-            "high".to_string()
-        } else {
-            r
-        }
-    };
-    tree_core::ToolDecl {
-        name: format!("{}.{}", d.namespace_norm(), d.action_name()),
-        description: desc,
-        risk: Some(risk),
-        exec: tree_core::ExecSpec::Command {
-            program: d.path.trim().to_string(),
-            args: d.args.clone(),
-            stdin: if d.stdin.trim().is_empty() {
-                None
-            } else {
-                Some(d.stdin.clone())
-            },
-        },
-        parameters: Some(toml::Value::Table(schema)),
-        timeout_secs: None,
-        concurrency_safe: Some(false),
-        ..Default::default()
-    }
 }
 
 /// 覆盖写 `domain.toml` 的 `[[external]]` 段（其余内容一字不动）。
@@ -2415,42 +2327,6 @@ mod tests {
         let rows = external_rows(&dir, &[exe_decl()]);
         assert!(rows[0].exists, "{}", rows[0].error);
         assert!(rows[0].error.is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn external_tools_builds_exe_tool_with_named_params() {
-        let dir = tmp_domain("extbuild");
-        std::fs::create_dir_all(dir.join("bin")).unwrap();
-        std::fs::write(dir.join("bin/tool.exe"), b"x").unwrap();
-
-        let (tools, problems) = external_tools(&dir, &[exe_decl()], "d", None);
-        assert!(problems.is_empty(), "{problems:?}");
-        assert_eq!(tools.len(), 1);
-        let t = &tools[0];
-        assert_eq!(t.name(), "ext.tool");
-        assert!(t.description().contains("示例工具"));
-        // 参数进了 schema
-        let schema = t.input_schema();
-        assert_eq!(schema["type"], "object");
-        assert_eq!(schema["properties"]["target"]["type"], "string");
-        // 外部程序默认 fail-closed：高风险
-        assert_eq!(format!("{:?}", t.risk()).to_ascii_lowercase(), "high");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn external_tools_skips_broken_declarations_without_failing_others() {
-        let dir = tmp_domain("extmixed");
-        std::fs::create_dir_all(dir.join("bin")).unwrap();
-        std::fs::write(dir.join("bin/tool.exe"), b"x").unwrap();
-        let mut ghost = exe_decl();
-        ghost.path = "ghost.exe".into();
-
-        let (tools, problems) = external_tools(&dir, &[exe_decl(), ghost], "d", None);
-        assert_eq!(tools.len(), 1, "好的那条要照常产出");
-        assert_eq!(problems.len(), 1, "{problems:?}");
-        assert!(problems[0].contains("ghost.exe"), "{problems:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
