@@ -196,11 +196,11 @@ pub struct DomainCardRow {
     pub name: String,
     pub kind: String,
     pub summary: String,
-    /// 该领域声明的组 id（领域页的组引用 chip）
-    pub groups: Vec<String>,
+    /// 该领域声明的组件 id（领域页的组件引用 chip，`core` = 内置工具）
+    pub components: Vec<String>,
     /// 该领域声明的技能（领域页的「引用的技能」chip）
     pub skills: Vec<String>,
-    /// 该领域最终装配出来的工具数（0 且 groups 非空 = 组名写错了）
+    /// 该领域最终装配出来的工具数（0 且 components 非空 = 组件名写错了）
     pub tools: usize,
     pub knowledge_entries: usize,
     /// 说明书三段原文（领域页并列编辑框的初值，随快照下发避免异步读回）
@@ -289,7 +289,7 @@ pub const SKILLS_GROUP: &str = "skills";
 /// **只能指向装配层的同一个常量**：这里曾经自己写了一份 `"__unassigned__"`，
 /// 而 `components::UNASSIGNED_GROUP` 是 `"unassigned"`，两处不一致的后果是
 /// 界面上"未分配"组永远匹配不上（组存在、条目数为 0，且没有任何报错）。
-pub const UNASSIGNED: &str = crate::components::UNASSIGNED_GROUP;
+pub const UNASSIGNED: &str = "unassigned";
 
 /// 是否为保留的「未分配」组。
 pub fn is_unassigned(id: &str) -> bool {
@@ -314,6 +314,23 @@ pub struct RegEntryRow {
     pub group_enabled: bool,
     pub note: String,
     pub capabilities: Vec<String>,
+}
+
+/// 单个已装载组件行（组件库页）。
+///
+/// 数据源是装配期的 `InstallReport.loaded`。`views` 是该组件声明的页面数——
+/// 它同时也是"这个组件是否参与了界面"的直接证据。
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ComponentRow {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    /// base / standard / full。
+    pub world: String,
+    /// 注册进工具面的工具数。
+    pub tools: usize,
+    /// 声明的页面数。
+    pub views: usize,
 }
 
 /// 基座整体快照。
@@ -356,6 +373,13 @@ pub struct Snapshot {
     pub memories: Vec<MemoryRow>,
     /// 会话页（`base-store` 的 `sess` 库）
     pub sessions: Vec<SessionRow>,
+    /// 组件库页：已装载组件（世界层级 / 工具数 / 声明页数）
+    pub components: Vec<ComponentRow>,
+    /// 15 页的声明结果（宿主 10 页 + 组件页），由 [`Snapshot::attach_pages`] 填充。
+    ///
+    /// 放在快照里而不是让前端各自拼：Slint 与 TUI 是**两个**前端，
+    /// 各拼一遍的结果就是"两边顺序不一样、字段不一样"。
+    pub pages: Vec<wpa_ui_model::PageSpec>,
 }
 
 impl Snapshot {
@@ -364,6 +388,16 @@ impl Snapshot {
         let model = if self.model.is_empty() { "未配置模型".to_string() } else { self.model.clone() };
         let space = if self.space.is_empty() { "全局".to_string() } else { self.space.clone() };
         format!("模型 {model} · 空间 {space} · 工具 {} 个", self.tool_count)
+    }
+
+    /// 装配页面清单（宿主 10 页 + 组件声明的页），并把 id 冲突写回 `warnings`。
+    ///
+    /// 必须在其余字段全部填好之后调用——页面内容是快照的投影，
+    /// 早调一步就会得到"字段全是默认值"的页。
+    pub fn attach_pages(&mut self, cfg: &crate::config::AppConfig, views: &[wasm_host::ComponentView]) {
+        let (pages, rejects) = crate::pages::build(self, cfg, views);
+        self.pages = pages;
+        self.warnings.extend(rejects);
     }
 }
 

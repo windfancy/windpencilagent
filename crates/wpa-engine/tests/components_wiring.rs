@@ -58,7 +58,7 @@ const TODO_MANIFEST: &str = r#"{"id":"core.todo","name":"待办清单","version"
  "depends-on":[],"phases":[],"hook-priority":5}"#;
 
 const FULL_MANIFEST: &str = r#"{"id":"core.full","name":"全套能力","version":"0.1.0",
- "abi":"wpa@1.0.0","sandbox":"full","description":"全套能力探针","capabilities":[],
+ "abi":"wpa@1.2.0","sandbox":"full","description":"全套能力探针","capabilities":[],
  "depends-on":[],"phases":[],"hook-priority":1}"#;
 
 fn cfg_for(dir: &Path, kv: &Path) -> AppConfig {

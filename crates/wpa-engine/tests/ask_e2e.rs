@@ -175,10 +175,10 @@ fn app_with_components(tag: &str, base_url: &str) -> (AppConfig, PathBuf) {
     let root = scratch(tag);
     let comps = root.join("components");
     std::fs::create_dir_all(&comps).unwrap();
-    for name in ["knowledge.tools.wasm", "skill.tools.wasm"] {
+    for name in ["core.knowledge.wasm", "core.skill.wasm"] {
         let from = repo_components().join(name);
         std::fs::copy(&from, comps.join(name)).unwrap_or_else(|e| {
-            panic!("拷贝 {} 失败：{e}（先跑 wpa-cli pack）", from.display())
+            panic!("拷贝 {} 失败：{e}（先跑 windpencilagent-tui pack）", from.display())
         });
     }
 

@@ -43,7 +43,7 @@ fn inject_manifest(mut wasm: Vec<u8>, json: &str) -> Vec<u8> {
 }
 
 fn manifest() -> String {
-    r#"{"id":"full.probe","name":"全能力探针","version":"0.1.0","abi":"wpa@1.0.0",
+    r#"{"id":"full.probe","name":"全能力探针","version":"0.1.0","abi":"wpa@1.2.0",
         "sandbox":"full","description":"验收 full world","capabilities":[],
         "depends-on":[],"phases":[],"hook-priority":20}"#
         .to_string()

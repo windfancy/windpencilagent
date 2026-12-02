@@ -1,6 +1,6 @@
 //! 极简内核的**薄 façade**：只做装配，不含任何业务判断。
 //!
-//! 存在理由（§10.4 E1）：`wpa-desktop` / `wpa-cli` 依赖本 crate 的公开面。
+//! 存在理由（§10.4 E1）：`wpa-desktop` / `wpa-tui` 依赖本 crate 的公开面。
 //! 若直接删掉引擎，P1–P4 全程都在红构建上推进。这里把 `AppConfig` 翻译成
 //! `wpa_core::Agent`，其余旧模块维持原状，直到各自外移为组件。
 //!
@@ -166,10 +166,6 @@ pub struct LoadedComponent {
     /// 组件显示名（清单里的 `name`；空则退回 id）。
     pub name: String,
     pub version: String,
-    /// 自身声明的风险档（空 = 跟随组的 `default-risk`）。
-    pub risk: String,
-    /// 所属组（`None` = 未归组）。
-    pub group: Option<wasm_host::GroupSpec>,
     /// 组件注册的工具名（已进注册表，模型可见）。
     pub tools: Vec<String>,
 }
@@ -180,10 +176,8 @@ pub struct Components {
     pub host: Arc<ComponentHost>,
     /// 实际扫描的目录。
     pub dir: PathBuf,
-    /// 实际装载的组件（只含启用组的成员）。
+    /// 实际装载的组件。
     pub loaded: Vec<LoadedComponent>,
-    /// 组视图（含被关闭的组，UI 要能显示"装了什么 + 哪些关了"）。
-    pub groups: crate::components::GroupIndex,
     /// 装载期问题（坏组件被跳过、白名单为空等）。调用方应当展示，不要静默吞掉。
     pub warnings: Vec<String>,
 }
@@ -363,56 +357,13 @@ pub fn load_components(
         }
     }
 
-    // 第二遍：聚合组 → 算谁能装。
-    let disabled: std::collections::BTreeSet<String> = cfg
-        .components
-        .disabled_groups
-        .iter()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
-    let mut groups = {
-        let members: Vec<crate::components::GroupMemberRow<'_>> = scanned
-            .iter()
-            .map(|(_, m)| {
-                // 组件清单没有成员级风险字段：成员的风险就是组的 `default-risk`。
-                // 传空串会让 UI 显示成"（）"，看起来像缺数据，实则是有值没读。
-                (
-                    m.id.as_str(),
-                    m.name.as_str(),
-                    m.version.as_str(),
-                    m.group
-                        .as_ref()
-                        .map(|g| g.default_risk.as_str())
-                        .unwrap_or(""),
-                    &[][..],
-                    m.group.as_ref(),
-                )
-            })
-            .collect();
-        crate::components::GroupIndex::build(members, &disabled)
-    };
-    warnings.extend(groups.problems.clone());
-    let wanted = groups.enabled_component_ids();
-    if !groups.is_empty() && wanted.is_empty() {
-        warnings.push(format!(
-            "组件组的成员全部被关闭（检查 [components].disabled_groups）：{}",
-            groups
-                .views()
-                .iter()
-                .map(|g| g.id.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        ));
-    }
-
-    // 第三遍：装载启用组的成员。
+    // 第二遍：装载。
+    //
+    // 没有"启用/停用组"这一层：一个 `.wasm` 就是一个组件，能扫到就装。
+    // 停用靠改名 `x.wasm.disabled`（与技能目录同一约定），扫描器自然看不见它——
+    // 不需要第二份状态表，也就不存在"表说关了、目录还在"的对账问题。
     let mut loaded = Vec::new();
-    let mut tools_by_component = std::collections::BTreeMap::new();
     for (path, manifest) in scanned {
-        if !wanted.contains(&manifest.id) {
-            continue;
-        }
         match host.load(&path) {
             Ok(id) => {
                 let tools = host
@@ -422,7 +373,6 @@ pub fn load_components(
                         warnings.push(format!("组件 `{id}` 的工具面读取失败：{e}"));
                         Vec::new()
                     });
-                tools_by_component.insert(id.clone(), tools.clone());
                 loaded.push(LoadedComponent {
                     name: if manifest.name.trim().is_empty() {
                         manifest.id.clone()
@@ -431,8 +381,6 @@ pub fn load_components(
                     },
                     id,
                     version: manifest.version.clone(),
-                    risk: manifest.group.as_ref().map(|g| g.default_risk.clone()).unwrap_or_default(),
-                    group: manifest.group.clone(),
                     tools,
                 });
             }
@@ -441,12 +389,10 @@ pub fn load_components(
     }
 
     loaded.sort_by(|a, b| a.id.cmp(&b.id));
-    groups.fill_tools(&tools_by_component);
     Ok(Some(Components {
         host: Arc::new(host),
         dir,
         loaded,
-        groups,
         warnings,
     }))
 }
@@ -485,10 +431,13 @@ pub struct InstallReport {
     pub tool_count: usize,
     /// 组件注入的提示词段条数（技能目录、知识库指引等）。
     pub prompt_sections: usize,
-    /// 组视图（UI 插件页读这个）。`None` = 组件系统未启用/目录不存在。
-    pub groups: Option<crate::components::GroupIndex>,
     /// 已装载的组件明细（每个组件带了哪些工具）。界面靠它把工具名归到组件上。
     pub loaded: Vec<LoadedComponent>,
+    /// 组件声明的界面页（装配期首屏，见 `wit/ui.wit`）。
+    pub views: Vec<wasm_host::ComponentView>,
+    /// 组件宿主句柄。前端要在"回合之后"重新取页面（`all_views`）时用，
+    /// 否则页面会停在装配那一刻——用户点了按钮却看不到变化。
+    pub host: Option<std::sync::Arc<wasm_host::ComponentHost>>,
     pub warnings: Vec<String>,
 }
 
@@ -511,8 +460,8 @@ pub fn install_components(
     let mut report = InstallReport {
         dir: Some(c.dir.clone()),
         warnings: c.warnings.clone(),
-        groups: Some(c.groups.clone()),
         loaded: c.loaded.clone(),
+        host: Some(c.host.clone()),
         ..Default::default()
     };
 
@@ -522,6 +471,9 @@ pub fn install_components(
     // 收的时机也合适——组件已全部装载、工具面已定，"技能目录"这类分段正好按
     // 当前真实内容生成。
     let sections = c.host.prompt_sections();
+    // 页面声明与提示词段同一时机收：组件已装载、数据已就位。
+    // 读失败的组件会记审计并跳过，不影响其余页。
+    report.views = c.host.all_views();
     let host = c.host.clone();
     agent.set_hooks(crate::hooks_bridge::hooks_of(c.host));
     for item in &c.loaded {

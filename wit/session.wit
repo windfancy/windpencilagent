@@ -1,4 +1,4 @@
-package windpencil:wpa@1.0.0;
+package windpencil:wpa@1.2.0;
 
 // 有状态上下文：宿主持有，插件只借用。
 //

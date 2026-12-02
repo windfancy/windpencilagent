@@ -86,11 +86,6 @@ pub struct ComponentsSection {
     pub exec_programs: Vec<String>,
     /// 允许组件回调的核心工具名（空 = 全拒）。组件调不动自己注册的工具。
     pub invoke_allow: Vec<String>,
-    /// 关闭的组件组（覆盖式：只有列出来的才关；其余按清单 `default-enabled`，缺省为开）。
-    ///
-    /// 与 `enabled` 的分工：`enabled` 是整个组件系统的总闸，这里是**按组**开关。
-    /// 组由成员的清单聚合而成，没有中心组清单文件——写这里就是唯一的账。
-    pub disabled_groups: Vec<String>,
 }
 
 impl Default for ComponentsSection {
@@ -105,7 +100,6 @@ impl Default for ComponentsSection {
             http_methods: vec!["GET".into(), "HEAD".into()],
             exec_programs: Vec::new(),
             invoke_allow: Vec::new(),
-            disabled_groups: Vec::new(),
         }
     }
 }
@@ -750,12 +744,6 @@ impl AppConfig {
                 ));
             }
         }
-        // 空组名会让"关哪个组"变成一个看不见的动作：用户写了 `[""]` 以为关了点什么。
-        for g in &self.components.disabled_groups {
-            if g.trim().is_empty() {
-                errs.push("[components].disabled_groups 存在空条目".into());
-            }
-        }
         // 拒绝清单：写错的条目会让 ScopeGuard fail-closed 拒绝**一切**带目标操作
         // （见 kern-core::ScopeGuard::check_target 的第一道判定），落盘等于把用户锁死：
         // 之后无论怎么加授权范围、怎么在界面上点审批，工具调用都过不去。
@@ -952,7 +940,7 @@ pub fn app_root() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// `windpencilagent-cli init` 输出的示例配置。
+/// `windpencilagent-tui init` 输出的示例配置。
 ///
 /// 每一项都在「配置 → 内置能力」的卡片里有对应控件；本文件是高级双通道入口，
 /// 保存时 UI 会跑同一套 [`AppConfig::validate`]。
@@ -1031,7 +1019,6 @@ http_hosts = []            # 出站主机；空 = 全拒（只写主机名，如
 http_methods = ["GET", "HEAD"]
 exec_programs = []         # 可执行程序绝对路径；空 = 组件不能起进程
 invoke_allow = []          # 组件可回调的核心工具（如 read）；空 = 全拒
-disabled_groups = []       # 关闭的组件组（如 ["file"]）；空 = 全部按清单缺省启用
 "#;
 
 #[cfg(test)]

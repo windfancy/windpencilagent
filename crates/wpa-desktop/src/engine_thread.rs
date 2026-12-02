@@ -34,7 +34,7 @@ use slint::{ModelRc, VecModel};
 use wpa_engine::config::AppConfig;
 use wpa_engine::minimal::LoadedComponent;
 use wpa_engine::{
-    ApprovalBridge, ApprovalChoice, ConfigPage, FieldKind, GroupIndex, PendingApproval,
+    ApprovalBridge, ApprovalChoice, ConfigPage, FieldKind, PendingApproval,
     SessionPersist,
 };
 
@@ -375,8 +375,6 @@ struct Engine {
     cfg_path: PathBuf,
     window: slint::Weak<AppWindow>,
     agent: Option<wpa_core::Agent>,
-    /// 组件组视图（能力页 / 空间页 / 领域页的组 chip 共用）。
-    groups: Option<GroupIndex>,
     /// 已装载组件明细（工具 → 组件反查、能力页条目、扫描摘要）。
     loaded: Vec<LoadedComponent>,
     ws: Option<workspace_core::WorkspaceRegistry>,
@@ -436,7 +434,6 @@ fn run(
         cfg_path,
         window: window.clone(),
         agent: None,
-        groups: None,
         loaded: Vec::new(),
         ws: None,
         persist: None,
@@ -560,7 +557,6 @@ impl Engine {
                     tracing::warn!("装配提示：{w}");
                     push_trace(&self.window, &self.ui.traces, "gear", "装配", w.clone(), "ok");
                 }
-                self.groups = report.groups;
                 self.loaded = report.loaded;
 
                 // 领域注入：persona + 工作范式 + 红线 与 AGENTS.md 并列
@@ -600,7 +596,6 @@ impl Engine {
             Err(e) => {
                 toast(&self.window, format!("装配失败：{e}"));
                 self.agent = None;
-                self.groups = None;
                 self.loaded.clear();
             }
         }
@@ -664,7 +659,7 @@ impl Engine {
                         .loaded
                         .iter()
                         .find(|c| c.tools.iter().any(|t| t == &name))
-                        .map(|c| component_group(&self.groups, &c.id).unwrap_or_else(|| c.id.clone()))
+                        .map(|c| c.id.clone())
                         .unwrap_or_else(|| "core".to_string());
                     wpa_engine::ToolRow {
                         description: brief,
@@ -678,20 +673,18 @@ impl Engine {
             snap.tool_count = snap.tools.len();
         }
 
-        // 组件组 → 能力页
-        if let Some(g) = &self.groups {
-            snap.cap_groups = g
-                .views()
-                .into_iter()
-                .map(|v| wpa_engine::CapGroupRow {
-                    id: v.id.clone(),
-                    label: v.name.clone(),
-                    source: format!("wasm 组件 · {} 个", v.members.len()),
-                    tools: v.tool_count(),
-                    declared: v.enabled,
-                })
-                .collect();
-        }
+        // 组件 → 能力页（组概念已删除：一个 .wasm 就是一个能力单元）
+        snap.cap_groups = self
+            .loaded
+            .iter()
+            .map(|c| wpa_engine::CapGroupRow {
+                id: c.id.clone(),
+                label: c.name.clone(),
+                source: format!("wasm 组件 v{}", c.version),
+                tools: c.tools.len(),
+                declared: true,
+            })
+            .collect();
 
         // 会话列表：优先复用已打开的句柄（少开一次库）
         snap.sessions = match &self.persist {
@@ -737,7 +730,7 @@ impl Engine {
                 name: r.name,
                 kind: r.kind,
                 summary: r.summary,
-                groups: r.group_ids,
+                components: r.component_ids,
                 skills: r.skills,
                 knowledge_entries: r.knowledge_entries,
                 persona: r.persona,
@@ -791,17 +784,12 @@ impl Engine {
     fn apply_snapshot(&self) {
         let snap = self.snapshot();
         let cfg = self.cfg.clone();
-        // 组 chip：空间页与领域页各一份，勾选态来自内存编辑态
+        // 组件 chip：空间页与领域页各一份（组概念已删除，chip 直接对应组件）
         let all_groups: Vec<(String, String, bool)> = self
-            .groups
-            .as_ref()
-            .map(|g| {
-                g.views()
-                    .into_iter()
-                    .map(|v| (v.id.clone(), v.name.clone(), v.enabled))
-                    .collect()
-            })
-            .unwrap_or_default();
+            .loaded
+            .iter()
+            .map(|c| (c.id.clone(), c.name.clone(), true))
+            .collect();
 
         let domain_sel: Option<(String, Vec<String>)> = match &self.domain_edit {
             Some((id, groups)) => Some((id.clone(), groups.clone())),
@@ -809,7 +797,7 @@ impl Engine {
                 .domains
                 .iter()
                 .find(|d| d.active)
-                .map(|d| (d.id.clone(), d.groups.clone())),
+                .map(|d| (d.id.clone(), d.components.clone())),
         };
         let space_edit = self.space_group_edit.clone();
         let domain_skills = domain_sel
@@ -1062,10 +1050,10 @@ impl Engine {
                     persona: d.persona.clone().into(),
                     workflow_text: d.workflow_text.clone().into(),
                     constraints_text: d.constraints_text.clone().into(),
-                    groups: ModelRc::new(VecModel::from(
-                        d.groups.iter().map(|g| g.clone().into()).collect::<Vec<_>>(),
+                    components: ModelRc::new(VecModel::from(
+                        d.components.iter().map(|g| g.clone().into()).collect::<Vec<_>>(),
                     )),
-                    tools: self_tool_count(&snap, &d.groups) as i32,
+                    tools: self_tool_count(&snap, &d.components) as i32,
                     knowledge_entries: d.knowledge_entries as i32,
                     kb: ModelRc::new(VecModel::from(
                         d.kb.iter()
@@ -1274,7 +1262,6 @@ impl Engine {
     fn rebuild(&mut self) {
         self.agent = None;
         self.persist = None;
-        self.groups = None;
         self.loaded.clear();
         self.ensure_agent();
         self.apply_snapshot();
@@ -1453,21 +1440,12 @@ impl Engine {
             },
             Cmd::PickTool(name) => self.describe_tool(&name),
             Cmd::ToolTest(name) => self.test_tool(&name),
-            Cmd::RegOp { id, op } => {
-                // 组件组启停：写 [components].disabled_groups 后整体重建
-                let disable = op == "disable";
-                if disable {
-                    if !self.cfg.components.disabled_groups.contains(&id) {
-                        self.cfg.components.disabled_groups.push(id.clone());
-                    }
-                } else {
-                    self.cfg.components.disabled_groups.retain(|g| g != &id);
-                }
-                self.save_config_quiet();
-                self.rebuild();
+            Cmd::RegOp { id, op: _ } => {
+                // 组启停已删除：一个 .wasm 就是一个组件，停用靠改名为 `x.wasm.disabled`。
+                // 界面上不再提供"关组"按钮，这里保留分支只为不破坏旧界面回调。
                 toast(
                     &self.window,
-                    format!("组件组 {id} 已{}", if disable { "关闭" } else { "启用" }),
+                    format!("组件 {id} 的启停请改文件名：{id}.wasm.disabled / .wasm"),
                 );
             }
             Cmd::ResetGroupBreakers(id) => {
@@ -1487,7 +1465,7 @@ impl Engine {
                 let rows =
                     wpa_engine::domain::list(&self.cfg.domains_root(), &self.cfg.domain.active);
                 if let Some(r) = rows.get(i) {
-                    self.domain_edit = Some((r.id.clone(), r.group_ids.clone()));
+                    self.domain_edit = Some((r.id.clone(), r.component_ids.clone()));
                 }
                 self.apply_snapshot();
             }
@@ -1504,11 +1482,11 @@ impl Engine {
             Cmd::DomainSaveGroups => {
                 if let Some((id, groups)) = self.domain_edit.clone() {
                     let path = self.cfg.domains_root().join(&id).join("domain.toml");
-                    match wpa_engine::domain::set_groups(&path, &groups) {
+                    match wpa_engine::domain::set_components(&path, &groups) {
                         Ok(()) => {
                             self.domain_edit = None;
                             self.rebuild();
-                            toast(&self.window, "领域的组引用已保存");
+                            toast(&self.window, "领域已保存");
                         }
                         Err(e) => toast(&self.window, format!("保存失败：{e}")),
                     }
@@ -1577,7 +1555,7 @@ impl Engine {
             Cmd::DomainExtAdd { .. } | Cmd::DomainExtRemove(_) => {
                 toast(
                     &self.window,
-                    "外部工具已随 dll 插件树移除；需要新能力请写成 wasm 组件",
+                    "外部工具已停止支持；需要新能力请写成 wasm 组件",
                 );
             }
             Cmd::OpenGenSpec => {
@@ -2075,7 +2053,7 @@ impl Engine {
                 .loaded
                 .iter()
                 .find(|c| c.tools.iter().any(|t| t == name))
-                .map(|c| component_group(&self.groups, &c.id).unwrap_or_else(|| c.id.clone()))
+                .map(|c| c.id.clone())
                 .unwrap_or_else(|| "core".to_string());
             (brief, risk, group)
         };
@@ -2431,16 +2409,6 @@ fn active_model_name(cfg: &AppConfig) -> String {
         .active_profile()
         .map(|p| p.model.clone())
         .unwrap_or_else(|| cfg.llm.model.clone())
-}
-
-/// 组件 id → 所属组 id。
-fn component_group(groups: &Option<GroupIndex>, component: &str) -> Option<String> {
-    groups.as_ref().and_then(|g| {
-        g.views()
-            .into_iter()
-            .find(|v| v.members.iter().any(|m| m.id == component))
-            .map(|v| v.id.clone())
-    })
 }
 
 /// 领域声明的组能装配出多少工具（与装配期展开口径一致：组内工具数）。

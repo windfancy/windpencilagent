@@ -333,11 +333,13 @@ pub struct DomainMeta {
     pub summary: String,
     /// 角色设定（唯一允许出现"你是谁"的地方）。
     pub persona: String,
-    /// 引用的组（顺序即工具在 prompt 里的呈现顺序）。
-    pub groups: Vec<String>,
+    /// 工具面来源：组件 id（`core.todo`）或内置工具（`core`）。
+    /// 顺序即工具在 prompt 里的呈现顺序。旧键 `groups` 仍可读。
+    #[serde(rename = "components", alias = "groups", default)]
+    pub components: Vec<String>,
     /// 引用的技能（全局技能名，见「能力 → 技能」）。
     ///
-    /// 不写 = 不引用任何技能，语义与 `groups` 一致：领域只做**收窄**，
+    /// 不写 = 不引用任何技能，语义与 `components` 一致：领域只做**收窄**，
     /// 技能本身是否可用由全局安装/启用状态决定，领域不能凭空造出技能。
     #[serde(default)]
     pub skills: Vec<String>,
@@ -456,10 +458,10 @@ pub struct DomainRow {
     pub name: String,
     pub kind: String,
     pub summary: String,
-    /// `groups` 声明里**真正命中基座组**的那些（未命中的在 UI 上标灰，
-    /// 所以这里给名字而不是只给个数）。
-    pub group_ids: Vec<String>,
-    pub groups: usize,
+    /// `components` 声明里**真正命中已装组件或内置工具**的那些（未命中的
+    /// 在 UI 上标灰，所以这里给名字而不是只给个数）。
+    pub component_ids: Vec<String>,
+    pub components: usize,
     pub knowledge_entries: usize,
     /// 领域说明书三段原文（随快照下发，UI 切 Tab 时同步取值，避免异步读回的竞态）
     pub persona: String,
@@ -644,8 +646,8 @@ pub fn list(root: &Path, active: &str) -> Vec<DomainRow> {
                 name: pack.manifest.name.clone(),
                 kind: pack.manifest.kind.clone(),
                 summary: pack.manifest.summary.clone(),
-                groups: pack.manifest.groups.len(),
-                group_ids: pack.manifest.groups.clone(),
+                components: pack.manifest.components.len(),
+                component_ids: pack.manifest.components.clone(),
                 skills: pack.manifest.skills.clone(),
                 knowledge_entries: pack.knowledge_entries,
                 persona: pack.manifest.persona.clone(),
@@ -810,7 +812,7 @@ pub fn resolve_external_path(dir: &Path, path: &str) -> PathBuf {
 
 /// 覆盖写 `domain.toml` 的 `[[external]]` 段（其余内容一字不动）。
 ///
-/// 与 [`set_groups`] 的取舍不同：`groups` 是手写的一段数组，行注释有信息量，
+/// 与 [`set_components`] 的取舍不同：`components` 是手写的一段数组，行注释有信息量，
 /// 所以精确改写；`[[external]]` 是 UI 加出来的结构（含嵌套表），逐行改反而容易
 /// 改坏，整段替换更稳。段落之前的说明性注释保留。
 pub fn set_external(domain_toml: &std::path::Path, decls: &[ExternalDecl]) -> Result<(), String> {
@@ -926,7 +928,7 @@ pub fn set_kb(domain_toml: &std::path::Path, decls: &[KbDecl]) -> Result<(), Str
 
 /// 精确改写 `domain.toml` 里某一段**多行文本**（persona / workflow / constraints）。
 ///
-/// 只动目标键那一段，其余行（含注释、groups、[[kb]]）一字不改。
+/// 只动目标键那一段，其余行（含注释、components、[[kb]]）一字不改。
 /// 支持三种原写法并统一改写为 `'''…'''`（字面多行，不转义）：
 /// - `key = '''…'''`（当前模板）
 /// - `key = """…"""`（旧写法）
@@ -1044,21 +1046,28 @@ fn replace_text_field(raw: &str, key: &str, text: &str) -> Result<String, String
     Ok(s)
 }
 
-/// 精确改写 `domain.toml` 的 `groups` 数组，**保留原有注释**（组↔领域绑定）。
+/// 工具面来源声明行（新键 `components`；旧文件里的 `groups` 仍可读）。
+fn is_components_line(line: &str) -> bool {
+    let t = line.trim_start();
+    !t.starts_with('#') && (t.starts_with("components") || t.starts_with("groups"))
+}
+
+/// 精确改写 `domain.toml` 的 `components` 数组，**保留原有注释**（组件↔领域绑定）。
 ///
-/// 为什么不整份重写：`domain.toml` 是给人读的文件，头部有大段说明、每个组后面
+/// 为什么不整份重写：`domain.toml` 是给人读的文件，头部有大段说明、每个组件后
 /// 有用途注释。整份序列化会把这些全抹掉——用户下次打开只会看到一堆键值对。
-/// 所以只动 `groups = [ ... ]` 那一段：原有组的行注释按 id 复用，新增组给空注释。
-pub fn set_groups(domain_toml: &std::path::Path, ids: &[String]) -> Result<(), String> {
+/// 所以只动 `components = [ ... ]` 那一段：原有项的行注释按 id 复用，新增项给空注释。
+/// 旧键 `groups` 会被就地改写成 `components`。
+pub fn set_components(domain_toml: &std::path::Path, ids: &[String]) -> Result<(), String> {
     let text = std::fs::read_to_string(domain_toml)
         .map_err(|e| format!("读取 {} 失败：{e}", domain_toml.display()))?;
     let lines: Vec<&str> = text.lines().collect();
 
-    // 定位 groups = [ ... ] 的行区间
+    // 定位 components = [ ... ] 的行区间
     let start = lines
         .iter()
-        .position(|l| l.trim_start().starts_with("groups") && l.contains('['))
-        .ok_or_else(|| "domain.toml 里没有 groups 数组".to_string())?;
+        .position(|l| is_components_line(l) && l.contains('['))
+        .ok_or_else(|| "domain.toml 里没有 components 数组".to_string())?;
     let mut end = None;
     for (i, l) in lines.iter().enumerate().skip(start) {
         if l.contains(']') {
@@ -1066,7 +1075,7 @@ pub fn set_groups(domain_toml: &std::path::Path, ids: &[String]) -> Result<(), S
             break;
         }
     }
-    let end = end.ok_or_else(|| "groups 数组没有闭合的 ]".to_string())?;
+    let end = end.ok_or_else(|| "components 数组没有闭合的 ]".to_string())?;
 
     // 收集原有注释（组 id → 行尾注释）
     let mut comments: std::collections::BTreeMap<String, String> = Default::default();
@@ -1091,7 +1100,7 @@ pub fn set_groups(domain_toml: &std::path::Path, ids: &[String]) -> Result<(), S
     let body_indent = format!("{indent}    ");
 
     let mut out: Vec<String> = lines[..start].iter().map(|s| s.to_string()).collect();
-    out.push(format!("{indent}groups = ["));
+    out.push(format!("{indent}components = ["));
     for id in ids {
         let c = comments.get(id).cloned().unwrap_or_default();
         if c.is_empty() {
@@ -1115,9 +1124,9 @@ pub fn set_groups(domain_toml: &std::path::Path, ids: &[String]) -> Result<(), S
 
 /// 改写 `domain.toml` 的 `skills = [...]`（技能引用）。
 ///
-/// 与 `set_groups` 一样走文本级改写而不是 TOML 往返：往返会把用户手写的
+/// 与 `set_components` 一样走文本级改写而不是 TOML 往返：往返会把用户手写的
 /// 大段注释全丢掉，而这个文件的注释承担了"怎么改"的说明书职责。
-/// 位置固定在 `groups` 数组之后；文件里没有 `groups` 时追加到末尾。
+/// 位置固定在 `components` 数组之后；文件里没有该数组时追加到末尾。
 pub fn set_skills(domain_toml: &std::path::Path, names: &[String]) -> Result<(), String> {
     let text = std::fs::read_to_string(domain_toml)
         .map_err(|e| format!("读取 {} 失败：{e}", domain_toml.display()))?;
@@ -1146,8 +1155,7 @@ pub fn set_skills(domain_toml: &std::path::Path, names: &[String]) -> Result<(),
     let mut i = 0;
     while i < kept.len() {
         out.push(kept[i].clone());
-        let t = kept[i].trim_start();
-        if !inserted && t.starts_with("groups") && kept[i].contains('[') {
+        if !inserted && is_components_line(&kept[i]) && kept[i].contains('[') {
             if kept[i].contains(']') {
                 out.extend(block.iter().cloned());
                 inserted = true;
@@ -1391,7 +1399,7 @@ pub fn set_summary(root: &Path, id: &str, summary: &str) -> Result<(), String> {
 /// 生成配置时给模型的输出（单文件）。
 ///
 /// 只生成 `domain.toml`：persona / workflow / constraints 三段自然语言 + 元信息。
-/// `[[kb]]` 与 `groups`/`params` 不由模型生成——前者是外部数据的登记（用户按实际库填写），
+/// `[[kb]]` 与 `components`/`params` 不由模型生成——前者是外部数据的登记（用户按实际库填写），
 /// 后者由系统按选定组与技能自动写入。
 pub const GEN_FILES: [&str; 1] = ["domain.toml"];
 
@@ -1434,7 +1442,7 @@ persona = '''…'''       # 你是谁与判断立场，≤800 字
 workflow = '''…'''      # 业务流程 + 工具用法
 constraints = '''…'''   # 业务红线
 
-groups = ["…"]          # 必须与给定值一致
+components = ["…"]      # 必须与给定值一致
 skills = []
 
 [params]
@@ -1456,7 +1464,7 @@ max_tool_rounds = 24
 4. **交付内容**——交付物是什么、放哪里。
 另需写明**工具使用次序**（优先领域工具 → 系统命令 → 脚本）。
 
-用 `##` 分节；不写"能做什么"（能力由 groups 决定）。
+用 `##` 分节；不写"能做什么"（能力由 components 决定）。
 不要重复 constraints 的红线——那里是禁止项，这里是流程。
 
 ## 3. constraints
@@ -1471,7 +1479,7 @@ max_tool_rounds = 24
 ## 4. 不生成的部分
 
 - `[[kb]]`：用户按实际数据源登记（用途/路径/类型/格式样例）。
-- `groups` / `skills`：必须沿用给定值，不要新增或删除。
+- `components` / `skills`：必须沿用给定值，不要新增或删除。
 "#;
 
 /// 生成规范文件路径。
@@ -1558,13 +1566,13 @@ impl GenReport {
 ///
 /// **刻意不注入现有文件原文**。旧版把整份 `domain.toml`（含 persona、summary）
 /// 塞进 user，模型最省力的做法就是"照着改几个词"，于是每个领域生成出来都像
-/// 通用领域。现在只给 id / groups 这类**不能变**的标识，内容必须从概要重新长出来；
+/// 通用领域。现在只给 id / components 这类**不能变**的标识，内容必须从概要重新长出来；
 /// 格式则来自 `data/domain_gen/SPEC.md`（可改，不写死在代码里）。
 pub fn gen_prompt(pack: &DomainPack, summary: &str, spec: &str) -> (String, String) {
     let system = format!(
         "你是领域配置生成器。只输出一个 JSON 对象，不要解释、不要 Markdown 代码围栏。\n\
 JSON 的键固定为 {}，值都是文件的完整文本。\n\
-必须保留给出的 [domain].id 与 groups 声明，其余字段按概要重写。\n\
+必须保留给出的 [domain].id 与 components 声明，其余字段按概要重写。\n\
 所有内容必须围绕概要里的对象、动作、交付物展开；禁止输出与领域无关的通用助手话术。\n\
 禁止照抄下方规范里的示例文字，只借鉴字段结构。\n\
 不要生成 [[kb]] 段（由用户在领域页按实际数据源登记）。\n\n\
@@ -1579,11 +1587,11 @@ JSON 的键固定为 {}，值都是文件的完整文本。\n\
         pack.manifest.id, pack.manifest.name, pack.manifest.kind
     ));
     user.push_str(&format!(
-        "【必须保留的组引用】\n{}\n\n",
-        if pack.manifest.groups.is_empty() {
+        "【必须保留的组件引用】\n{}\n\n",
+        if pack.manifest.components.is_empty() {
             "（无）".to_string()
         } else {
-            pack.manifest.groups.join(", ")
+            pack.manifest.components.join(", ")
         }
     ));
     user.push_str(&format!(
@@ -1597,7 +1605,7 @@ JSON 的键固定为 {}，值都是文件的完整文本。\n\
     user.push_str(
         "【硬要求】\n\
 1. domain.toml 必须是完整可用内容，不留占位符与 TODO。\n\
-2. id / groups / skills 与上面给的一致。\n\
+2. id / components / skills 与上面给的一致。\n\
 3. persona / workflow / constraints 三段都必须写，且互不重复：\n\
    persona = 你是谁与判断立场；workflow = 业务流程与工具用法；constraints = 业务红线。\n\
 4. 三段都用 TOML 多行字面字符串（'''…'''）包住，便于人读与后续编辑。\n",
@@ -1732,9 +1740,9 @@ pub fn apply_generated(dir: &Path, payload: &serde_json::Value) -> Result<GenRep
     Ok(report)
 }
 
-/// 校验生成的 `domain.toml`：可解析、id 非空、groups 是字符串数组。
+/// 校验生成的 `domain.toml`：可解析、id 非空、components 是字符串数组。
 ///
-/// 返回 `Some(提示)` 表示合法但值得提醒（例如 groups 被清空 → 工具面会变成全集）。
+/// 返回 `Some(提示)` 表示合法但值得提醒（例如组件引用被清空 → 工具面会变成全集）。
 fn check_domain_toml(text: &str, dir: &Path) -> Result<Option<String>, String> {
     let v: toml::Value =
         toml::from_str(text).map_err(|e| format!("domain.toml 不是合法 TOML：{e}"))?;
@@ -1758,30 +1766,30 @@ fn check_domain_toml(text: &str, dir: &Path) -> Result<Option<String>, String> {
             ));
         }
     }
-    let groups: Vec<String> = d
-        .get("groups")
-        .and_then(|x| x.as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|x| x.as_str())
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
+    // 新键 components 优先，旧键 groups 兼容
+    let read_ids = |d: &toml::value::Table| -> Vec<String> {
+        d.get("components")
+            .or_else(|| d.get("groups"))
+            .and_then(|x| x.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let components = read_ids(d);
     // 原有声明非空、生成结果却清空 ⇒ 工具面会从"收窄"退回"全集"，必须提示
-    let old_groups = std::fs::read_to_string(dir.join("domain.toml"))
+    let old_components = std::fs::read_to_string(dir.join("domain.toml"))
         .ok()
         .and_then(|t| toml::from_str::<toml::Value>(&t).ok())
-        .and_then(|v| {
-            v.get("domain")
-                .and_then(|d| d.get("groups"))
-                .and_then(|g| g.as_array())
-                .map(|a| a.len())
-        })
+        .and_then(|v| v.get("domain").and_then(|d| d.as_table()).map(read_ids))
+        .map(|v| v.len())
         .unwrap_or(0);
-    if old_groups > 0 && groups.is_empty() {
+    if old_components > 0 && components.is_empty() {
         return Ok(Some(
-            "生成的 groups 为空（原来非空）：工具面会变成全部组，不再收敛".into(),
+            "生成的 components 为空（原来非空）：工具面会变成全部能力，不再收敛".into(),
         ));
     }
     Ok(None)
@@ -1874,7 +1882,7 @@ mod tests {
         let w = pack.workflow.as_ref().expect("默认领域必须有工作范式");
         assert!(w.text.len() > 200, "工作范式不该是空壳");
         assert!(pack.constraints_text.is_some(), "默认领域应有业务红线段");
-        assert!(!pack.manifest.groups.is_empty(), "默认领域应引用组");
+        assert!(!pack.manifest.components.is_empty(), "默认领域应声明组件来源");
         let sec = pack.workflow_section().unwrap();
         assert!(sec.starts_with("## 工作范式"));
         let cs = pack.constraints_section().unwrap();
@@ -2105,7 +2113,7 @@ mod tests {
         let before = std::fs::read_to_string(&file).unwrap();
         // 记录不属于 kb 的关键内容，验证整段替换不会误伤
         assert!(before.contains("[domain]"));
-        assert!(before.contains("groups = ["));
+        assert!(before.contains("components = ["));
 
         let decls = vec![
             KbDecl {
@@ -2127,7 +2135,7 @@ mod tests {
         assert_eq!(kb_headers(&text), 2, "{text}");
         assert!(text.contains("purpose = \"漏洞库\""));
         assert!(text.contains("format = \"id,title,cve_id,context\""));
-        assert!(text.contains("[domain]") && text.contains("groups = ["), "其它段必须原样保留");
+        assert!(text.contains("[domain]") && text.contains("components = ["), "其它段必须原样保留");
 
         let pack = load(&root.join("sec")).unwrap();
         assert_eq!(pack.kb.len(), 2);
@@ -2162,7 +2170,7 @@ mod tests {
         assert!(pack.workflow.is_some(), "改 persona 不该动 workflow");
         assert!(pack.constraints_text.is_some(), "改 persona 不该动 constraints");
         let text = std::fs::read_to_string(&file).unwrap();
-        assert!(text.contains("groups = ["), "其它段必须原样保留");
+        assert!(text.contains("components = ["), "其它段必须原样保留");
         assert_eq!(text.matches("persona = '''").count(), 1, "不能重复插入");
 
         set_text_field(&file, "constraints", "- 新的业务红线").unwrap();
@@ -2275,13 +2283,13 @@ mod tests {
         // 一份带注释与 groups 的清单：写 external 不能把别的内容毁掉
         std::fs::write(
             &file,
-            "[domain]\nid = \"d\"\nname = \"D\"\n\n# 组引用\ngroups = [\n    \"file\",\n]\n\n[params]\nmax_tool_rounds = 8\n",
+            "[domain]\nid = \"d\"\nname = \"D\"\n\n# 组件引用\ncomponents = [\n    \"file\",\n]\n\n[params]\nmax_tool_rounds = 8\n",
         )
         .unwrap();
 
         set_external(&file, &[exe_decl()]).unwrap();
         let text = std::fs::read_to_string(&file).unwrap();
-        assert!(text.contains("# 组引用"), "注释要留着");
+        assert!(text.contains("# 组件引用"), "注释要留着");
         assert!(text.contains("max_tool_rounds = 8"), "别的段要留着");
 
         let f: DomainFile = toml::from_str(&text).unwrap();
@@ -2292,7 +2300,7 @@ mod tests {
         assert_eq!(e.usage, "把目标传进去");
         assert_eq!(e.args, vec!["scan", "{{target}}"]);
         assert_eq!(e.params.get("target").map(String::as_str), Some("目标地址"));
-        assert_eq!(f.domain.groups, vec!["file"], "groups 不受影响");
+        assert_eq!(f.domain.components, vec!["file"], "components 不受影响");
 
         // 覆写：再写一遍不能累加出第二条
         set_external(&file, &[exe_decl()]).unwrap();

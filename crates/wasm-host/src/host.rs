@@ -951,6 +951,18 @@ fn check_world_imports(
             // 报错会落在 wasmtime 里（"no exported instance named ..."），
             // 用户看不出是"清单写宽了"。所以这里先静态拦住。
             require_hooks_export(component, engine, id, World::Full)?;
+            // 1.1 起 full 还必须有 `ui` 导出：full 的绑定是编译期生成的，
+            // 少了这个导出，实例化会在 wasmtime 里报 "no exported instance named ..."。
+            // 提前拦，才能告诉用户"清单写宽了 / 用旧 ABI 编的，重新 pack"。
+            let has_ui = component
+                .component_type()
+                .exports(engine)
+                .any(|(name, _)| name.starts_with("windpencil:wpa/ui"));
+            if !has_ui {
+                return Err(bad(format!(
+                    "{id}: 清单声明 world=full，但组件没有导出 ui（清单与二进制不符，或按旧 ABI 编的）"
+                )));
+            }
             if let Some(n) = meaningful
                 .iter()
                 .find(|n| {
@@ -1221,6 +1233,94 @@ impl Instance {
             }
         }
     }
+    /// 组件声明的界面页。
+    ///
+    /// 只有 `full-plugin` 导出了 `ui`，base / standard 一律返回空表——
+    /// 不是"读失败当作空"，而是这两层**根本没有这个出口**（world 决定）。
+    fn views(&self, store: &mut Store<ComponentState>) -> Result<Vec<ComponentView>, HostError> {
+        let full = match self {
+            Instance::Full(f) => f,
+            Instance::Base(_) | Instance::Standard(_) => return Ok(Vec::new()),
+        };
+        let list = full
+            .windpencil_wpa_ui()
+            .call_views(store)
+            .map_err(|e| HostError::Call(e.to_string()))?;
+        Ok(list
+            .into_iter()
+            .map(|v| ComponentView {
+                id: v.id,
+                title: v.title,
+                desc: v.desc,
+                icon: v.icon,
+                order: v.order,
+                blocks: v.blocks.into_iter().map(convert_block).collect(),
+                component: String::new(),
+            })
+            .collect())
+    }
+}
+
+fn convert_block(b: bindings_full::exports::windpencil::wpa::ui::Block) -> ViewBlock {
+    use bindings_full::exports::windpencil::wpa::ui::Block as B;
+    match b {
+        B::Stats(v) => ViewBlock::Stats(
+            v.into_iter()
+                .map(|s| ViewStat { label: s.label, value: s.value, hint: s.hint })
+                .collect(),
+        ),
+        B::Entries(v) => ViewBlock::Entries(v.into_iter().map(convert_row).collect()),
+        B::Table((cols, rows)) => ViewBlock::Table {
+            columns: cols
+                .into_iter()
+                .map(|c| ViewColumn { key: c.key, label: c.label, weight: c.weight })
+                .collect(),
+            rows: rows.into_iter().map(convert_row).collect(),
+        },
+        B::Form(v) => ViewBlock::Form(v.into_iter().map(convert_field).collect()),
+        B::Board(v) => ViewBlock::Board(
+            v.into_iter()
+                .map(|l| ViewLane {
+                    id: l.id,
+                    title: l.title,
+                    rows: l.rows.into_iter().map(convert_row).collect(),
+                })
+                .collect(),
+        ),
+    }
+}
+
+fn convert_row(r: bindings_full::exports::windpencil::wpa::ui::Row) -> ViewRow {
+    ViewRow {
+        key: r.key,
+        cells: r.cells,
+        tone: r.tone,
+        actions: r.actions,
+    }
+}
+
+fn convert_field(f: bindings_full::windpencil::wpa::types::Field) -> ViewField {
+    use bindings_full::windpencil::wpa::types::FieldKind as K;
+    let (kind, options) = match &f.kind {
+        K::Text => ("text", Vec::new()),
+        K::Secret => ("secret", Vec::new()),
+        K::Boolean => ("boolean", Vec::new()),
+        K::Items => ("items", Vec::new()),
+        K::Path(_) => ("path", Vec::new()),
+        K::Int(_) => ("int", Vec::new()),
+        K::Float(_) => ("float", Vec::new()),
+        K::Slider(_) => ("slider", Vec::new()),
+        K::Choice(o) => ("choice", o.clone()),
+    };
+    ViewField {
+        key: f.key,
+        label: f.label,
+        help: f.help,
+        kind: kind.to_string(),
+        options,
+        section: f.section,
+        restart: f.restart,
+    }
 }
 
 /// `tools()` 的中间形态，供 `ToolSpec` 与内部复用。
@@ -1300,6 +1400,23 @@ pub struct ComponentHost {
     stop_epoch: Arc<AtomicBool>,
     epoch_handle: Option<std::thread::JoinHandle<()>>,
     started: Instant,
+}
+
+/// 手写 `Debug`：宿主内部握着 wasmtime `Engine` 与两个 trait 对象，派生不出来；
+/// 而外层（`wpa-engine::InstallReport`）需要 `Debug` 才能派生。
+/// 这里只报"装了几个组件、谁在管审计"，够定位问题又不泄内部结构。
+impl std::fmt::Debug for ComponentHost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let ids: Vec<String> = self
+            .loaded
+            .read()
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default();
+        f.debug_struct("ComponentHost")
+            .field("components", &ids)
+            .field("uptime_ms", &self.started.elapsed().as_millis())
+            .finish_non_exhaustive()
+    }
 }
 
 impl ComponentHost {
@@ -2006,6 +2123,50 @@ impl ComponentHost {
             .collect())
     }
 
+    /// 组件声明的界面页。
+    ///
+    /// base / standard 组件恒为空表（它们的 world 没有 `ui` 出口）。
+    pub fn views(&self, id: &str) -> Result<Vec<ComponentView>, HostError> {
+        let loaded = self
+            .loaded
+            .read()
+            .unwrap()
+            .get(id)
+            .cloned()
+            .ok_or_else(|| HostError::NotLoaded(id.to_string()))?;
+        let mut guard = self.acquire(&loaded)?;
+        let inner: &mut Inner = &mut guard;
+        let mut list = inner.instance.views(&mut inner.store)?;
+        for v in &mut list {
+            v.component = id.to_string();
+        }
+        Ok(list)
+    }
+
+    /// 收集**全部已装载组件**声明的界面页，按 `(order, id)` 升序。
+    ///
+    /// 与 [`ComponentHost::prompt_sections`] 同一条容错口径：单个组件读崩
+    /// （trap / 返回畸形数据）不阻断其余组件——界面少一页可接受，
+    /// 整块渲染不出来不可接受。
+    pub fn all_views(&self) -> Vec<ComponentView> {
+        let ids: Vec<String> = self.loaded.read().unwrap().keys().cloned().collect();
+        let mut out: Vec<ComponentView> = Vec::new();
+        for id in ids {
+            match self.views(&id) {
+                Ok(mut v) => out.append(&mut v),
+                Err(e) => self.audit.record(&AuditEvent {
+                    component: id.clone(),
+                    kind: AuditKind::Trap,
+                    detail: format!("读取界面声明失败：{e}"),
+                }),
+            }
+        }
+        out.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.id.cmp(&b.id)));
+        // 同 id 只留第一页：后装载者不许静默顶替别人的页。
+        out.dedup_by(|a, b| a.id == b.id);
+        out
+    }
+
     /// 组件当前生效的能力集。UI「组件」页据此渲染开关状态，
     /// 也用来解释"为什么这个 full 组件调不动 http"。
     pub fn capabilities(&self, id: &str) -> Option<CapabilitySet> {
@@ -2182,6 +2343,83 @@ pub struct ToolSpec {
     pub input_schema: String,
     pub capabilities: Vec<String>,
     pub risk: String,
+}
+
+/// 组件声明的一页界面（宿主侧 DTO）。
+///
+/// 与 [`ToolSpec`] 同样刻意不依赖上层 crate：宿主只负责"把组件说的搬出来"，
+/// 如何与产品页面合并、叫什么名字、画成什么样，都是装配层与前端的事。
+///
+/// WIT 的 `body` 是 variant，这里折成 `kind` + 四个可空列表。原因：
+/// 宿主侧的职责是**转交**，不是解释；把 variant 原样搬过来只会让上层
+/// 为四种形态各写一次 match，而它反正要按形态分别渲染。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ComponentView {
+    pub id: String,
+    pub title: String,
+    pub desc: String,
+    pub icon: String,
+    pub order: u32,
+    /// 页内内容块，自上而下。空 = 该页暂无数据（宿主显示空状态）。
+    pub blocks: Vec<ViewBlock>,
+    /// 声明它的组件 id（宿主填，组件自己拿不到也改不了）。
+    pub component: String,
+}
+
+/// 页内一块内容。与 WIT 的 `block` variant 一一对应。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ViewBlock {
+    Stats(Vec<ViewStat>),
+    Entries(Vec<ViewRow>),
+    Table { columns: Vec<ViewColumn>, rows: Vec<ViewRow> },
+    Form(Vec<ViewField>),
+    /// 分列看板（任务板）：列是结构，不是样式。
+    Board(Vec<ViewLane>),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ViewStat {
+    pub label: String,
+    pub value: String,
+    pub hint: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ViewColumn {
+    pub key: String,
+    pub label: String,
+    pub weight: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ViewRow {
+    /// 行实体 id（不显示，只用于动作路由）。
+    pub key: String,
+    pub cells: Vec<String>,
+    pub tone: String,
+    pub actions: Vec<String>,
+}
+
+/// 看板的一列。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ViewLane {
+    pub id: String,
+    pub title: String,
+    pub rows: Vec<ViewRow>,
+}
+
+/// `form` 形态的一个可编辑项。`kind` 与 `types.field-kind` 同名
+/// （text/secret/boolean/items/path/int/float/slider/choice）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ViewField {
+    pub key: String,
+    pub label: String,
+    pub help: String,
+    pub kind: String,
+    /// 仅 `choice` 有值。
+    pub options: Vec<String>,
+    pub section: String,
+    pub restart: bool,
 }
 
 /// `call` 的中间结果：把两套 world 的返回折叠成同一形态。
@@ -2444,7 +2682,7 @@ mod tests {
         std::fs::write(
             &p,
             wasm_with_manifest(
-                r#"{"id":"x.z","name":"x","version":"0.1.0","abi":"wpa@1.0.0","sandbox":"full"}"#,
+                r#"{"id":"x.z","name":"x","version":"0.1.0","abi":"wpa@1.2.0","sandbox":"full"}"#,
             ),
         )
         .unwrap();

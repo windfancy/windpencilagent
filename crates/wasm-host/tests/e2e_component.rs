@@ -60,7 +60,7 @@ fn fixture(tag: &str) -> (std::path::PathBuf, Vec<u8>) {
 
 fn manifest(sandbox: &str) -> String {
     format!(
-        r#"{{"id":"hello.echo","name":"回声","version":"0.1.0","abi":"wpa@1.0.0",
+        r#"{{"id":"hello.echo","name":"回声","version":"0.1.0","abi":"wpa@1.2.0",
             "sandbox":"{sandbox}","description":"夹具","capabilities":["text_echo"],
             "depends-on":[],"phases":[],"hook-priority":100}}"#
     )

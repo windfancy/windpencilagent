@@ -13,6 +13,16 @@ pub const MANIFEST_SECTION: &str = "wpa.manifest";
 /// 稳定层 ABI 前缀：只有 `wpa@1.x` 能被本宿主接受。
 pub const SUPPORTED_ABI_PREFIX: &str = "wpa@1.";
 
+/// 当前 ABI 版本。打包链路（`windpencilagent-tui pack`）与组件 `describe()` 都写这个值。
+///
+/// 为什么 1.2：`ui` 接口在 1.2 增加了 `board` 块与 `row.key`，是**类型变更**
+/// （不是可选字段）。按 1.1 编出来的 full 组件，其 `block` variant 与宿主
+/// 期望的不同，实例化会失败且报错位置离原因很远——所以按 minor 提前拦。
+pub const ABI_VERSION: &str = "wpa@1.2.0";
+
+/// full world 要求的最小 ABI minor（1.1 起才有 `ui` 导出）。
+const FULL_MIN_MINOR: u32 = 2;
+
 /// 组件清单。字段逐项对齐 `wpa_api::GroupManifest`，少一个就会丢一类装配能力：
 /// `capabilities` 供能力解析、`depends_on` 供拓扑启停、`phases` 供阶段收敛、
 /// `min_host_version` 作版本闸、`hook_priority` 决定钩子在审批链中的位置。
@@ -40,52 +50,6 @@ pub struct PluginManifest {
     pub min_host_version: Option<String>,
     #[serde(default)]
     pub hook_priority: i32,
-    /// 所属能力组。`None` = 未归组（UI 放进「未分配」，与旧 dll 插件树一致）。
-    #[serde(default)]
-    pub group: Option<GroupSpec>,
-}
-
-/// 组声明（等价于旧 dll 插件树里 `PnC.toml` 的 `[group]` 段）。
-///
-/// **只存在于 custom section 清单里，不进 WIT 契约**，理由有两条：
-/// 1. `plugin-manifest` 是稳定层 record，给它加字段会让所有既有组件在实例化时
-///    失配（少字段的 record 无法构造）；而组只是**装配期**的分组视图，
-///    组件运行期根本不需要知道自己在哪个组里。
-/// 2. 组是"谁和谁一起出现"的关系，天然属于打包/装配，不属于组件自身逻辑。
-///
-/// 组没有中心清单文件：一个组由所有声明同一 `id` 的组件**聚合**而成。
-/// 这样就不存在"组目录说有 3 个成员、组件清单说是另 3 个"的两套账。
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "kebab-case")]
-pub struct GroupSpec {
-    /// 组 id（如 `file`）。空 = 无效，扫描期报错。
-    pub id: String,
-    #[serde(default)]
-    pub name: String,
-    /// 小者先跑（UI 排序与提示词注入顺序）。
-    #[serde(default)]
-    pub priority: i32,
-    #[serde(default)]
-    pub description: String,
-    /// 组内成员的缺省风险档（成员自己声明了就以成员的为准）。
-    #[serde(default)]
-    pub default_risk: String,
-    /// 缺省是否启用。`None` 视为启用 —— 与旧 `PnC.toml` 的缺省行为一致：
-    /// 装进来就应该能用，要停必须显式写 `default-enabled = false`。
-    #[serde(default)]
-    pub default_enabled: Option<bool>,
-    /// 依赖的其它组 id（启用本组会连带启用它们）。
-    #[serde(default)]
-    pub requires: Vec<String>,
-    #[serde(default)]
-    pub tags: Vec<String>,
-}
-
-impl GroupSpec {
-    /// 缺省启用语义：只有显式写了 `false` 才算默认关闭。
-    pub fn enabled_by_default(&self) -> bool {
-        self.default_enabled.unwrap_or(true)
-    }
 }
 
 /// 组件所处的沙箱层。决定 import 面与默认权限集。
@@ -259,31 +223,24 @@ pub fn validate(m: &PluginManifest) -> Result<World, ManifestError> {
             m.sandbox
         ))
     })?;
+    // full 组件从 1.1 起必须导出 `ui`。按 minor 提前拦，比让 wasmtime
+    // 在实例化时报 "missing export" 好定位——那时用户只看到一串指针地址。
+    if world == World::Full {
+        if let Some(minor) = abi_minor(&m.abi) {
+            if minor < FULL_MIN_MINOR {
+                return Err(ManifestError::Invalid(format!(
+                    "full 组件需要 abi >= {ABI_VERSION}（当前 `{}`）：1.1 起 full world 多了一个 `ui` 导出，\
+                     按旧 ABI 编出来的组件装不进来，请重新 `pack`",
+                    m.abi
+                )));
+            }
+        }
+    }
     if !(-1000..=1000).contains(&m.hook_priority) {
         return Err(ManifestError::Invalid(format!(
             "hook-priority {} 越界（-1000..=1000）",
             m.hook_priority
         )));
-    }
-    if let Some(g) = &m.group {
-        let gid = g.id.trim();
-        if gid.is_empty() {
-            return Err(ManifestError::Invalid(
-                "group.id 为空（不归组请省略 group 段，不要写空段）".into(),
-            ));
-        }
-        if !(-1000..=1000).contains(&g.priority) {
-            return Err(ManifestError::Invalid(format!(
-                "group.priority {} 越界（-1000..=1000）",
-                g.priority
-            )));
-        }
-        // 自依赖会让"启用本组要连带启用本组"变成永真，拓扑排序里直接成环。
-        if g.requires.iter().any(|r| r.trim() == gid) {
-            return Err(ManifestError::Invalid(format!(
-                "group `{gid}` 依赖自身"
-            )));
-        }
     }
     Ok(world)
 }
@@ -521,62 +478,47 @@ mod tests {
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
     }
+}
 
-    /// 组信息只住在清单里，不进 WIT：老组件（清单里没有 `group`）必须照常解析。
+/// 从 `wpa@1.2.3` 里取 minor。格式不认识时返回 None（交由前缀校验兜底）。
+fn abi_minor(abi: &str) -> Option<u32> {
+    let rest = abi.trim().strip_prefix("wpa@")?;
+    let mut it = rest.split('.');
+    let _major = it.next()?;
+    it.next()?.parse::<u32>().ok()
+}
+
+#[cfg(test)]
+mod abi_tests {
+    use super::*;
+
     #[test]
-    fn group_section_is_optional_and_parsed_from_manifest() {
-        let plain = fake_wasm(MANIFEST_SECTION, &manifest_json("file.path_info"));
-        assert_eq!(read_manifest(&plain).unwrap().group, None, "老组件不该被组字段卡住");
-
-        let with_group = fake_wasm(
-            MANIFEST_SECTION,
-            r#"{"id":"file.path_info","version":"0.1.0","abi":"wpa@1.0.0",
-               "sandbox":"base","group":{"id":"file","name":"文件","priority":10,
-               "default-risk":"low","requires":["core"]}}"#
-                .as_bytes(),
-        );
-        let m = read_manifest(&with_group).unwrap();
-        let g = m.group.clone().expect("应解析出 group");
-        assert_eq!(g.id, "file");
-        assert_eq!(g.priority, 10);
-        assert_eq!(g.default_risk, "low");
-        assert_eq!(g.requires, vec!["core".to_string()]);
-        // 没写 default-enabled ⇒ 缺省启用（与旧 PnC.toml 一致）
-        assert!(g.enabled_by_default());
-        assert!(validate(&m).is_ok());
+    fn abi_minor_is_parsed() {
+        assert_eq!(abi_minor("wpa@1.1.0"), Some(1));
+        assert_eq!(abi_minor("wpa@1.0.0"), Some(0));
+        assert_eq!(abi_minor("2.0.0"), None);
     }
 
     #[test]
-    fn validate_rejects_empty_or_self_dependent_group() {
-        let base = |group: GroupSpec| PluginManifest {
-            id: "file.demo".into(),
-            version: "0.1.0".into(),
-            abi: "wpa@1.0.0".into(),
-            sandbox: "base".into(),
-            group: Some(group),
-            ..Default::default()
-        };
+    fn full_component_built_against_old_abi_is_rejected() {
+        // 这条闸的意义：旧 full 组件缺 `ui` 导出，让它在装载时报错
+        // 会是一句 "missing export" 指着一串内部偏移；在清单校验处拦下
+        // 才能直接告诉用户"重新 pack"。
+        let mut m: PluginManifest = serde_json::from_str(
+            r#"{"id":"x.y","name":"x","version":"0.1.0","abi":"wpa@1.0.0","sandbox":"full"}"#,
+        )
+        .unwrap();
+        let err = validate(&m).unwrap_err().to_string();
+        assert!(err.contains("1.1"), "实际：{err}");
 
-        let empty = base(GroupSpec {
-            id: "   ".into(),
-            ..Default::default()
-        });
-        assert!(validate(&empty).is_err(), "空组 id 必须拒绝");
+        // base/standard 不受这条约束：它们本来就没有 ui 出口。
+        m.sandbox = "base".into();
+        assert!(validate(&m).is_ok());
+        m.sandbox = "standard".into();
+        assert!(validate(&m).is_ok());
 
-        let selfish = base(GroupSpec {
-            id: "file".into(),
-            requires: vec!["file".into()],
-            ..Default::default()
-        });
-        let err = validate(&selfish).unwrap_err().to_string();
-        assert!(err.contains("依赖自身"), "{err}");
-
-        // 显式 false 才算默认关闭
-        let off = base(GroupSpec {
-            id: "file".into(),
-            default_enabled: Some(false),
-            ..Default::default()
-        });
-        assert!(!off.group.unwrap().enabled_by_default());
+        m.sandbox = "full".into();
+        m.abi = ABI_VERSION.into();
+        assert!(validate(&m).is_ok());
     }
 }

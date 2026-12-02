@@ -1,4 +1,4 @@
-package windpencil:wpa@1.0.0;
+package windpencil:wpa@1.2.0;
 
 // world 分层：组件的权限面由 world 静态决定。
 //
@@ -20,6 +20,10 @@ world standard-plugin {
 }
 
 /// 层 3：全能力组件。外部能力必须在此显式声明，权限面一眼可读。
+///
+/// `export ui` 只在这一层：声明界面要读盘取数（kv / filesystem），
+/// 而 base / standard 两层拿不到任何外部能力，声明出来的页只能是空壳。
+/// 把 ui 放在有数据的层，是"权限面一眼可读"的直接结果。
 world full-plugin {
   include standard-plugin;
   import log;
@@ -28,4 +32,5 @@ world full-plugin {
   import filesystem;
   import process;
   import tools;
+  export ui;
 }

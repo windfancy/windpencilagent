@@ -281,7 +281,7 @@ impl Guest for Todo {
             id: "core.todo".to_string(),
             name: "任务板".to_string(),
             version: "0.1.0".to_string(),
-            abi: "wpa@1.0.0".to_string(),
+            abi: "wpa@1.1.0".to_string(),
             sandbox: "full".to_string(),
             description: "任务清单：模型自维护 + kv 落盘，桌面任务板直接读 kv".to_string(),
             capabilities: vec!["todo".to_string()],
@@ -367,6 +367,79 @@ impl exports::windpencil::wpa::hooks::Guest for Todo {
         _ev: exports::windpencil::wpa::hooks::PluginEvent,
     ) -> exports::windpencil::wpa::hooks::Verdict {
         exports::windpencil::wpa::hooks::Verdict::Pass
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 界面声明（`ui` 导出）
+// ---------------------------------------------------------------------------
+
+/// 任务板页：统计 + 清单。
+///
+/// 为什么由组件声明而不是宿主：数据就在本组件的 kv 里（`todos` 键）。
+/// 宿主硬编码这张表，等于让宿主替组件维护它的存储格式——组件的行式格式
+/// 一改（比如加一列"优先级"），宿主界面就静默落后一版。
+///
+/// 反过来，组件声明页也只是"读自己的 kv"，申请不到任何新权限。
+impl exports::windpencil::wpa::ui::Guest for Todo {
+    fn views() -> Vec<exports::windpencil::wpa::ui::View> {
+        use exports::windpencil::wpa::ui::{Block, Lane, Row, Stat, View};
+
+        let items = load();
+        let done = items.iter().filter(|i| i.done).count();
+        let total = items.len();
+
+        // 两列而不是四列：组件的存储只有 done 一个状态位（`0|3|标题`），
+        // 声明四列就得凭空造出"待规划/进行中"——那是**假装有**，点进去还是空。
+        let mut todo_lane: Vec<Row> = Vec::new();
+        let mut done_lane: Vec<Row> = Vec::new();
+        for i in &items {
+            let row = Row {
+                key: format!("{}", i.id),
+                cells: vec![i.text.clone(), format!("#{}", i.id)],
+                tone: if i.done { "muted".to_string() } else { "ok".to_string() },
+                // 两个按钮都是宿主登记过的动作名：切换完成 / 删除。
+                actions: alloc::vec!["todo.toggle".to_string(), "todo.remove".to_string()],
+            };
+            if i.done {
+                done_lane.push(row);
+            } else {
+                todo_lane.push(row);
+            }
+        }
+
+        let lanes = alloc::vec![
+            Lane { id: "todo".to_string(), title: "待办".to_string(), rows: todo_lane },
+            Lane { id: "done".to_string(), title: "已完成".to_string(), rows: done_lane },
+        ];
+
+        alloc::vec![View {
+            id: "core.todo.tasks".to_string(),
+            title: "任务板".to_string(),
+            desc: "模型维护的任务清单，落盘在本组件的 kv。".to_string(),
+            icon: "task-board".to_string(),
+            order: 30,
+            blocks: alloc::vec![
+                Block::Stats(alloc::vec![
+                    Stat {
+                        label: "未完成".to_string(),
+                        value: (total - done).to_string(),
+                        hint: String::new(),
+                    },
+                    Stat {
+                        label: "已完成".to_string(),
+                        value: done.to_string(),
+                        hint: String::new(),
+                    },
+                    Stat {
+                        label: "上限".to_string(),
+                        value: format!("{total}/{MAX_ITEMS}"),
+                        hint: String::new(),
+                    },
+                ]),
+                Block::Board(lanes),
+            ],
+        }]
     }
 }
 

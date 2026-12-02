@@ -2099,7 +2099,7 @@ export struct KbEditRow {
     format: string,
 }
 
-/// 领域页的一行：列表 + 组引用 + 工具面预览都从这里来。
+/// 领域页的一行：列表 + 组件引用 + 工具面预览都从这里来。
 /// 领域私有外部工具的一行（`domain.toml` 的 `[[external]]`）。
 ///
 /// 它**不属于插件体系**：没有安装/卸载/组，领域目录在就在，删掉就没。
@@ -2129,8 +2129,8 @@ export struct DomainCardRow {
     persona: string,
     workflow-text: string,
     constraints-text: string,
-    /// 声明的组 id（未命中基座组的会在界面上标灰）
-    groups: [string],
+    /// 声明的组件 id（未命中已装组件的会在界面上标灰）
+    components: [string],
     tools: int,
     knowledge-entries: int,
     /// 该领域声明的知识库（只读）
@@ -2406,7 +2406,7 @@ component ConfigPage inherits Rectangle {
 // ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
-// 页面：领域（列表 / 组引用 / 工具面预览 / 文件预览）
+// 页面：领域（列表 / 组件引用 / 工具面预览 / 文件预览）
 //
 // 领域的职责是"决定这套工具面干什么用"。所以这一页必须能同时看到
 // ① 有哪些领域 ② 这个领域引用了哪些组 ③ 装配出来多少个工具 ④ 四个文件在不在。
@@ -2549,7 +2549,7 @@ component DomainPage inherits Rectangle {
                                     }
                                 }
                                 Text {
-                                    text: d.id + " · 组 " + d.groups.length + " · 工具 " + d.tools;
+                                    text: d.id + " · 组件 " + d.components.length + " · 工具 " + d.tools;
                                     color: Theme.palette.text_disabled;
                                     font-size: 10px;
                                     overflow: elide;
@@ -2743,11 +2743,11 @@ component DomainPage inherits Rectangle {
                         }
                     }
 
-                    // 组引用（可点选：亮 = 已引用，点击切换；保存才写 domain.toml）
+                    // 组件引用（可点选：亮 = 已引用，点击切换；保存才写 domain.toml）
                     HorizontalLayout {
                         spacing: 10px;
                         Text {
-                            text: "引用组（只做收窄；组的启用/禁用去「能力」页，全局生效）";
+                            text: "引用组件（只做收窄；组件装不装看 components/ 目录）";
                             color: Theme.palette.text_disabled;
                             font-size: 11px;
                             vertical-alignment: center;
@@ -2766,7 +2766,7 @@ component DomainPage inherits Rectangle {
                         border-color: Theme.palette.border;
                         background: Theme.palette.surface_raised;
                         // 自动换行：FlexboxLayout 的 flex-wrap 默认 wrap。
-                        // 组多时自动折行、容器随之增高，不再溢出遮住下方卡片。
+                        // 组件多时自动折行、容器随之增高，不再溢出遮住下方卡片。
                         chips := FlexboxLayout {
                             x: 8px;
                             y: 8px;
@@ -2815,7 +2815,7 @@ component DomainPage inherits Rectangle {
 
                     // 未引用任何组 = 不做收敛（兼容老领域）。必须显性提示，
                     // 否则用户会以为"没引用就只剩基础工具"，或反过来以为"引用过才有效"。
-                    if root.cur.groups.length == 0 : Text {
+                    if root.cur.components.length == 0 : Text {
                         text: "当前没有引用任何组 → 工具面 = 全部组（不做收敛）。要收窄能力就点上面的 chips。";
                         color: Theme.palette.warning;
                         font-size: 11px;
@@ -2895,13 +2895,13 @@ component DomainPage inherits Rectangle {
                             spacing: 2px;
                             Text {
                                 text: "工具面预览：将装配 " + root.cur.tools + " 个工具";
-                                color: root.cur.tools == 0 && root.cur.groups.length > 0
+                                color: root.cur.tools == 0 && root.cur.components.length > 0
                                      ? Theme.palette.warning : Theme.palette.text_primary;
                                 font-size: 12px;
                                 font-weight: 600;
                             }
                             Text {
-                                text: root.cur.tools == 0 && root.cur.groups.length > 0
+                                text: root.cur.tools == 0 && root.cur.components.length > 0
                                     ? "声明了组却装配出 0 个工具：组 id 写错了，或这些组没有登记任何工具。"
                                     : "「能力」页可查看每个组里具体有哪些条目。";
                                 color: Theme.palette.text_disabled;
@@ -3152,7 +3152,7 @@ component AbilityPage inherits Rectangle {
     in property <bool> sel-installable: false;
     in property <bool> sel-enabled: false;
 
-    /// 插件目录绝对路径（"往哪放 dll"要显性，不能让用户猜）
+    /// 组件目录绝对路径（"往哪放 wasm"要显性，不能让用户猜）
     in property <string> plugins-root: "";
     /// 上次「扫描发现」的结论：常驻卡片，不随 4 秒 toast 消失
     in property <string> scan-note: "";
@@ -3163,17 +3163,17 @@ component AbilityPage inherits Rectangle {
     /// (id, op)：op ∈ enable / disable / install / uninstall / group-on / group-off /
     ///   assign:<组id> / group-add:<名> / group-rename:<名> / group-remove / group-desc:<描述>
     callback op(string, string);
-    /// 复位某组下所有插件的熔断状态（组管理页「复位熔断」）
+    /// 复位组件熔断状态（连续失败后被停用，这里给一个「现在就试」的入口）
     callback group-reset(string);
     callback pick-path(string, bool);
     /// 主动扫描发现（自举 → 扫描 → 对账 → 落盘 → 重新装配）
     callback scan-plugins();
-    /// 在资源管理器里打开插件目录
+    /// 在资源管理器里打开组件目录
     callback open-plugins-dir();
 
     in-out property <string> cur-group: "";
     in-out property <string> cur-entry: "";
-    // 组管理（#5/#6）
+    // 组件目录卡片的输入框（保留属性，供旧回调接线不破）
     in-out property <string> new-group-name: "";
     in-out property <string> group-desc-edit: "";
 
@@ -3207,7 +3207,7 @@ component AbilityPage inherits Rectangle {
                     vertical-alignment: center;
                 }
                 // 组多时必须能滚动：原来是无滚动的 VerticalLayout，溢出后把
-                // 下面的「组管理」卡片（新建/改名/删组）挤出可视区，导致删不掉空组。
+                // 下面的「组件目录」卡片挤出可视区。
                 ScrollView {
                     vertical-stretch: 1;
                     content-width: self.width;
@@ -3270,51 +3270,33 @@ component AbilityPage inherits Rectangle {
                         }
                     }
                 }
-                // 组管理（#5）：新建 / 改名 / 删除 / 描述 + 主动扫描发现
+                // 组件目录：一个 .wasm = 一个组件，放进来重新扫描即装载。
+                // 停用不在这里做——改名 `x.wasm.disabled` 是唯一开关。
                 Rectangle {
                     height: 188px;
                     border-radius: 6px;
                     background: Theme.palette.surface_raised;
                     VerticalLayout {
                         padding: 8px;
-                        spacing: 4px;
-                        Input { placeholder-text: "组名（如：抓包工具）——目录与 id 自动生成"; text <=> root.new-group-name; height: 26px; }
-                        HorizontalLayout { spacing: 4px;
-                            Button { text: "新建组"; height: 24px; horizontal-stretch: 1;
-                                clicked => {
-                                    // 空名字直接忽略：后端也会拒，但没必要让用户看一条报错
-                                    if root.new-group-name != "" {
-                                        root.op(root.new-group-name, "group-add:" + root.new-group-name);
-                                        root.new-group-name = "";
-                                    }
-                                } }
-                            Button { text: "改名"; height: 24px; horizontal-stretch: 1; outlined: true;
-                                clicked => { root.op(root.cur-group, "group-rename:" + root.new-group-name); } }
-                            Button { text: "删组"; height: 24px; width: 48px; outlined: true;
-                                clicked => { root.op(root.cur-group, "group-remove"); } }
+                        spacing: 6px;
+                        Text {
+                            text: "组件目录";
+                            color: Theme.palette.text_secondary;
+                            font-size: 12px;
+                            font-weight: 600;
+                            height: 16px;
                         }
-                        // 熔断复位：插件连续失败 3 次会被禁用（冷却后半开自动探测），
-                        // 这里给一个「现在就试」的入口，不必等冷却或重启。
-                        Button {
-                            text: "复位熔断";
-                            height: 24px;
-                            outlined: true;
-                            disabled: root.cur-group == "";
-                            clicked => { root.group-reset(root.cur-group); }
+                        Text {
+                            text: "每个 .wasm 元件独立注册工具与页面；停用 = 改名为 x.wasm.disabled。";
+                            color: Theme.palette.text_disabled;
+                            font-size: 10px;
+                            height: 28px;
+                            wrap: word-wrap;
+                            overflow: clip;
                         }
-                        Input {
-                            placeholder-text: "组描述（说明本组工具类别，便于模型调用）";
-                            text: root.group-desc-edit;
-                            height: 26px;
-                            edited(t) => { root.group-desc-edit = t; }
-                            accepted(t) => { root.op(root.cur-group, "group-desc:" + t); }
-                        }
-                        // 主动扫描发现：把"放文件 → 发现"做成一个按钮，
-                        // 不再需要重启程序或去命令行敲 registry list。
-                        Rectangle { height: 1px; background: Theme.palette.border; }
                         HorizontalLayout { spacing: 4px;
                             Button {
-                                text: "扫描插件";
+                                text: "重新扫描";
                                 height: 26px;
                                 horizontal-stretch: 1;
                                 clicked => { root.scan-plugins(); }
@@ -3337,7 +3319,7 @@ component AbilityPage inherits Rectangle {
                         // 上次扫描结论：toast 4 秒就收，结论必须留在界面上
                         Text {
                             text: root.scan-note == ""
-                                  ? "把 dll 或组目录放进上面的目录，点「扫描插件」即发现（无需重启）"
+                                  ? "把 core.*.wasm 放进上面的目录，点「重新扫描」即装载（无需重启）"
                                   : root.scan-note;
                             color: root.scan-note == "" ? Theme.palette.text_disabled : Theme.palette.text_secondary;
                             font-size: 10px;
@@ -3498,7 +3480,7 @@ component AbilityPage inherits Rectangle {
                 }
                 // 未安装且文件不齐备：不给"安装"按钮，直接说明原因
                 if root.sel-id != "" && !root.sel-installed && !root.sel-installable : Text {
-                    text: "该条目缺可执行文件（dll 不在或清单写了不存在的 binary），补齐后重新扫描即可安装";
+                    text: "该条目缺可执行文件，补齐后重新扫描即可装载";
                     color: Theme.palette.warning;
                     font-size: 11px;
                     wrap: word-wrap;
@@ -3611,7 +3593,7 @@ component AbilityPage inherits Rectangle {
                     wrap: word-wrap;
                 }
                 Text {
-                    text: "缺文件 / 未安装的条目不会进工具面；补齐文件后点左栏「扫描插件」重新发现即可。";
+                    text: "装载失败的条目不会进工具面；修好后点「重新扫描」重新发现即可。";
                     color: Theme.palette.text_disabled;
                     font-size: 10px;
                     wrap: word-wrap;
@@ -3646,7 +3628,7 @@ component AbilityPage inherits Rectangle {
 // 页面：技能（Claude 式 SKILL.md）
 //
 // 与「能力」平级而不是塞进能力页：能力页管"组的启停与工具条目"，技能是
-// 另一种资产（没有 dll、正文按需加载、按名字被领域引用），混在一起会让
+// 另一种资产（正文按需加载、按名字被领域引用），混在一起会让
 // 用户以为技能是某个组的附属物。
 // ---------------------------------------------------------------------------
 component SkillPage inherits Rectangle {
@@ -3987,7 +3969,7 @@ export component AppWindow inherits Window {
     in-out property <bool> ab-installed: false;
     in-out property <bool> ab-installable: false;
     in-out property <bool> ab-enabled: false;
-    // 「扫描发现」：插件目录路径 / 上次结论 / 上次问题明细（Rust 下发）
+    // 「扫描发现」：组件目录路径 / 上次结论 / 上次问题明细（Rust 下发）
     in-out property <string> plugins-root: "";
     in-out property <string> ab-scan-note: "";
     in-out property <string> ab-scan-detail: "";
@@ -4126,7 +4108,7 @@ export component AppWindow inherits Window {
     // 能力页注册表操作：(id, op) —— op ∈ enable/disable/install/uninstall/group-on/group-off/assign:/group-add:/group-rename:/group-remove:/group-desc:
     callback reg-op(string, string);
     callback group-reset(string);
-    // 主动扫描发现 / 打开插件目录（组管理里的两个按钮）
+    // 主动扫描发现 / 打开组件目录
     callback scan-plugins();
     callback open-plugins-dir();
     callback refresh();
@@ -4381,7 +4363,7 @@ export component AppWindow inherits Window {
                         task-move(id, c) => { root.task-move(id, c); }
                         task-delete(id) => { root.task-delete(id); }
                     }
-                    // 领域：列表 + 组引用 + 工具面预览 + 四文件（§8.6）
+                    // 领域：列表 + 组件引用 + 工具面预览 + 四文件（§8.6）
                     DomainPage {
                         visible: root.page == 2;
                         x: 0;

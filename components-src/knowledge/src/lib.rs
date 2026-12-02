@@ -395,10 +395,10 @@ fn list(args: &str) -> Result<ToolReply, ToolError> {
 impl Guest for Knowledge {
     fn describe() -> PluginManifest {
         PluginManifest {
-            id: "knowledge.tools".to_string(),
+            id: "core.knowledge".to_string(),
             name: "知识库检索".to_string(),
             version: "0.1.0".to_string(),
-            abi: "wpa@1.0.0".to_string(),
+            abi: "wpa@1.1.0".to_string(),
             sandbox: "full".to_string(),
             description: "文件式知识库的分级检索（knowledge.md + learn.jsonl）".to_string(),
             capabilities: vec!["knowledge".to_string(), "retrieval".to_string()],
@@ -587,6 +587,21 @@ fn escape(s: &str) -> String {
         }
     }
     out
+}
+
+// ---------------------------------------------------------------------------
+// 界面声明（`ui` 导出）
+// ---------------------------------------------------------------------------
+
+/// 知识库暂无独立页面：它的内容已经通过 `kb.search` 以"提示词注入 + 工具回显"
+/// 的方式进入对话，再单独给一页只是重复展示。
+///
+/// 之所以仍然实现这个出口：`full-plugin` world 声明了 `export ui`，
+/// 不实现就装不进去。返回空表是合法答案——宿主会跳过，不会多出一个空页。
+impl exports::windpencil::wpa::ui::Guest for Knowledge {
+    fn views() -> Vec<exports::windpencil::wpa::ui::View> {
+        Vec::new()
+    }
 }
 
 export!(Knowledge);

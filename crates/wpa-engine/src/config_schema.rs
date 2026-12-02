@@ -101,7 +101,7 @@ impl ConfigPage {
             ConfigPage::Capability => "基座固有行为：上下文、循环、记忆、网络、外观。全局只有一份。",
             ConfigPage::Security => "有安全后果的开关：沙箱、授权红线、插件运行时。",
             ConfigPage::Data => "落盘位置与诊断：数据目录、日志级别与留存。",
-            ConfigPage::Domain => "决定这套工具面干什么用：领域、组引用与工作范式。",
+            ConfigPage::Domain => "决定这套工具面干什么用：领域、组件引用与工作范式。",
         }
     }
 }
@@ -473,14 +473,6 @@ pub fn cards() -> Vec<Card> {
                     FieldKind::List,
                     ConfigSection::Components,
                 ),
-                f(
-                    "components.disabled_groups",
-                    "关闭的组件组",
-                    "一行一个组 id（如 file）。空 = 全部按组件清单的 default-enabled 走（缺省启用）。\
-                     关闭一个组会连带关闭依赖它的组，被依赖的组也会拒绝它单独启用。",
-                    FieldKind::List,
-                    ConfigSection::Components,
-                ),
             ],
         },
         Card {
@@ -688,7 +680,6 @@ impl AppConfig {
             "components.http_methods" => self.components.http_methods.join("\n"),
             "components.exec_programs" => self.components.exec_programs.join("\n"),
             "components.invoke_allow" => self.components.invoke_allow.join("\n"),
-            "components.disabled_groups" => self.components.disabled_groups.join("\n"),
             "logging.level" => self.logging.level.clone(),
             "logging.keep_days" => self.logging.keep_days.to_string(),
             "run.data_dir" => self.run.data_dir.clone().unwrap_or_default(),
@@ -805,7 +796,6 @@ impl AppConfig {
             }
             "components.exec_programs" => self.components.exec_programs = parse_list(v),
             "components.invoke_allow" => self.components.invoke_allow = parse_list(v),
-            "components.disabled_groups" => self.components.disabled_groups = parse_list(v),
             "logging.level" => self.logging.level = v.to_string(),
             "logging.keep_days" => self.logging.keep_days = uint(v)? as u32,
             "run.data_dir" => self.run.data_dir = opt_text(v),

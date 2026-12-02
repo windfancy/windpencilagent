@@ -1,4 +1,4 @@
-//! windpencilagent 基座入口（CLI）。
+//! windpencilagent 的**可脚本化**入口（同二进制，非交互时走这里）。
 //!
 //! ## 一条链路
 //!
@@ -8,12 +8,15 @@
 //!
 //! 旧链路（`agent-core` 的 `ChatSession` / dll 插件树）已于 R19 整体移除，
 //! 因此这里不再有 `chat` / `run` / `call` / `registry` / `new-plugin` 这些
-//! "驱动旧内核"的子命令。交互式对话在桌面端（`windpencilagent.exe`）；
-//! CLI 只保留**可脚本化**的动作：建配置、自检、看组件、跑一轮、打组件包。
+//! "驱动旧内核"的子命令。
 //!
-//! 边界：本 crate 不认识任何专业领域词汇；装配与会话构建在 `wpa-engine`。
+//! R22 起 `windpencilagent-cli` 已被本 crate 取代：
+//! **无子命令 = 交互式 TUI**（`tui.rs`），有子命令 = 脚本化动作。
+//! 两个 exe 只保留一个，是因为它们共用 99% 的装配代码，
+//! 而 GUI 端（`windpencilagent.exe`）必须携带 Slint，不能把终端用户也拖上那 29 MiB。
+//!
+//! 边界：本文件不认识任何专业领域词汇；装配与会话构建在 `wpa-engine`。
 
-use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -27,10 +30,10 @@ use wpa_engine::config::{self, AppConfig};
 
 #[derive(Parser)]
 #[command(
-    name = "windpencilagent",
+    name = "windpencilagent-tui",
     version,
     about = "windpencilagent —— 极简智能体基座（wasm 组件外挂能力）",
-    long_about = None
+    long_about = "不带子命令时进入交互式终端界面；带子命令时只做脚本化动作。"
 )]
 struct Cli {
     /// 配置文件路径（缺省 exe 同级的 config.toml，与 data/、components/ 同处；
@@ -50,22 +53,8 @@ struct Cli {
 // 为了消警告去 Box 反而让 `match` 分支到处解引用。
 #[allow(clippy::large_enum_variant)]
 enum Cmd {
-    /// 交互对话（默认）：在终端里跑一个多轮会话
-    Chat {
-        /// 会话 id（同一个 id 跨进程接着聊）
-        #[arg(long, default_value = "default")]
-        session: String,
-    },
     /// 列出当前可用的工具面（内置 4 个 + 组件提供的）
     Tools,
-    /// 直接调用一个工具（冒烟测试 / 调试组件用，不经过 LLM）
-    Call {
-        /// 工具名（`tools` 可见）
-        tool: String,
-        /// JSON 参数，省略为 `{}`
-        #[arg(default_value = "{}")]
-        args: String,
-    },
     /// 领域操作（列出 / 查看当前领域）
     Domain {
         #[command(subcommand)]
@@ -77,7 +66,9 @@ enum Cmd {
     Check,
     /// 组件自检：扫描 components/、装载、列出工具面与出站策略（不跑模型）
     Components,
-    /// 用内核跑一轮对话（组件 + 会话落盘）：不带消息时只恢复并显示历史
+    /// 界面自检：列出全部页的声明（宿主 9 页 + 组件页），验证声明协议（不跑模型）
+    UiViews,
+    /// 无头单轮（自动化入口）：不带消息时只恢复并显示历史
     Ask {
         /// 要发送给模型的文本；省略则只做恢复
         message: Option<String>,
@@ -92,12 +83,6 @@ enum Cmd {
         /// 组件 id（`命名空间.名称`）。缺省取文件名主干
         #[arg(long)]
         id: Option<String>,
-        /// 组 id。缺省取组件 id 的命名空间部分（`file.tools` → `file`）
-        #[arg(long)]
-        group: Option<String>,
-        /// 组显示名。缺省与组 id 相同
-        #[arg(long)]
-        group_name: Option<String>,
         /// 组件显示名。缺省与组件 id 相同
         #[arg(long)]
         name: Option<String>,
@@ -106,15 +91,6 @@ enum Cmd {
         /// base | standard | full
         #[arg(long, default_value = "base")]
         sandbox: String,
-        /// 组内成员缺省风险档：none|low|medium|high|critical
-        #[arg(long, default_value = "low")]
-        risk: String,
-        /// 组优先级（小者先）
-        #[arg(long, default_value_t = 100)]
-        priority: i32,
-        /// 依赖的其它组（逗号分隔）
-        #[arg(long)]
-        requires: Option<String>,
         /// 输出路径；缺省为同目录 `<stem>.packed.wasm`
         #[arg(long)]
         out: Option<PathBuf>,
@@ -178,14 +154,9 @@ fn print_tools(cfg: &AppConfig) -> anyhow::Result<()> {
 /// `pack` 的参数。用结构体收，避免 11 个位置参数排错（顺序错了不会报错，只会写错清单）。
 struct PackOpts {
     id: Option<String>,
-    group: Option<String>,
-    group_name: Option<String>,
     name: Option<String>,
     version: String,
     sandbox: String,
-    risk: String,
-    priority: i32,
-    requires: Option<String>,
     out: Option<PathBuf>,
 }
 
@@ -219,35 +190,13 @@ fn pack_component(wasm: &std::path::Path, opts: PackOpts) -> anyhow::Result<()> 
             anyhow::anyhow!("无法从文件名 `{stem}` 推断组件 id（需要 `命名空间.名称`），请用 --id 指定")
         })?;
     if !id.contains('.') {
-        anyhow::bail!("组件 id 要带命名空间（例：`file.tools`），收到 `{id}`");
+        anyhow::bail!("组件 id 要带命名空间（例：`core.todo`），收到 `{id}`");
     }
-    let group = opts
-        .group
-        .unwrap_or_else(|| id.split('.').next().unwrap_or("unassigned").to_string());
-    if group.trim().is_empty() {
-        anyhow::bail!("组 id 不能为空");
-    }
-
-    let requires: Vec<String> = opts
-        .requires
-        .map(|s| {
-            s.split(',')
-                .map(|x| x.trim().to_string())
-                .filter(|x| !x.is_empty())
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let risk = opts.risk.to_ascii_lowercase();
-    if !["none", "low", "medium", "high", "critical"].contains(&risk.as_str()) {
-        anyhow::bail!("--risk 只能是 none/low/medium/high/critical，收到 {risk}");
-    }
-
     let manifest = wpa_engine::ComponentManifest {
         id: id.clone(),
         name: opts.name.clone().unwrap_or_else(|| id.clone()),
         version: opts.version.clone(),
-        abi: "wpa@1.0.0".into(),
+        abi: wpa_engine::ABI_VERSION.into(),
         sandbox: opts.sandbox.clone(),
         description: String::new(),
         capabilities: Vec::new(),
@@ -255,16 +204,6 @@ fn pack_component(wasm: &std::path::Path, opts: PackOpts) -> anyhow::Result<()> 
         phases: Vec::new(),
         min_host_version: None,
         hook_priority: 100,
-        group: Some(wpa_engine::ComponentGroupSpec {
-            id: group.clone(),
-            name: opts.group_name.clone().unwrap_or_else(|| group.clone()),
-            priority: opts.priority,
-            description: String::new(),
-            default_risk: risk,
-            default_enabled: None,
-            requires,
-            tags: Vec::new(),
-        }),
     };
     // 先校验再写盘：写出去的清单必须是宿主一定接受的，否则用户要到装载时才发现。
     wasm_host_validate(&manifest)?;
@@ -280,22 +219,16 @@ fn pack_component(wasm: &std::path::Path, opts: PackOpts) -> anyhow::Result<()> 
 
     println!("已写入清单：{}", out.display());
     println!("  组件：{id}（{}，world={}）", manifest.name, manifest.sandbox);
-    println!(
-        "  组：{group}（{}，priority={}，risk={}）",
-        manifest.group.as_ref().map(|g| g.name.as_str()).unwrap_or(""),
-        opts.priority,
-        manifest.group.as_ref().map(|g| g.default_risk.as_str()).unwrap_or("")
-    );
     println!("  原始：{} 字节 → 打包后：{} 字节", bytes.len(), packed.len());
     println!();
-    println!("下一步：把产物放到 `components/`，再跑 `windpencilagent-cli components` 自检。");
+    println!("下一步：把产物放到 `components/`，再跑 `windpencilagent-tui components` 自检。");
     Ok(())
 }
 
-/// 从文件名推断组件 id：`file_tools` → `file.tools`。
+/// 从文件名推断组件 id：`core_todo` → `core.todo`。
 ///
 /// 只处理"一个下划线"的情况；多段或没有下划线都让用户显式给 `--id`
-/// ——猜错了会得到一个能装载但组名很奇怪的组件，比直接报错更难发现。
+/// ——猜错了会得到一个能装载但名字很奇怪的组件，比直接报错更难发现。
 fn infer_id_from_stem(stem: &str) -> Option<String> {
     let (ns, rest) = stem.split_once('_')?;
     if ns.is_empty() || rest.is_empty() {
@@ -364,11 +297,7 @@ fn open_session(
 }
 
 /// 跑一轮：发送 → 打印 → 落盘。
-async fn ask_once(
-    cfg: &AppConfig,
-    message: &str,
-    session: &str,
-) -> anyhow::Result<()> {
+async fn ask_once(cfg: &AppConfig, message: &str, session: &str) -> anyhow::Result<()> {
     let (mut agent, mut persist, cwd) = open_session(cfg, session)?;
     // 每回合重读 AGENTS.md：改完下一轮生效，不用重启进程。
     for w in wpa_engine::refresh_prompt_files(&mut agent, cwd.as_deref()) {
@@ -416,42 +345,6 @@ fn show_session(cfg: &AppConfig, session: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// 终端多轮：一行一条消息，空行退出，`/exit` 也可。
-async fn chat_loop(cfg: &AppConfig, session: &str) -> anyhow::Result<()> {
-    let (mut agent, mut persist, cwd) = open_session(cfg, session)?;
-    println!(
-        "会话 `{session}`（{} 条历史）。输入消息回车发送；空行或 /exit 退出。",
-        agent.history().len()
-    );
-    loop {
-        print!("\n> ");
-        std::io::stdout().flush().ok();
-        let mut line = String::new();
-        if std::io::stdin().read_line(&mut line)? == 0 {
-            break;
-        }
-        let text = line.trim();
-        if text.is_empty() || text == "/exit" {
-            break;
-        }
-        for w in wpa_engine::refresh_prompt_files(&mut agent, cwd.as_deref()) {
-            eprintln!("  ! {w}");
-        }
-        match agent.turn(text).await {
-            Ok(out) => {
-                println!("\n{}", out.text);
-                if let Some(p) = &mut persist {
-                    if let Err(e) = p.save(&agent) {
-                        eprintln!("  ! {e}");
-                    }
-                }
-            }
-            Err(e) => eprintln!("  ✗ {e}"),
-        }
-    }
-    Ok(())
-}
-
 // ---------------------------------------------------------------------------
 // 领域
 // ---------------------------------------------------------------------------
@@ -493,8 +386,8 @@ fn domain_show(cfg: &AppConfig, id: Option<&str>) -> anyhow::Result<()> {
     println!("目录：{}", dir.display());
     println!("类型：{}", if pack.manifest.kind.is_empty() { "general" } else { &pack.manifest.kind });
     println!("简介：{}", pack.manifest.summary);
-    println!("\n引用组（{} 个）：{}", pack.manifest.groups.len(), pack.manifest.groups.join("、"));
-    println!("工具面：禁止高风险的组外工具一律不可见；本领域 allow_high_risk = {}", pack.params.allow_high_risk);
+    println!("\n引用能力（{} 项）：{}", pack.manifest.components.len(), pack.manifest.components.join("、"));
+    println!("工具面：只把这些来源写进 prompt；高风险工具 allow_high_risk = {}", pack.params.allow_high_risk);
     println!("轮数上限：{}", if pack.params.max_tool_rounds == 0 { "沿用全局".to_string() } else { pack.params.max_tool_rounds.to_string() });
     println!(
         "\n描述段：角色 {} 字｜工作范式 {} 字｜业务红线 {} 字｜知识条目 {} 条｜知识库 {} 座",
@@ -511,81 +404,6 @@ fn domain_show(cfg: &AppConfig, id: Option<&str>) -> anyhow::Result<()> {
 }
 
 // ---------------------------------------------------------------------------
-// main
-// ---------------------------------------------------------------------------
-
-fn init_tracing() {
-    use tracing_subscriber::EnvFilter;
-    let env = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("warn,windpencilagent=info"));
-    let _ = tracing_subscriber::fmt().with_env_filter(env).try_init();
-}
-
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    init_tracing();
-    let cli = Cli::parse();
-    // 缺省落在 exe 同级：与 data/、components/、logs/ 同一处，
-    // 「整体搬移目录即可迁移」对 CLI 同样成立，且不受启动时 CWD 影响。
-    let config_path = cli
-        .config
-        .clone()
-        .unwrap_or_else(|| config::app_root().join("config.toml"));
-
-    match cli.cmd {
-        Some(Cmd::Init) => return init_config(&config_path),
-        Some(Cmd::Check) => return check_config(&config_path),
-        _ => {}
-    }
-
-    let cfg = AppConfig::load(&config_path).map_err(|e| anyhow::anyhow!("{e}"))?;
-
-    match cli.cmd {
-        Some(Cmd::Init) | Some(Cmd::Check) => unreachable!("已前置处理"),
-        Some(Cmd::Tools) => print_tools(&cfg),
-        Some(Cmd::Components) => show_components(&cfg),
-        Some(Cmd::Ask { message, session }) => match message.as_deref() {
-            Some(m) => ask_once(&cfg, m, &session).await,
-            None => show_session(&cfg, &session),
-        },
-        Some(Cmd::Chat { session }) => chat_loop(&cfg, &session).await,
-        Some(Cmd::Call { tool, args }) => call_tool(&cfg, &tool, &args).await,
-        Some(Cmd::Domain { cmd }) => match cmd {
-            DomainCmd::List => domain_list(&cfg),
-            DomainCmd::Show { id } => domain_show(&cfg, id.as_deref()),
-        },
-        Some(Cmd::Pack {
-            wasm,
-            id,
-            group,
-            group_name,
-            name,
-            version,
-            sandbox,
-            risk,
-            priority,
-            requires,
-            out,
-        }) => pack_component(
-            &wasm,
-            PackOpts {
-                id,
-                group,
-                group_name,
-                name,
-                version,
-                sandbox,
-                risk,
-                priority,
-                requires,
-                out,
-            },
-        ),
-        None => chat_loop(&cfg, "default").await,
-    }
-}
-
-// ---------------------------------------------------------------------------
 // 子命令实现
 // ---------------------------------------------------------------------------
 
@@ -593,7 +411,7 @@ fn init_config(config_path: &std::path::Path) -> anyhow::Result<()> {
     // 写到 --config 指定的位置；已存在则不动（避免覆盖用户改过的档案）
     if config_path.exists() {
         println!("配置已存在，未覆盖：{}", config_path.display());
-        println!("（需要示例模板：删除该文件后重跑 `windpencilagent-cli init`）");
+        println!("（需要示例模板：删除该文件后重跑 `windpencilagent-tui init`）");
         return Ok(());
     }
     if let Some(dir) = config_path.parent() {
@@ -624,9 +442,10 @@ fn init_config(config_path: &std::path::Path) -> anyhow::Result<()> {
         Err(e) => println!("默认领域模板写出失败：{e}"),
     }
     println!("\n下一步：");
-    println!("  windpencilagent-cli check         # 配置自检");
-    println!("  windpencilagent-cli components    # 组件装载自检");
-    println!("  windpencilagent.exe               # 桌面端（对话在这里）");
+    println!("  windpencilagent-tui check         # 配置自检");
+    println!("  windpencilagent-tui components    # 组件装载自检");
+    println!("  windpencilagent-tui               # 终端界面（不带子命令）");
+    println!("  windpencilagent.exe               # 桌面端");
     Ok(())
 }
 
@@ -642,6 +461,93 @@ fn check_config(config_path: &std::path::Path) -> anyhow::Result<()> {
         println!("  ✗ {e}");
     }
     std::process::exit(2);
+}
+
+/// 界面自检：把全部页的声明 dump 出来。
+///
+/// 这条命令存在的意义不是"给用户看"，而是**让声明协议可验证**：
+/// 组件是否真的导出了页、页 id 有没有撞、动作名有没有登记，都能在一屏里看出来。
+/// 没有它，"UI 放在组件层"只能靠读代码相信。
+fn show_ui_views(cfg: &AppConfig) -> anyhow::Result<()> {
+    let cwd = std::env::current_dir().ok();
+    let registry = Arc::new(wpa_core::ToolRegistry::new());
+    let loaded = match wpa_engine::load_components(cfg, registry, cwd.as_deref(), true) {
+        Ok(Some(c)) => c,
+        Ok(None) => {
+            println!("组件未启用或目录为空，只列宿主页。");
+            return dump_pages(cfg, &wpa_engine::Snapshot::default(), &[]);
+        }
+        Err(e) => {
+            println!("组件装配失败（只列宿主页）：{e}");
+            return dump_pages(cfg, &wpa_engine::Snapshot::default(), &[]);
+        }
+    };
+    let views = loaded.host.all_views();
+    let snap = wpa_engine::Snapshot {
+        data_root: cfg.data_root().display().to_string(),
+        tool_count: loaded.tool_count(),
+        components: loaded
+            .loaded
+            .iter()
+            .map(|l| wpa_engine::ComponentRow {
+                id: l.id.clone(),
+                name: l.name.clone(),
+                version: l.version.clone(),
+                world: String::new(),
+                tools: l.tools.len(),
+                views: views.iter().filter(|v| v.component == l.id).count(),
+            })
+            .collect(),
+        ..Default::default()
+    };
+    dump_pages(cfg, &snap, &views)
+}
+
+fn dump_pages(
+    cfg: &AppConfig,
+    snap: &wpa_engine::Snapshot,
+    views: &[wasm_host::ComponentView],
+) -> anyhow::Result<()> {
+    let (pages, rejects) = wpa_engine::pages::build(snap, cfg, views);
+    let host = pages.iter().filter(|p| p.owner == wpa_ui_model::PageOwner::Host).count();
+    println!(
+        "共 {} 页：宿主 {} + 组件 {}",
+        pages.len(),
+        host,
+        pages.len() - host
+    );
+    println!();
+    for p in &pages {
+        let owner = match p.owner {
+            wpa_ui_model::PageOwner::Host => "宿主".to_string(),
+            wpa_ui_model::PageOwner::Component => format!("组件 {}", p.source),
+        };
+        let blocks: Vec<String> = p
+            .blocks
+            .iter()
+            .map(|b| format!("{}({})", b.kind(), b.len()))
+            .collect();
+        println!(
+            "{:>4}  {:<22} {:<8} {}",
+            p.order, p.id, p.title, owner
+        );
+        if !p.desc.is_empty() {
+            println!("        {}", p.desc);
+        }
+        if blocks.is_empty() {
+            println!("        （无内容块，空状态：{}）", p.empty);
+        } else {
+            println!("        块：{}", blocks.join(" "));
+        }
+    }
+    if !rejects.is_empty() {
+        println!();
+        println!("被拒绝的声明（{}）：", rejects.len());
+        for r in rejects {
+            println!("  ! {r}");
+        }
+    }
+    Ok(())
 }
 
 fn show_components(cfg: &AppConfig) -> anyhow::Result<()> {
@@ -669,45 +575,14 @@ fn show_components(cfg: &AppConfig) -> anyhow::Result<()> {
                     println!("  - {}：{}", l.id, l.tools.join(", "));
                 }
             }
-            // 组视图：等价于旧 dll 插件树的"组卡片"。
-            if !c.groups.is_empty() {
-                println!();
-                println!("组件组（{}）：", c.groups.len());
-                for g in c.groups.views() {
-                    println!(
-                        "  [{}] {}（priority={}，{}个组件/{}个工具）{}",
-                        if g.enabled { "启用" } else { "关闭" },
-                        g.name,
-                        g.priority,
-                        g.members.len(),
-                        g.tool_count(),
-                        if g.requires.is_empty() {
-                            String::new()
-                        } else {
-                            format!(" requires={}", g.requires.join(","))
-                        }
-                    );
-                    for m in &g.members {
-                        println!("      · {} {}（{}）", m.id, m.version, m.risk);
-                    }
-                }
-            }
             // 提示词注入：组件能改 system prompt 里"模型看到什么"，
             // 自检时必须能看见，否则"技能目录没生效"只能靠猜。
             let sections = c.host.prompt_sections();
             if sections.is_empty() {
-                // 空有两种完全不同的原因，混成一句会让人以为"组件不支持注入"：
-                // 1) 组件确实没导出分段；2) 组件读了数据目录但被拒（fs_roots 为空），
-                //    于是按"读不到就别宣称有"的纪律返回空。
-                if cfg.components.fs_roots.is_empty() {
-                    println!(
-                        "\n提示词注入：无（`[components].fs_roots` 为空，组件读不到数据，\
-                         按设计不宣称有知识库/技能；配好授权根后重开生效）"
-                    );
-                    println!("  数据目录：{}", cfg.data_root().display());
-                } else {
-                    println!("\n提示词注入：无（组件没有提供分段）");
-                }
+                // 注入为空通常是目录里还没有内容（组件按"读不到就别宣称有"的纪律返回空），
+                // 不再归因到 fs_roots——基座已无条件授权三个组件数据区。
+                println!("\n提示词注入：无（组件没有提供分段；知识库/技能目录里还没有内容）");
+                println!("  数据目录：{}", cfg.data_root().display());
             } else {
                 println!("\n提示词注入（{} 段，order 升序）：", sections.len());
                 for s in &sections {
@@ -744,43 +619,69 @@ fn show_components(cfg: &AppConfig) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// 直接调一个工具：冒烟测试用，不经过模型。
+// ---------------------------------------------------------------------------
+// 入口
+// ---------------------------------------------------------------------------
+
+fn init_tracing() {
+    use tracing_subscriber::EnvFilter;
+    let env = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("warn,windpencilagent=info"));
+    let _ = tracing_subscriber::fmt().with_env_filter(env).try_init();
+}
+
+/// 同二进制入口（由 `main.rs` 调用）。
 ///
-/// 只走组件回调面（内置 4 个文件/命令工具需要工作区上下文，留给桌面端）。
-async fn call_tool(cfg: &AppConfig, tool: &str, args: &str) -> anyhow::Result<()> {
-    let cwd = std::env::current_dir().ok();
-    let registry = Arc::new(wpa_core::ToolRegistry::new());
-    let Some(c) = wpa_engine::load_components(cfg, registry, cwd.as_deref(), false)
-        .map_err(anyhow::Error::msg)?
-    else {
-        anyhow::bail!("没有装载到任何组件");
-    };
-    let names: Vec<String> = c.loaded.iter().flat_map(|l| l.tools.clone()).collect();
-    if !names.iter().any(|n| n == tool) {
-        anyhow::bail!(
-            "没有工具 `{tool}`。可用：{}",
-            if names.is_empty() { "（空）".to_string() } else { names.join(", ") }
-        );
+/// **TUI 分支不走 async 运行时**：终端要在自己的线程里同步收发按键，
+/// 而「先起多线程 runtime 再 block_on 进 TUI」会让 TUI 里的 `block_on`
+/// 变成"运行时套运行时"（直接 panic）。所以这里按子命令分叉：
+/// 有子命令才建 runtime，没子命令直接同步进终端。
+pub fn main() -> anyhow::Result<()> {
+    init_tracing();
+    let cli = Cli::parse();
+    // 缺省落在 exe 同级：与 data/、components/、logs/ 同一处，
+    // 「整体搬移目录即可迁移」对 CLI 同样成立，且不受启动时 CWD 影响。
+    let config_path = cli
+        .config
+        .clone()
+        .unwrap_or_else(|| config::app_root().join("config.toml"));
+
+    match cli.cmd {
+        Some(Cmd::Init) => init_config(&config_path),
+        Some(Cmd::Check) => check_config(&config_path),
+        None => {
+            // 交互式：装配与渲染都在同步栈上，运行时只属于"后台回合线程"。
+            let cfg = AppConfig::load(&config_path).map_err(|e| anyhow::anyhow!("{e}"))?;
+            crate::tui::run(cfg, config_path)
+        }
+        Some(cmd) => {
+            let cfg = AppConfig::load(&config_path).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?;
+            rt.block_on(run_cmd(cmd, cfg))
+        }
     }
-    // 组件 id 从前缀反推：工具名形如 `kb.search` / `todo.write`，
-    // 但同一个组件可以有多个工具，所以按装载结果逐个试。
-    let owner = c
-        .loaded
-        .iter()
-        .find(|l| l.tools.iter().any(|n| n == tool))
-        .map(|l| l.id.clone())
-        .ok_or_else(|| anyhow::anyhow!("找不到工具 `{tool}` 所属的组件"))?;
-    let reply = c
-        .host
-        .call(
-            &owner,
-            wasm_host::ComponentRequest {
-                tool: tool.to_string(),
-                args: args.to_string(),
-            },
-        )
-        .map_err(|e| anyhow::anyhow!("调用失败：{e}"))?;
-    println!("{reply:?}");
-    drop(c);
-    Ok(())
+}
+
+/// 脚本化子命令（需要 async 的那部分）。
+async fn run_cmd(cmd: Cmd, cfg: AppConfig) -> anyhow::Result<()> {
+    match cmd {
+        Cmd::Init | Cmd::Check => unreachable!("已在 `main` 前置处理"),
+        Cmd::Tools => print_tools(&cfg),
+        Cmd::Components => show_components(&cfg),
+        Cmd::UiViews => show_ui_views(&cfg),
+        Cmd::Ask { message, session } => match message.as_deref() {
+            Some(m) => ask_once(&cfg, m, &session).await,
+            None => show_session(&cfg, &session),
+        },
+        Cmd::Domain { cmd } => match cmd {
+            DomainCmd::List => domain_list(&cfg),
+            DomainCmd::Show { id } => domain_show(&cfg, id.as_deref()),
+        },
+        Cmd::Pack { wasm, id, name, version, sandbox, out } => pack_component(
+            &wasm,
+            PackOpts { id, name, version, sandbox, out },
+        ),
+    }
 }

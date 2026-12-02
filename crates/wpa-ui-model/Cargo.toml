@@ -1,0 +1,8 @@
+[package]
+name = "wpa-ui-model"
+version.workspace = true
+edition.workspace = true
+description = "界面数据契约：13 页的声明结构与渲染无关的数据块"
+
+[dependencies]
+serde = { workspace = true, features = ["derive"] }

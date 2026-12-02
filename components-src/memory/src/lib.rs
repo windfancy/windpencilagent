@@ -238,7 +238,7 @@ impl Guest for Memory {
             id: "core.memory".to_string(),
             name: "记忆".to_string(),
             version: "0.1.0".to_string(),
-            abi: "wpa@1.0.0".to_string(),
+            abi: "wpa@1.1.0".to_string(),
             sandbox: "full".to_string(),
             description: "长期记忆与当日记录（<data>/memory/*.md），前若干条注入提示词".to_string(),
             capabilities: vec!["memory".to_string()],
@@ -314,6 +314,80 @@ impl exports::windpencil::wpa::hooks::Guest for Memory {
     ) -> exports::windpencil::wpa::hooks::Verdict {
         exports::windpencil::wpa::hooks::Verdict::Pass
     }
+}
+
+// ---------------------------------------------------------------------------
+// 界面声明（`ui` 导出）
+// ---------------------------------------------------------------------------
+
+/// 记忆页：长期记忆 + 当日记录的条目。
+///
+/// 数据是本组件写在 `<data>/memory/*.md` 的文件，宿主读不到（也不该读）：
+/// 记忆的存储格式归组件所有，界面跟着格式走才能"改格式不改宿主"。
+impl exports::windpencil::wpa::ui::Guest for Memory {
+    fn views() -> Vec<exports::windpencil::wpa::ui::View> {
+        use exports::windpencil::wpa::ui::{Block, Row, Stat, View};
+
+        let curated = curated_path().map(|p| read_file(&p)).unwrap_or_default();
+        let daily = daily_path(&today()).map(|p| read_file(&p)).unwrap_or_default();
+        let curated_items= entries(&curated);
+        let daily_items = entries(&daily);
+
+        let mut rows: Vec<Row> = Vec::new();
+        for t in &curated_items {
+            rows.push(Row {
+                key: String::new(),
+                cells: vec![t.clone()],
+                tone: "ok".to_string(),
+                actions: Vec::new(),
+            });
+        }
+        for t in &daily_items {
+            rows.push(Row {
+                key: String::new(),
+                cells: vec![t.clone()],
+                tone: "muted".to_string(),
+                actions: Vec::new(),
+            });
+        }
+
+        vec![View {
+            id: "core.memory.board".to_string(),
+            title: "记忆".to_string(),
+            desc: "长期记忆与当日记录：模型跨会话能记住的东西。".to_string(),
+            icon: "memory".to_string(),
+            order: 70,
+            blocks: vec![
+                Block::Stats(vec![
+                    Stat {
+                        label: "长期".to_string(),
+                        value: curated_items.len().to_string(),
+                        hint: "curated.md".to_string(),
+                    },
+                    Stat {
+                        label: "当日".to_string(),
+                        value: daily_items.len().to_string(),
+                        hint: today(),
+                    },
+                    Stat {
+                        label: "注入上限".to_string(),
+                        value: format!("{MAX_INJECT_LINES} 条"),
+                        hint: format!("≤{MAX_INJECT_CHARS} 字"),
+                    },
+                ]),
+                Block::Entries(rows),
+            ],
+        }]
+    }
+}
+
+/// 抽 markdown 里的 `- ` 条目（去掉前缀与首尾空白）。
+fn entries(text: &str) -> Vec<String> {
+    text.lines()
+        .filter_map(|l| l.trim().strip_prefix("- "))
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .collect()
 }
 
 export!(Memory);

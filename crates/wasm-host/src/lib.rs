@@ -32,15 +32,16 @@ pub use breaker::{Breaker, BreakerConfig, BreakerState};
 pub use hook::{Decision, EventKind, PluginEvent, Verdict};
 pub use host::{
     AuditEvent, AuditKind, AuditSink, CallScope, ComponentHost, ComponentPromptSection,
-    ComponentReply, ComponentRequest, DetailBody, FileRef, Health, HostConfig, NullAudit, ToolSpec,
+    ComponentReply, ComponentRequest, ComponentView, DetailBody, FileRef, Health, HostConfig,
+    NullAudit, ToolSpec, ViewBlock, ViewColumn, ViewField, ViewRow, ViewStat,
 };
 pub use services::{
     ComponentServices, Composite, ExecRequest, ExecResult, FsPolicy, HttpRequest, HttpResponse,
     InvokeCtx, NoServices, ServiceError,
 };
 pub use manifest::{
-    attach_manifest, read_manifest, scan_dir, sha256_hex, validate, GroupSpec, ManifestError,
-    PluginManifest, ScanItem, World,
+    attach_manifest, read_manifest, scan_dir, sha256_hex, validate, ManifestError,
+    PluginManifest, ScanItem, World, ABI_VERSION,
 };
 pub use policy::{Capability, CapabilitySet};
 

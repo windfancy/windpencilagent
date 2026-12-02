@@ -306,10 +306,10 @@ fn load(args: &str) -> Result<ToolReply, ToolError> {
 impl Guest for Skill {
     fn describe() -> PluginManifest {
         PluginManifest {
-            id: "skill.tools".to_string(),
+            id: "core.skill".to_string(),
             name: "技能库".to_string(),
             version: "0.1.0".to_string(),
-            abi: "wpa@1.0.0".to_string(),
+            abi: "wpa@1.1.0".to_string(),
             sandbox: "full".to_string(),
             description: "技能目录注入与按需加载（<data>/skills/*/SKILL.md）".to_string(),
             capabilities: vec!["skill".to_string()],
@@ -455,6 +455,70 @@ fn escape(s: &str) -> String {
         }
     }
     out
+}
+
+// ---------------------------------------------------------------------------
+// 界面声明（`ui` 导出）
+// ---------------------------------------------------------------------------
+
+/// 技能页：名字 + 触发场景 + 正文规模。
+///
+/// 与 `skill.list` 工具的区别：工具返回给**模型**（要精简、要能直接塞进上下文），
+/// 这里返回给**人**（要能一眼看出"哪个技能被触发了、正文多长"）。
+impl exports::windpencil::wpa::ui::Guest for Skill {
+    fn views() -> Vec<exports::windpencil::wpa::ui::View> {
+        use exports::windpencil::wpa::ui::{Block, Column, Row, Stat, View};
+
+        let entries = load_skills().unwrap_or_default();
+        let rows: Vec<Row> = entries
+            .iter()
+            .map(|e| {
+                // 正文超长意味着"这个技能会吃掉大量上下文"，是用户该看见的信号。
+                let heavy = e.body.chars().count() > MAX_BODY_CHARS / 4;
+                Row {
+                    key: e.name.clone(),
+                    cells: vec![
+                        e.name.clone(),
+                        e.trigger.clone(),
+                        format!("{} 字", e.body.chars().count()),
+                    ],
+                    tone: if heavy { "warn".to_string() } else { "ok".to_string() },
+                    // 启用/停用 = 给目录改名加 `.disabled`；动作名由宿主登记。
+                    actions: vec!["skill.toggle".to_string()],
+                }
+            })
+            .collect();
+
+        vec![View {
+            id: "core.skill.list".to_string(),
+            title: "技能".to_string(),
+            desc: "装好的技能：名字、触发场景、正文规模。".to_string(),
+            icon: "skill".to_string(),
+            order: 60,
+            blocks: vec![
+                Block::Stats(vec![
+                    Stat {
+                        label: "技能".to_string(),
+                        value: entries.len().to_string(),
+                        hint: String::new(),
+                    },
+                    Stat {
+                        label: "注入上限".to_string(),
+                        value: format!("{MAX_IN_PROMPT} 条"),
+                        hint: "超出部分按触发场景取舍".to_string(),
+                    },
+                ]),
+                Block::Table((
+                    vec![
+                        Column { key: "name".to_string(), label: "技能".to_string(), weight: 2 },
+                        Column { key: "trigger".to_string(), label: "触发场景".to_string(), weight: 6 },
+                        Column { key: "size".to_string(), label: "正文".to_string(), weight: 1 },
+                    ],
+                    rows,
+                )),
+            ],
+        }]
+    }
 }
 
 export!(Skill);

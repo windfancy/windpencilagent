@@ -1,15 +1,8 @@
 //! 最小工具契约：内核内置工具与 WASM 组件工具的共同形状。
 //!
-//! ## 为什么不直接复用 [`ApiTool`](crate::ApiTool)
-//!
-//! `ApiTool` 面向"独立 workspace 的专业智能树"：每次调用都必须携带
-//! [`GroupRuntime`](crate::GroupRuntime)（HTTP / 存储 / 事件句柄）。
-//! 内置的 `read` / `write` / `edit` / `bash` 只关心工作区范围与授权清单，
-//! 不该被迫构造一个 runtime 才能执行——那会让核心反向依赖装配层。
-//!
-//! 两者语义保持一致（name / schema / risk / call），装配期由 `wpa-core`
-//! 做**单向**适配（`ApiTool -> Tool`、`wasm-host ToolSpec -> Tool`），
-//! 契约层不需要认识任何一方。
+//! 一个工具只有四件事要回答：叫什么、什么时候用、参数长什么样、执行结果是什么。
+//! 内置的 `read` / `write` / `edit` / `bash` 与组件导出的 `kb.search` 实现同一个
+//! trait——**执行来源不同，形状必须相同**，否则注册表、提示词、审批链都要分叉。
 //!
 //! ## fail-closed 约定
 //!
@@ -21,7 +14,7 @@ use std::path::PathBuf;
 use async_trait::async_trait;
 use serde_json::Value;
 
-use crate::manifest::RiskTier;
+use crate::risk::RiskTier;
 
 /// 一个可被 Agent 调用的工具。
 #[async_trait]

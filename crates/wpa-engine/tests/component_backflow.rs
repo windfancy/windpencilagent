@@ -18,7 +18,7 @@ use wpa_core::ToolRegistry;
 use wpa_engine::{InvokePolicy, RegistryServices};
 
 const MANIFEST: &str = r#"{"id":"full.probe","name":"全能力探针","version":"0.1.0",
-    "abi":"wpa@1.0.0","sandbox":"full","description":"验收 full world","capabilities":[],
+    "abi":"wpa@1.2.0","sandbox":"full","description":"验收 full world","capabilities":[],
     "depends-on":[],"phases":[],"hook-priority":20}"#;
 
 /// 组件会回调 `echo.echo`，这个替身把它真的执行一遍并回报上下文。

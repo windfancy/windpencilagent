@@ -45,7 +45,7 @@ fn inject_manifest(mut wasm: Vec<u8>, json: &str) -> Vec<u8> {
 
 fn manifest(sandbox: &str) -> String {
     format!(
-        r#"{{"id":"guard.destructive","name":"拦截","version":"0.1.0","abi":"wpa@1.0.0",
+        r#"{{"id":"guard.destructive","name":"拦截","version":"0.1.0","abi":"wpa@1.1.0",
             "sandbox":"{sandbox}","description":"纯钩子组件","capabilities":[],
             "depends-on":[],"phases":[],"hook-priority":10}}"#
     )
@@ -189,13 +189,11 @@ fn standard_component_claiming_full_gets_narrowed_not_promoted() {
     std::fs::write(&path, inject_manifest(wasm, &manifest("full"))).unwrap();
 
     let host = ComponentHost::new(HostConfig::default(), Arc::new(NullAudit)).unwrap();
-    let id = host.load(&path).expect("full 上限允许组件少 import，不该拒绝装载");
-
-    let caps = host.capabilities(&id).expect("已装载就该有能力面");
-    // guard.wasm 只 import session：能力面只能是它。
-    assert_eq!(caps.to_string(), "session", "能力面必须按实际 import 收窄");
-    assert!(!caps.contains(wasm_host::Capability::Fs));
-    assert!(!caps.contains(wasm_host::Capability::Http));
+    // 1.1 起 full 必须有 ui 导出，而 guard.wasm 按 standard 编译：
+    // 清单把 world 写宽了就必须拒绝，并指出缺的是 ui（而不是让 wasmtime 报偏移）。
+    let err = host.load(&path).expect_err("清单声明 full 但二进制是 standard，必须拒绝");
+    let msg = format!("{err}");
+    assert!(msg.contains("ui"), "错误应指明缺 ui 导出：{msg}");
 }
 
 #[test]
@@ -217,7 +215,7 @@ fn base_component_never_receives_hook_events() {
         &path,
         inject_manifest(
             wasm,
-            r#"{"id":"hello.echo","name":"回声","version":"0.1.0","abi":"wpa@1.0.0",
+            r#"{"id":"hello.echo","name":"回声","version":"0.1.0","abi":"wpa@1.1.0",
                 "sandbox":"base","capabilities":["text_echo"],"hook-priority":1}"#,
         ),
     )

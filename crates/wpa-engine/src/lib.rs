@@ -8,7 +8,7 @@
 //! 旧链路（`agent-core` / `plugin-host` / 树 / dll 插件）已整体移除。现在只有一条路：
 //!
 //! ```text
-//! wpa-desktop / wpa-cli
+//! wpa-desktop / wpa-tui
 //!        ↓
 //!   wpa-engine（本 crate：配置 + 装配 + 落盘 + 快照）
 //!        ↓
@@ -20,7 +20,6 @@
 
 pub mod approval_ui;
 pub mod component_tool;
-pub mod components;
 pub mod config;
 pub mod config_schema;
 pub mod core_services;
@@ -28,6 +27,7 @@ pub mod domain;
 pub mod hooks_bridge;
 pub mod llm;
 pub mod minimal;
+pub mod pages;
 pub mod prompt_files;
 pub mod session_persist;
 pub mod snapshot;
@@ -35,20 +35,19 @@ pub mod wasm_services;
 
 pub use approval_ui::{ApprovalBridge, ApprovalChoice, ApprovalMode, PendingApproval};
 pub use component_tool::{install_component_tools, ComponentTool};
-pub use components::{GroupIndex, GroupMember, GroupView, UNASSIGNED_GROUP};
 pub use config::{AppConfig, ChangeSet, ConfigSection};
 pub use config_schema::{cards, field, fields, Card, ConfigPage, Field, FieldKind};
 pub use core_services::{InvokePolicy, RegistryServices};
 pub use hooks_bridge::{hooks_of, ComponentHooks};
 pub use minimal::{
-    attach, install_components, load_components, minimal_agent, Components, InstallReport,
-    LoadedComponent, MinimalOpts,
+    attach, install_components, load_components, minimal_agent, minimal_agent_report, Components,
+    InstallReport, LoadedComponent, MinimalOpts,
 };
 pub use prompt_files::{agents_md_sections, refresh_prompt_files};
 pub use session_persist::{sessions_dir, SessionMeta, SessionPersist};
 pub use snapshot::{
-    list_workspace_files, CapGroupRow, DomainCardRow, FileRow, MemoryRow, ModelRow, SessionRow,
-    SkillRow, Snapshot, SpaceRow, TodoRow, ToolRow,
+    list_workspace_files, CapGroupRow, ComponentRow, DomainCardRow, FileRow, MemoryRow, ModelRow,
+    SessionRow, SkillRow, Snapshot, SpaceRow, TodoRow, ToolRow,
 };
 
 /// 打包链路（CLI / 桌面端共用）：给裸组件烧清单、读清单。
@@ -56,8 +55,8 @@ pub use snapshot::{
 /// 之所以在这里 re-export 而不是让前端直接依赖 `wasm-host`：清单格式与校验
 /// 规则是引擎的契约，前端只该看到"打包"这个动作，不该自己去拼 custom section。
 pub use wasm_host::{
-    attach_manifest, read_manifest, GroupSpec as ComponentGroupSpec,
-    ManifestError as ComponentManifestError, PluginManifest as ComponentManifest,
+    attach_manifest, read_manifest,
+    ManifestError as ComponentManifestError, PluginManifest as ComponentManifest, ABI_VERSION,
 };
 
 /// 清单校验（打包链路用）。返回组件所属的沙箱层字符串，非法即拒绝。

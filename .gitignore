@@ -1,0 +1,21 @@
+# 构建产物（任意层级的 target/，含测试夹具里的独立 crate）
+target/
+
+# 交付包（由 release 构建重现，不入库）
+/dist/
+
+# 本地临时目录（TMP/TEMP 指向它，避开沙箱对系统 TEMP 的限制）
+/.tmp_test/
+
+# 动态库（旧 dll 插件时代的残留；当前架构能力一律 wasm）
+*.dll
+
+# 本地示例产物
+/examples/*.json
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db

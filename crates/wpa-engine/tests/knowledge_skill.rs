@@ -52,10 +52,10 @@ fn app_with(tag: &str, with_roots: bool, with_data: bool) -> AppConfig {
     let root = scratch(tag);
     let comps = root.join("components");
     std::fs::create_dir_all(&comps).unwrap();
-    for name in ["knowledge.tools.wasm", "skill.tools.wasm"] {
+    for name in ["core.knowledge.wasm", "core.skill.wasm"] {
         let from = repo_components().join(name);
         std::fs::copy(&from, comps.join(name))
-            .unwrap_or_else(|e| panic!("拷贝 {} 失败：{e}（先跑 wpa-cli pack 生成产物）", from.display()));
+            .unwrap_or_else(|e| panic!("拷贝 {} 失败：{e}（先跑 windpencilagent-tui pack 生成产物）", from.display()));
     }
 
     let data = root.join("data");
@@ -129,21 +129,21 @@ fn knowledge_search_hits_markdown_and_learn_entries() {
     let host = host_of(&app("search", true));
 
     // 正文关键词
-    let s = call(&host, "knowledge.tools", "kb.search", r#"{"query":"smb"}"#).unwrap();
+    let s = call(&host, "core.knowledge", "kb.search", r#"{"query":"smb"}"#).unwrap();
     assert!(s.contains("SMB 空会话枚举"), "{s}");
 
     // 条目名精确命中
-    let s = call(&host, "knowledge.tools", "kb.search", r#"{"query":"log4shell"}"#).unwrap();
+    let s = call(&host, "core.knowledge", "kb.search", r#"{"query":"log4shell"}"#).unwrap();
     assert!(s.contains("Log4Shell") && s.contains("CVE-2021-44228"), "{s}");
 
     // learn.jsonl 的条目与手写条目同场检索
-    let s = call(&host, "knowledge.tools", "kb.search", r#"{"query":"exp-00001"}"#).unwrap();
+    let s = call(&host, "core.knowledge", "kb.search", r#"{"query":"exp-00001"}"#).unwrap();
     assert!(s.contains("445 端口经验"), "{s}");
 
     // 查不到时要说"没查到"，而不是给一条无关条目凑数
     let s = call(
         &host,
-        "knowledge.tools",
+        "core.knowledge",
         "kb.search",
         r#"{"query":"完全不存在的关键词xyz"}"#,
     )
@@ -154,7 +154,7 @@ fn knowledge_search_hits_markdown_and_learn_entries() {
 #[test]
 fn knowledge_list_reports_bases_and_counts() {
     let host = host_of(&app("list", true));
-    let s = call(&host, "knowledge.tools", "kb.list", "{}").unwrap();
+    let s = call(&host, "core.knowledge", "kb.list", "{}").unwrap();
     // 2 条手写 + 1 条学习沉淀
     assert!(s.contains("demo（3 条）"), "{s}");
 }
@@ -163,20 +163,20 @@ fn knowledge_list_reports_bases_and_counts() {
 fn skill_load_returns_body_without_front_matter() {
     let host = host_of(&app("skill", true));
 
-    let s = call(&host, "skill.tools", "skill.load", r#"{"name":"pdf"}"#).unwrap();
+    let s = call(&host, "core.skill", "skill.load", r#"{"name":"pdf"}"#).unwrap();
     assert!(s.contains("pdftotext"), "正文应回传：{s}");
     assert!(!s.contains("trigger:"), "front-matter 不该漏进正文：{s}");
     assert!(!s.contains("name: pdf"), "front-matter 不该漏进正文：{s}");
 
     // 单文件式 + 无 front-matter：名字与触发场景都要能推出来
-    let s = call(&host, "skill.tools", "skill.load", r#"{"name":"quick"}"#).unwrap();
+    let s = call(&host, "core.skill", "skill.load", r#"{"name":"quick"}"#).unwrap();
     assert!(s.contains("三行复盘"), "{s}");
     assert!(s.contains("快速复盘"), "触发场景取正文首行：{s}");
 
     // 名字写错要列出可选项，否则模型只能反复猜
     let err = host
         .call(
-            "skill.tools",
+            "core.skill",
             ComponentRequest {
                 tool: "skill.load".into(),
                 args: r#"{"name":"不存在"}"#.into(),
@@ -224,7 +224,7 @@ fn empty_knowledge_dir_is_not_reported_as_knowledge() {
     let host = host_of(&app_with("empty", false, false));
     let reply = host
         .call(
-            "knowledge.tools",
+            "core.knowledge",
             ComponentRequest {
                 tool: "kb.search".into(),
                 args: r#"{"query":"smb"}"#.into(),
@@ -246,13 +246,13 @@ fn empty_knowledge_dir_is_not_reported_as_knowledge() {
 }
 
 #[test]
-fn groups_are_registered_for_both_components() {
+fn both_components_are_loaded() {
     let cfg = app("groups", true);
     let registry = Arc::new(wpa_core::ToolRegistry::new());
     let c = load_components(&cfg, registry, None, false).unwrap().unwrap();
-    let names: Vec<&str> = c.groups.views().iter().map(|g| g.id.as_str()).collect();
-    assert!(names.contains(&"knowledge"), "{names:?}");
-    assert!(names.contains(&"skill"), "{names:?}");
+    let names: Vec<&str> = c.loaded.iter().map(|l| l.id.as_str()).collect();
+    assert!(names.contains(&"core.knowledge"), "{names:?}");
+    assert!(names.contains(&"core.skill"), "{names:?}");
     assert_eq!(c.loaded.len(), 2, "两个组件都要装起来");
     assert_eq!(c.tool_count(), 4, "2+2 个工具");
 }

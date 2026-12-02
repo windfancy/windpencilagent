@@ -35,6 +35,7 @@ use exports::windpencil::wpa::core::{
     ToolRequest, ToolSpec,
 };
 use exports::windpencil::wpa::hooks::{EventKind, Guest as HooksGuest, PluginEvent, Verdict};
+use exports::windpencil::wpa::ui::{Guest as UiGuest, View};
 use windpencil::wpa::types::RiskTier;
 
 // ---------------------------------------------------------------------------
@@ -346,6 +347,13 @@ impl HooksGuest for Full {
             }
             _ => Verdict::Pass,
         }
+    }
+}
+
+/// 1.1 起 full world 必须导出 `ui`。验收夹具不声明页面，返回空表。
+impl UiGuest for Full {
+    fn views() -> Vec<View> {
+        Vec::new()
     }
 }
 

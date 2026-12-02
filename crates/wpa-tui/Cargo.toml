@@ -1,0 +1,31 @@
+[package]
+name = "wpa-tui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "windpencilagent 终端前端（ratatui）：只渲染 PageSpec，不含业务判断"
+
+[[bin]]
+name = "windpencilagent-tui"
+path = "src/main.rs"
+
+[dependencies]
+wpa-api = { path = "../wpa-api" }
+wpa-engine = { path = "../wpa-engine" }
+wpa-core = { path = "../wpa-core" }
+wpa-ui-model = { path = "../wpa-ui-model" }
+wasm-host = { path = "../wasm-host" }
+base-store = { path = "../base-store" }
+base-llm = { path = "../base-llm" }
+tokio = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+clap = { workspace = true }
+anyhow = { workspace = true }
+ratatui = { version = "0.28.1", default-features = false, features = ["crossterm"] }
+crossterm = "0.28.1"
+# 与 ratatui 0.28 同版本：终端里算换行行数必须按显示宽度（CJK 占两列），
+# 按 char 数算会让中文消息的滚动位置偏掉。
+unicode-width = "0.1"
