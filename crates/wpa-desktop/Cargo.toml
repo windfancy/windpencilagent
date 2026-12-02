@@ -31,6 +31,10 @@ slint = { version = "=1.19.0", default-features = false, features = [
     "compat-1-2",
 ] }
 wpa-engine = { path = "../wpa-engine" }
+# 页面契约（`PageSpec` / `Block`）：前端只认识这一种形状，不读业务快照。
+wpa-ui-model = { path = "../wpa-ui-model" }
+# 组件声明的页面（`ComponentView`）与宿主句柄：页面清单由引擎装配，前端只取结果。
+wasm-host = { path = "../wasm-host" }
 base-store = { path = "../base-store" }
 base-llm = { path = "../base-llm" }
 # 新内核（[engine].backend = "minimal"）：Agent / AgentEvent / AgentError 都在这里。

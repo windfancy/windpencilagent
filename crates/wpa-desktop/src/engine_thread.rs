@@ -140,6 +140,15 @@ pub enum Cmd {
     DomainKbSave(String),
     SetFieldPath { key: String, path: String },
     ResetGroupBreakers(String),
+    // ---- 通用页面渲染器 ----
+    /// 切到某一页（页 id 来自 `wpa_ui_model::ids` 或组件声明）。空串 = 无渲染页。
+    ShowPage(String),
+    /// 点了渲染出来的按钮：动作名 + 行实体 key（页级动作为空）。
+    PageAction { action: String, key: String },
+    /// 表单字段被改（只记草稿，不落盘）。
+    PageField { key: String, value: String },
+    /// 表单提交：动作名（字段值从草稿里取，见 `Engine::page_drafts`）。
+    PageSubmit(String),
     Refresh,
     Shutdown,
 }
@@ -377,6 +386,17 @@ struct Engine {
     agent: Option<wpa_core::Agent>,
     /// 已装载组件明细（工具 → 组件反查、能力页条目、扫描摘要）。
     loaded: Vec<LoadedComponent>,
+    /// 组件声明的界面页（装配期快照）。回合结束后由 `host.all_views()` 刷新。
+    views: Vec<wasm_host::ComponentView>,
+    /// 组件宿主：页面是"活"的（组件内部状态会变），不能只在装配时取一次。
+    host: Option<Arc<wasm_host::ComponentHost>>,
+    /// 当前由渲染器接管的页 id（空 = 不接管，手写页继续画）。
+    page_id: String,
+    /// 渲染器表单草稿：字段 key → 用户当前输入。
+    ///
+    /// **只进内存**：改字段不等于落盘，提交时才把草稿交给动作处理器。
+    /// 之前每个手写页各自持有一份编辑态，六页六份，切页就丢；现在只有这一份。
+    page_drafts: std::collections::HashMap<String, String>,
     ws: Option<workspace_core::WorkspaceRegistry>,
     persist: Option<SessionPersist>,
     bridge: Arc<ApprovalBridge>,
@@ -435,6 +455,10 @@ fn run(
         window: window.clone(),
         agent: None,
         loaded: Vec::new(),
+        views: Vec::new(),
+        host: None,
+        page_id: String::new(),
+        page_drafts: std::collections::HashMap::new(),
         ws: None,
         persist: None,
         bridge: bridge.clone(),
@@ -558,6 +582,10 @@ impl Engine {
                     push_trace(&self.window, &self.ui.traces, "gear", "装配", w.clone(), "ok");
                 }
                 self.loaded = report.loaded;
+                // 页面声明与宿主句柄一起留下：组件页的内容在回合后会变，
+                // 只留装配期快照会让"点了按钮看不到变化"。
+                self.views = report.views;
+                self.host = report.host;
 
                 // 领域注入：persona + 工作范式 + 红线 与 AGENTS.md 并列
                 let sections = domain_sections(&self.cfg, root.as_deref());
@@ -632,7 +660,7 @@ impl Engine {
     // 界面数据
     // -----------------------------------------------------------------------
 
-    fn snapshot(&self) -> wpa_engine::Snapshot {
+    fn snapshot(&mut self) -> wpa_engine::Snapshot {
         let mut snap = wpa_engine::Snapshot {
             version: env!("CARGO_PKG_VERSION").to_string(),
             model: active_model_name(&self.cfg),
@@ -776,12 +804,23 @@ impl Engine {
         // 技能：`<data>/skills/` 下的目录式技能包
         snap.skills = scan_skills(&self.cfg.data_root());
 
+        // 组件页是"活"的：每次重取声明（组件内部状态在回合中会变）。
+        // 取失败（组件崩了）时保留上一次的 views：让页面继续显示最后已知状态，
+        // 比整页消失更容易看出"是这个组件坏了"。
+        if let Some(h) = &self.host {
+            let fresh = h.all_views();
+            if !fresh.is_empty() {
+                self.views = fresh;
+            }
+        }
+        snap.attach_pages(&self.cfg, &self.views);
+
         snap
     }
 
     /// 把快照灌进界面。一次全量替换：Slint 的 model 增量更新要逐条 diff，
     /// 十来个列表逐个 diff 的代码量远大于"重算一遍再整体下发"。
-    fn apply_snapshot(&self) {
+    fn apply_snapshot(&mut self) {
         let snap = self.snapshot();
         let cfg = self.cfg.clone();
         // 组件 chip：空间页与领域页各一份（组概念已删除，chip 直接对应组件）
@@ -806,6 +845,7 @@ impl Engine {
             .map(|d| d.skills.clone())
             .unwrap_or_default();
         let dirty = self.domain_edit.is_some();
+        let page_id = self.page_id.clone();
         let w = self.window.clone();
 
         ui_set(&w, move |app| {
@@ -1227,6 +1267,13 @@ impl Engine {
                 app.set_dom_summary_len(d.summary.chars().count() as i32);
                 app.set_domain_name(d.name.clone().into());
             }
+
+            // 通用渲染器：只下发**当前页**。
+            //
+            // 不下发整个页面清单，是因为 Slint 没有"按 id 从模型里取一项"的写法：
+            // 传整个清单就得在 .slint 里 `for` 出 12 个 PageView 再靠 visible 选一个，
+            // 12 页的控件树全部实例化只为显示 1 页。选页放在 Rust 侧是一次 find。
+            app.set_render_page(crate::render::page_by_id(&snap.pages, &page_id));
         });
     }
 
@@ -1272,6 +1319,32 @@ impl Engine {
     // 命令分发
     // -----------------------------------------------------------------------
 
+    /// 渲染器按钮 → 既有命令的**唯一**路由点。
+    ///
+    /// 这里不实现任何业务：每种动作都转成一个已有的 `Cmd` 变体，好处是
+    /// "点按钮"和"点旧界面的按钮"走同一条代码路径，不会出现两套行为。
+    /// 动作名已经在装配层过白名单，这里再查一次是为了**接线漏了要看得见**
+    /// （toast + 轨迹），而不是静默无反应。
+    fn page_action(&mut self, action: &str, key: &str) {
+        match action {
+            "session.new" => self.handle(Cmd::NewSession),
+            "session.open" => self.handle(Cmd::SessionOpen(key.to_string())),
+            "session.delete" => self.handle(Cmd::SessionDelete(key.to_string())),
+            "session.export" => self.handle(Cmd::SessionExport(key.to_string())),
+            other => {
+                push_trace(
+                    &self.window,
+                    &self.ui.traces,
+                    "gear",
+                    "动作",
+                    format!("{other} 尚未接线"),
+                    "warn",
+                );
+                toast(&self.window, format!("动作 {other} 尚未接线"));
+            }
+        }
+    }
+
     fn handle(&mut self, cmd: Cmd) {
         match cmd {
             Cmd::Send(text) => self.send_turn(text),
@@ -1299,6 +1372,17 @@ impl Engine {
                 self.refresh_stats_ui(0);
                 toast(&self.window, "已刷新");
             }
+            // ---- 通用页面渲染器 ----
+            Cmd::ShowPage(id) => {
+                self.page_id = id;
+                self.apply_snapshot();
+            }
+            Cmd::PageAction { action, key } => self.page_action(&action, &key),
+            Cmd::PageField { key, value } => {
+                // 草稿只在内存里：改字段不落盘，切页/刷新都还在，退出即丢。
+                self.page_drafts.insert(key, value);
+            }
+            Cmd::PageSubmit(action) => self.page_action(&action, ""),
             Cmd::SetTheme(dark) => {
                 self.cfg.app.theme = if dark { "dark".into() } else { "light".into() };
                 ui_set(&self.window, move |app| app.set_is_dark(dark));

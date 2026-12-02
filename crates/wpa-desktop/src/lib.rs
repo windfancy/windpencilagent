@@ -3,6 +3,8 @@
 pub mod clipboard;
 pub mod engine_thread;
 pub mod native_dialog;
+/// `PageSpec` → Slint 渲染结构体（唯一转换点）。
+pub mod render;
 
 use std::path::PathBuf;
 
@@ -643,6 +645,40 @@ fn run_inner(config_path: PathBuf) -> anyhow::Result<()> {
             if let Some(path) = picked {
                 let _ = h.send(Cmd::SetFieldPath { key: key.to_string(), path });
             }
+        });
+    }
+    // 通用渲染器：切页 / 点按钮 / 改字段 / 提交。
+    //
+    // 四个回调都不做业务判断：动作名原样转发，引擎线程按白名单路由。
+    // 前端若自己去判断"这个按钮该删什么"，白名单就形同虚设。
+    {
+        let h = handle.tx.clone();
+        app.on_page_show(move |id| {
+            let _ = h.send(Cmd::ShowPage(id.to_string()));
+        });
+    }
+    {
+        let h = handle.tx.clone();
+        app.on_page_action(move |action, key| {
+            let _ = h.send(Cmd::PageAction {
+                action: action.to_string(),
+                key: key.to_string(),
+            });
+        });
+    }
+    {
+        let h = handle.tx.clone();
+        app.on_page_field(move |key, value| {
+            let _ = h.send(Cmd::PageField {
+                key: key.to_string(),
+                value: value.to_string(),
+            });
+        });
+    }
+    {
+        let h = handle.tx.clone();
+        app.on_page_submit(move |action| {
+            let _ = h.send(Cmd::PageSubmit(action.to_string()));
         });
     }
     // 关窗即退出：通知引擎线程收尾后 join，保证配置落盘

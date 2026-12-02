@@ -18,7 +18,7 @@
 
 import { Theme } from "kit/tokens.slint";
 import { Button } from "kit/components/button.slint";
-import { TextEdit, LineEdit, CheckBox, ComboBox } from "std-widgets.slint";
+import { ScrollView, TextEdit, LineEdit, CheckBox, ComboBox } from "std-widgets.slint";
 
 // ---------------------------------------------------------------------------
 // 数据契约（Rust 侧 `wpa-ui-model` 的镜像）
@@ -561,10 +561,19 @@ export component PageView inherits Rectangle {
 
     background: transparent;
 
-    VerticalLayout {
-        padding: Theme.spacing.lg;
-        spacing: Theme.spacing.md;
-        alignment: start;
+    // 整页可滚：块的数量与行数都是运行时决定的，渲染器不猜"这页装不装得下"。
+    // 不滚动的话，超出的部分会被外层 Rectangle 裁掉，看起来像"数据没了"——
+    // 这是手写页时代最容易误判的一类问题。
+    ScrollView {
+        width: 100%;
+        height: 100%;
+        content-width: self.width;
+        content-height: inner.preferred-height;
+
+        inner := VerticalLayout {
+            padding: Theme.spacing.lg;
+            spacing: Theme.spacing.md;
+            alignment: start;
 
         // 页头：标题 / 说明 / 页级动作（新建、重新扫描…）
         Rectangle {
@@ -642,4 +651,5 @@ export component PageView inherits Rectangle {
             }
         }
     }
+}
 }

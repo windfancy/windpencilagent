@@ -7274,11 +7274,13 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "wasm-host",
  "winresource",
  "workspace-core",
  "wpa-api",
  "wpa-core",
  "wpa-engine",
+ "wpa-ui-model",
  "zip",
 ]
 

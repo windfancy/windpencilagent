@@ -1413,167 +1413,6 @@ component SpacePage {
 // 「预览」= 只在右侧看这条会话，不动当前对话；「继续此会话」才真正切换；「召回」= 把旧会话摘要注入当前会话。
 // ---------------------------------------------------------------------------
 
-component SessionPage {
-    in property <[SpaceRow]> spaces;
-    in property <[SessionRow]> sessions;
-    in-out property <string> filter: "";
-    // 预览（不动当前对话）：点「预览」只在右侧看这条会话，切会话必须显式点「继续此会话」
-    in property <[ChatMsg]> view;
-    in property <string> view-title: "";
-    in property <string> view-meta: "";
-    in-out property <string> view-id: "";
-    callback list(string);
-    callback view-session(string);
-    callback open(string);
-    callback recall(string);
-    callback delete(string);
-    callback export(string);
-    callback new-session();
-
-    HorizontalLayout {
-        spacing: 12px;
-        // 左侧：空间分类
-        Rectangle {
-            width: 180px;
-            border-radius: 8px;
-            border-width: 1px;
-            border-color: Theme.palette.border;
-            background: Theme.palette.surface_raised;
-            VerticalLayout {
-                padding: 10px;
-                spacing: 4px;
-                Text { text: "按空间分类"; color: Theme.palette.text_primary; font-size: 12px; font-weight: 600; height: 22px; }
-                ScrollView {
-                    vertical-stretch: 1;
-                    content-width: self.width;
-                    VerticalLayout {
-                        spacing: 4px;
-                        Rectangle {
-                            height: 30px;
-                            border-radius: 5px;
-                            background: root.filter == "" ? Theme.palette.primary : (ta-all.has-hover ? Theme.palette.hover_overlay : Colors.transparent);
-                            HorizontalLayout { padding-left: 8px;
-                                Text { text: "全部会话"; color: root.filter == "" ? Theme.palette.on_primary : Theme.palette.text_primary; font-size: 11px; vertical-alignment: center; }
-                            }
-                            ta-all := TouchArea { clicked => { root.filter = ""; root.list(""); } }
-                        }
-                        for s in root.spaces : Rectangle {
-                            height: 30px;
-                            border-radius: 5px;
-                            background: root.filter == s.name ? Theme.palette.primary : (ta-s.has-hover ? Theme.palette.hover_overlay : Colors.transparent);
-                            HorizontalLayout { padding-left: 8px;
-                                Text { text: s.name; color: root.filter == s.name ? Theme.palette.on_primary : Theme.palette.text_primary; font-size: 11px; vertical-alignment: center; overflow: elide; }
-                            }
-                            ta-s := TouchArea { clicked => { root.filter = s.name; root.list(s.name); } }
-                        }
-                    }
-                }
-            }
-        }
-        // 右侧：会话列表
-        Rectangle {
-            horizontal-stretch: 1;
-            border-radius: 8px;
-            border-width: 1px;
-            border-color: Theme.palette.border;
-            background: Theme.palette.surface_raised;
-            VerticalLayout {
-                padding: 10px;
-                spacing: 6px;
-                HorizontalLayout {
-                    Text { text: root.filter == "" ? "全部会话" : ("会话（" + root.filter + "）"); color: Theme.palette.text_primary; font-size: 12px; font-weight: 600; vertical-alignment: center; }
-                    Rectangle { horizontal-stretch: 1; }
-                    Button { text: "刷新"; width: 56px; height: 26px; outlined: true; clicked => { root.list(root.filter); } }
-                    Button { text: "+ 新对话"; width: 76px; height: 26px; clicked => { root.new-session(); } }
-                }
-                ScrollView {
-                    vertical-stretch: 1;
-                    content-width: self.width;
-                    VerticalLayout {
-                        spacing: 5px;
-                        for s in root.sessions : Rectangle {
-                            height: 44px;
-                            border-radius: 6px;
-                            background: root.view-id == s.id ? Theme.palette.surface_raised : Theme.palette.surface;
-                            // 整行可点 = 预览（不覆盖当前对话）；放在按钮之前，按钮仍优先接收点击
-                            ta-row := TouchArea {
-                                mouse-cursor: pointer;
-                                clicked => { root.view-id = s.id; root.view-session(s.id); }
-                            }
-                            HorizontalLayout {
-                                padding-left: 8px; padding-right: 8px; spacing: 6px;
-                                VerticalLayout { horizontal-stretch: 1; spacing: 1px;
-                                    Text { text: s.preview; color: Theme.palette.text_primary; font-size: 11px; overflow: elide; }
-                                    Text { text: s.turns + " 轮 · " + s.updated + (s.space == "" ? " · 全局" : " · " + s.space); color: Theme.palette.text_disabled; font-size: 10px; }
-                                }
-                                Button { text: "预览"; width: 44px; height: 24px; clicked => { root.view-id = s.id; root.view-session(s.id); } }
-                                Button { text: "召回"; width: 44px; height: 24px; outlined: true; clicked => { root.recall(s.id); } }
-                                Button { text: "导出"; width: 44px; height: 24px; outlined: true; clicked => { root.export(s.id); } }
-                                Button { text: "删除"; width: 44px; height: 24px; outlined: true; clicked => { root.delete(s.id); } }
-                            }
-                        }
-                        if root.sessions.length == 0 : Text {
-                            text: "该空间暂无会话，点「刷新」加载";
-                            color: Theme.palette.text_disabled;
-                            font-size: 11px;
-                            horizontal-alignment: center;
-                        }
-                    }
-                }
-            }
-        }
-        // 右侧：预览面板（只读展示，不覆盖当前对话）
-        if root.view-id != "" : Rectangle {
-            width: 320px;
-            border-radius: 8px;
-            border-width: 1px;
-            border-color: Theme.palette.border;
-            background: Theme.palette.surface_raised;
-            VerticalLayout {
-                padding: 10px;
-                spacing: 6px;
-                Text { text: root.view-title == "" ? "会话预览" : root.view-title; color: Theme.palette.text_primary; font-size: 12px; font-weight: 600; wrap: word-wrap; }
-                Text { text: root.view-meta; color: Theme.palette.text_disabled; font-size: 10px; }
-                Rectangle { height: 1px; background: Theme.palette.border; }
-                ScrollView {
-                    vertical-stretch: 1;
-                    content-width: self.width;
-                    VerticalLayout {
-                        spacing: 6px;
-                        for m in root.view : Rectangle {
-                            // 高度由内容撑开：气泡长短差异大，写死高度会截断
-                            height: lrow.preferred-height;
-                            border-radius: 5px;
-                            background: m.role == "user" ? Theme.palette.surface : Colors.transparent;
-                            lrow := HorizontalLayout {
-                                padding: 6px;
-                                spacing: 6px;
-                                Text { text: m.role == "user" ? "我" : (m.role == "system" ? "系统" : "AI"); color: m.role == "user" ? Theme.palette.primary : Theme.palette.text_disabled; font-size: 10px; width: 26px; vertical-alignment: top; }
-                                Text { text: m.text; color: Theme.palette.text_secondary; font-size: 10px; wrap: word-wrap; horizontal-stretch: 1; }
-                            }
-                        }
-                    }
-                }
-                if root.view.length == 0 : Text {
-                    text: "（这条会话没有可显示的消息）";
-                    color: Theme.palette.text_disabled;
-                    font-size: 10px;
-                }
-                HorizontalLayout {
-                    spacing: 6px;
-                    Button { text: "继续此会话"; height: 26px; horizontal-stretch: 1; clicked => { root.open(root.view-id); } }
-                    Button { text: "关闭预览"; height: 26px; width: 84px; outlined: true; clicked => { root.view-id = ""; } }
-                }
-                Text {
-                    text: "「继续此会话」才会替换当前对话；预览本身不改动任何会话。";
-                    color: Theme.palette.text_disabled;
-                    font-size: 10px;
-                    wrap: word-wrap;
-                }
-            }
-        }
-    }
-}
 
 // ---------------------------------------------------------------------------
 // 页面：记忆
@@ -3894,6 +3733,9 @@ export component AppWindow inherits Window {
 
     // 页面与状态
     in-out property <int> page: 0;
+    // 走通用渲染器时当前页的内容。Rust 侧按页面 id 下发：
+    // 只有 `page-renderer-pages` 里登记过的页面才会被填，其余页仍用手写组件。
+    in-out property <RenderPage> render-page;
     in-out property <bool> busy: false;
     in-out property <string> version: "0.1.2";
     in-out property <string> status-line: "";
@@ -4171,6 +4013,14 @@ export component AppWindow inherits Window {
     callback cfg-save();
     // 空间工具组勾选（按组授权，能选择不手书）
     callback space-group-toggle(string);
+    // 通用渲染器：切页 / 点按钮 / 改字段 / 提交表单。
+    //
+    // 四个回调都只上报**名字**，前端不判断该干什么、也不落盘——
+    // 与行内动作同一张白名单，最终由引擎线程路由到既有命令。
+    callback page-show(string);
+    callback page-action(string, string);
+    callback page-field(string, string);
+    callback page-submit(string);
 
     // 根布局显式铺满窗口：Window 里直接放布局时首选尺寸由子项决定，
     // 一旦子项首选宽度小于窗口（例如某页放的是固定宽度的表格），
@@ -4216,7 +4066,7 @@ export component AppWindow inherits Window {
                     NavGroup {
                         title: "主界面";
                         NavItem { label: "对话"; icon: Icons.chat; index: 0; current: root.page; picked(p) => { root.page = p; } }
-                        NavItem { label: "会话"; icon: Icons.history; index: 10; current: root.page; picked(p) => { root.page = p; root.session-list(""); } }
+                        NavItem { label: "会话"; icon: Icons.history; index: 10; current: root.page; picked(p) => { root.page = p; root.page-show("sessions"); root.session-list(""); } }
                         NavItem { label: "任务板"; icon: Icons.task-board; index: 1; current: root.page; picked(p) => { root.page = p; } }
                     }
                     NavGroup {
@@ -4605,25 +4455,18 @@ export component AppWindow inherits Window {
                         save-config => { root.cfg-save(); }
                         pick-path(k, d) => { root.pick-path(k, d); }
                     }
-                    SessionPage {
+                    // 会话页：R2 起由通用渲染器接管（表格 + 行内动作 + 页级动作）。
+                    // 手写实现已删除；行为差异靠"点开一条会话"验收，不再留旧代码对照。
+                    PageView {
                         visible: root.page == 10;
                         x: 0;
                         y: 0;
                         width: view-area.width;
                         height: view-area.height;
-                        spaces: root.spaces;
-                        sessions: root.sessions;
-                        view: root.session-view;
-                        view-title: root.session-view-title;
-                        view-meta: root.session-view-meta;
-                        view-id <=> root.session-view-id;
-                        list(f) => { root.session-list(f); }
-                        view-session(id) => { root.preview-session(id); }
-                        open(id) => { root.session-open(id); }
-                        recall(id) => { root.session-recall(id); }
-                        delete(id) => { root.session-delete(id); }
-                        export(id) => { root.session-export(id); }
-                        new-session => { root.new-session(); }
+                        page: root.render-page;
+                        act(a, k) => { root.page-action(a, k); }
+                        field-edit(k, v) => { root.page-field(k, v); }
+                        submit(a) => { root.page-submit(a); }
                     }
                     KitGallery {
                         visible: root.page == 11;
