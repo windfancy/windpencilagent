@@ -517,7 +517,7 @@ fn read_note(name: &str) -> Result<String, ToolError> {
 
 ### 3.2 动作白名单
 
-当前宿主登记了 **38 个**动作名（`crates/wpa-engine/src/pages.rs::ACTIONS`）：
+当前宿主登记了 **40 个**动作名（`crates/wpa-engine/src/pages.rs::ACTIONS`）：
 
 ```text
 会话    session.new / session.open / session.delete / session.export
@@ -526,10 +526,10 @@ fn read_note(name: &str) -> Result<String, ToolError> {
 技能    skill.import / skill.toggle / skill.remove
 领域    domain.activate / domain.create / domain.delete / domain.edit / domain.save
         domain.toggle-component / domain.toggle-skill / domain.ext-add / domain.ext-remove
-空间    space.activate / space.create / space.delete / space.save
+空间    space.activate / space.create / space.edit / space.delete / space.save
         space.pick-dir / space.open-dir / space.init-dir
 配置    config.save
-模型    model.use / model.test / model.new / model.save / model.delete
+模型    model.use / model.test / model.new / model.edit / model.save / model.delete
 组件    components.rescan / components.open-dir / components.disable / components.reset-breaker
 ```
 

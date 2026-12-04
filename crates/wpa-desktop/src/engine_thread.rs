@@ -33,15 +33,11 @@ use slint::{ModelRc, VecModel};
 
 use wpa_engine::config::AppConfig;
 use wpa_engine::minimal::LoadedComponent;
-use wpa_engine::{
-    ApprovalBridge, ApprovalChoice, ConfigPage, FieldKind, PendingApproval,
-    SessionPersist,
-};
+use wpa_engine::{ApprovalBridge, ApprovalChoice, PendingApproval, SessionPersist};
 
 use crate::{
-    AppWindow, CapGroupRow, CfgCard, CfgItem, ChatMsg, DomainCardRow, DomainExtRow,
-    DomainGroupChip, DomainSkillChip, FileRow, KbStoreRow, ModelRow, RegEntryRow, RegGroupRow,
-    SessionRow, SkillItem, SpaceRow, ToolRow, TraceRow,
+    AppWindow, CapGroupRow, ChatMsg, RegEntryRow, RegGroupRow, SessionRow, SkillItem, ToolRow,
+    TraceRow,
 };
 
 /// 取消令牌：与内核 `Agent::with_cancel_token` 同一类型。
@@ -72,24 +68,15 @@ pub enum Cmd {
     SetTheme(bool),
     SetFont(u32),
     SetScope(Vec<String>),
-    SetField { key: String, value: String },
-    DraftField { key: String, value: String },
     SaveConfig,
     SpacePick(String),
     OpenSpaceDir(String),
     InitSpaceDir(String),
-    SpaceToggleGroup(String),
     ApprovalGrantSession(String),
     ApprovalGrantSpace(String),
     PickTool(String),
     RegOp { id: String, op: String },
-    DomainPick(usize),
-    DomainToggleGroup(String),
-    DomainToggleSkill(String),
     OpenSkillsDir,
-    DomainSaveGroups,
-    DomainExtAdd { kind: String, path: String, usage: String },
-    DomainExtRemove(usize),
     EditModel(String),
     NewModel,
     SaveModel {
@@ -110,7 +97,6 @@ pub enum Cmd {
     SkillRemove { name: String },
     SkillPick(String),
     SkillOp { name: String, op: String },
-    OpenGenSpec,
     SpaceSave {
         name: String,
         cwd: String,
@@ -127,13 +113,7 @@ pub enum Cmd {
     SessionRecall(String),
     DomainCreate { id: String, name: String },
     DomainRemove(String),
-    DomainSummarySave { id: String, summary: String },
-    DomainAiGenerate { id: String, summary: String },
     DomainSaveAll { id: String, persona: String, workflow: String, constraints: String },
-    DomainKbAddRow,
-    DomainKbRemoveRow(usize),
-    DomainKbSave(String),
-    SetFieldPath { key: String, path: String },
     ResetGroupBreakers(String),
     // ---- 通用页面渲染器 ----
     /// 切到某一页（页 id 来自 `wpa_ui_model::ids` 或组件声明）。空串 = 无渲染页。
@@ -144,6 +124,8 @@ pub enum Cmd {
     PageField { key: String, value: String },
     /// 表单提交：动作名（字段值从草稿里取，见 `Engine::page_drafts`）。
     PageSubmit(String),
+    /// 路径字段选了新路径：只进草稿，与手动输入同一条路。
+    PagePick { key: String, path: String },
     Refresh,
     Shutdown,
 }
@@ -392,13 +374,11 @@ struct Engine {
     /// **只进内存**：改字段不等于落盘，提交时才把草稿交给动作处理器。
     /// 之前每个手写页各自持有一份编辑态，六页六份，切页就丢；现在只有这一份。
     page_drafts: std::collections::HashMap<String, String>,
+    /// 编辑型页面（领域/空间/模型）的选中项：页面内容按它现拼，表单据它预填。
+    sel: wpa_engine::PageSel,
     ws: Option<workspace_core::WorkspaceRegistry>,
     persist: Option<SessionPersist>,
     bridge: Arc<ApprovalBridge>,
-    /// 领域页的组绑定编辑态：勾选只改这里，保存才落盘。
-    domain_edit: Option<(String, Vec<String>)>,
-    /// 空间页的工具组勾选编辑态
-    space_group_edit: Vec<String>,
     ui: UiData,
     cur_session: String,
     tokens_in: u64,
@@ -440,8 +420,6 @@ fn run(
     ));
 
     let mut engine = Engine {
-        domain_edit: None,
-        space_group_edit: Vec::new(),
         tokens_in: 0,
         tokens_out: 0,
         rt,
@@ -454,6 +432,7 @@ fn run(
         host: None,
         page_id: String::new(),
         page_drafts: std::collections::HashMap::new(),
+        sel: wpa_engine::PageSel::default(),
         ws: None,
         persist: None,
         bridge: bridge.clone(),
@@ -829,8 +808,12 @@ impl Engine {
                 self.views = fresh;
             }
         }
+        // 选中态随快照走：页面内容按"选中了哪一条"现拼，前端只拿到成品。
+        snap.sel = self.sel.clone();
         snap.attach_pages(&self.cfg, &self.views);
-
+        // 未提交的输入盖回页面：换选中项、点「…」选路径都会重下页面，
+        // 不盖回去的话用户刚敲的字会被"现值"冲掉。
+        overlay_drafts(&mut snap.pages, &self.page_drafts);
         snap
     }
 
@@ -839,28 +822,6 @@ impl Engine {
     fn apply_snapshot(&mut self) {
         let snap = self.snapshot();
         let cfg = self.cfg.clone();
-        // 组件 chip：空间页与领域页各一份（组概念已删除，chip 直接对应组件）
-        let all_groups: Vec<(String, String, bool)> = self
-            .loaded
-            .iter()
-            .map(|c| (c.id.clone(), c.name.clone(), true))
-            .collect();
-
-        let domain_sel: Option<(String, Vec<String>)> = match &self.domain_edit {
-            Some((id, groups)) => Some((id.clone(), groups.clone())),
-            None => snap
-                .domains
-                .iter()
-                .find(|d| d.active)
-                .map(|d| (d.id.clone(), d.components.clone())),
-        };
-        let space_edit = self.space_group_edit.clone();
-        let domain_skills = domain_sel
-            .as_ref()
-            .and_then(|(id, _)| snap.domains.iter().find(|d| &d.id == id))
-            .map(|d| d.skills.clone())
-            .unwrap_or_default();
-        let dirty = self.domain_edit.is_some();
         let page_id = self.page_id.clone();
         let w = self.window.clone();
 
@@ -962,38 +923,6 @@ impl Engine {
             app.set_reg_groups(ModelRc::new(VecModel::from(reg_groups)));
             app.set_reg_entries(ModelRc::new(VecModel::from(reg_entries)));
 
-            // 组 chip（空间页 / 领域页）
-            let mk_chips = |picked: &[String]| -> ModelRc<DomainGroupChip> {
-                let rows: Vec<DomainGroupChip> = all_groups
-                    .iter()
-                    .map(|(id, label, enabled)| DomainGroupChip {
-                        id: id.clone().into(),
-                        label: label.clone().into(),
-                        declared: picked.iter().any(|p| p == id),
-                        enabled: *enabled,
-                    })
-                    .collect();
-                ModelRc::new(VecModel::from(rows))
-            };
-            app.set_space_group_chips(mk_chips(&space_edit));
-            app.set_domain_chips(ModelRc::new(VecModel::from(
-                all_groups
-                    .iter()
-                    .map(|(id, label, enabled)| DomainGroupChip {
-                        id: id.clone().into(),
-                        label: label.clone().into(),
-                        declared: domain_sel
-                            .as_ref()
-                            .map(|(_, gs)| gs.iter().any(|x| x == id))
-                            .unwrap_or(false),
-                        enabled: *enabled,
-                    })
-                    .collect::<Vec<_>>(),
-            )));
-            app.set_domain_dirty(dirty);
-
-
-
             // 会话列表
             let rows: Vec<SessionRow> = snap
                 .sessions
@@ -1012,35 +941,6 @@ impl Engine {
                 .collect();
             app.set_sessions(ModelRc::new(VecModel::from(rows)));
 
-            // 空间
-            let spaces: Vec<SpaceRow> = snap
-                .spaces
-                .iter()
-                .map(|s| SpaceRow {
-                    name: s.name.clone().into(),
-                    active: s.active,
-                    plugins: s.plugins as i32,
-                    note: s.note.clone().into(),
-                    cwd: s.cwd.clone().into(),
-                    root: s.root.clone().into(),
-                    files: ModelRc::new(VecModel::from(
-                        s.files
-                            .iter()
-                            .map(|f| FileRow {
-                                name: f.name.clone().into(),
-                                is_dir: f.is_dir,
-                                size: f.size.clone().into(),
-                            })
-                            .collect::<Vec<_>>(),
-                    )),
-                    file_total: s.file_total as i32,
-                    whitelist: s.whitelist.join("\n").into(),
-                    permission: s.permission.clone().into(),
-                    sandbox: s.sandbox.clone().into(),
-                    high_risk: s.high_risk.clone().into(),
-                })
-                .collect();
-            app.set_spaces(ModelRc::new(VecModel::from(spaces)));
             app.set_space_options(ModelRc::new(VecModel::from(
                 snap.spaces
                     .iter()
@@ -1048,59 +948,6 @@ impl Engine {
                     .collect::<Vec<_>>(),
             )));
 
-            // 领域
-            let domains: Vec<DomainCardRow> = snap
-                .domains
-                .iter()
-                .map(|d| DomainCardRow {
-                    id: d.id.clone().into(),
-                    name: d.name.clone().into(),
-                    kind: d.kind.clone().into(),
-                    summary: d.summary.clone().into(),
-                    persona: d.persona.clone().into(),
-                    workflow_text: d.workflow_text.clone().into(),
-                    constraints_text: d.constraints_text.clone().into(),
-                    components: ModelRc::new(VecModel::from(
-                        d.components.iter().map(|g| g.clone().into()).collect::<Vec<_>>(),
-                    )),
-                    tools: self_tool_count(&snap, &d.components) as i32,
-                    knowledge_entries: d.knowledge_entries as i32,
-                    kb: ModelRc::new(VecModel::from(
-                        d.kb.iter()
-                            .map(|k| KbStoreRow {
-                                kind: k.kind.clone().into(),
-                                label: k.label.clone().into(),
-                                location: k.location.clone().into(),
-                                purpose: k.purpose.clone().into(),
-                                format: k.format.clone().into(),
-                                entries: k.entries as i32,
-                                error: k.error.clone().into(),
-                            })
-                            .collect::<Vec<_>>(),
-                    )),
-                    external: ModelRc::new(VecModel::from(
-                        d.external
-                            .iter()
-                            .map(|x| DomainExtRow {
-                                index: x.index as i32,
-                                kind: x.kind.clone().into(),
-                                name: x.name.clone().into(),
-                                path: x.path.clone().into(),
-                                usage: x.usage.clone().into(),
-                                exists: x.exists,
-                                tools: ModelRc::new(VecModel::from(
-                                    x.tools.iter().map(|t| t.clone().into()).collect::<Vec<_>>(),
-                                )),
-                                error: x.error.clone().into(),
-                            })
-                            .collect::<Vec<_>>(),
-                    )),
-                    has_workflow: d.has_workflow,
-                    active: d.active,
-                    error: d.error.clone().into(),
-                })
-                .collect();
-            app.set_domains(ModelRc::new(VecModel::from(domains)));
             app.set_domain_options(ModelRc::new(VecModel::from(
                 snap.domains
                     .iter()
@@ -1133,110 +980,12 @@ impl Engine {
                     .collect::<Vec<_>>(),
             )));
             app.set_skills(ModelRc::new(VecModel::from(skills)));
-            app.set_domain_skill_chips(ModelRc::new(VecModel::from(
-                snap.skills
-                    .iter()
-                    .map(|s| DomainSkillChip {
-                        name: s.name.clone().into(),
-                        state: skill_state(s).into(),
-                        picked: domain_skills.iter().any(|d| d == &s.name),
-                    })
-                    .collect::<Vec<_>>(),
-            )));
-
-            // 模型
-            let models: Vec<ModelRow> = snap
-                .models
-                .iter()
-                .map(|m| ModelRow {
-                    name: m.name.clone().into(),
-                    model: m.model.clone().into(),
-                    ctx: m.context_window as i32,
-                    tools_ok: m.tools_ok,
-                    active: m.active,
-                })
-                .collect();
-            app.set_models(ModelRc::new(VecModel::from(models)));
             app.set_model_options(ModelRc::new(VecModel::from(
                 snap.models
                     .iter()
                     .map(|m| m.name.clone().into())
                     .collect::<Vec<_>>(),
             )));
-
-            // 配置卡片（按二级页分组后各自下发，界面不做过滤）
-            let mk = |page: ConfigPage| -> ModelRc<CfgCard> {
-                let cards = wpa_engine::cards()
-                    .into_iter()
-                    .filter(|c| c.page == page)
-                    .map(|c| CfgCard {
-                        id: c.id.into(),
-                        title: c.title.into(),
-                        desc: c.desc.into(),
-                        page: c.page.id().into(),
-                        items: ModelRc::new(VecModel::from(
-                            c.fields
-                                .iter()
-                                .map(|f| CfgItem {
-                                    key: f.key.into(),
-                                    label: f.label.into(),
-                                    help: f.help.into(),
-                                    kind: field_kind_str(&f.kind).into(),
-                                    value: cfg.get_field(f.key).unwrap_or_default().into(),
-                                    options: ModelRc::new(VecModel::from(
-                                        field_options(&f.kind, &cfg)
-                                            .into_iter()
-                                            .map(|o| o.into())
-                                            .collect::<Vec<_>>(),
-                                    )),
-                                    restart: !f.section.is_hot(),
-                                    path_is_dir: matches!(&f.kind, FieldKind::Path { dir: true }),
-                                })
-                                .collect::<Vec<_>>(),
-                        )),
-                    })
-                    .collect::<Vec<_>>();
-                ModelRc::new(VecModel::from(cards))
-            };
-            app.set_cfg_cards_model(mk(ConfigPage::Model));
-            app.set_cfg_cards_capability(mk(ConfigPage::Capability));
-            app.set_cfg_cards_security(mk(ConfigPage::Security));
-            app.set_cfg_cards_data(mk(ConfigPage::Data));
-            app.set_cfg_cards_domain(mk(ConfigPage::Domain));
-
-            // 空间编辑面板初值：跟随当前选中的空间（没有就清空）
-            let cur = snap.spaces.iter().find(|s| s.active);
-            match cur {
-                Some(s) => {
-                    app.set_edit_space(s.name.clone().into());
-                    app.set_edit_cwd(s.cwd.clone().into());
-                    app.set_edit_whitelist(s.whitelist.join("\n").into());
-                    app.set_edit_permission(s.permission.clone().into());
-                    app.set_edit_sandbox(s.sandbox.clone().into());
-                    app.set_edit_high_risk(s.high_risk.clone().into());
-                }
-                None => {
-                    app.set_edit_space("".into());
-                    app.set_edit_cwd("".into());
-                    app.set_edit_whitelist("".into());
-                    app.set_edit_permission("global".into());
-                    app.set_edit_sandbox("off".into());
-                    app.set_edit_high_risk("domain".into());
-                }
-            }
-
-            // 领域概要编辑框跟随选中/激活领域
-            let sel = domain_sel.as_ref().map(|(id, _)| id.clone());
-            let dom = snap
-                .domains
-                .iter()
-                .find(|d| Some(&d.id) == sel.as_ref())
-                .or_else(|| snap.domains.iter().find(|d| d.active));
-            if let Some(d) = dom {
-                app.set_dom_summary(d.summary.clone().into());
-                app.set_dom_summary_len(d.summary.chars().count() as i32);
-                app.set_domain_name(d.name.clone().into());
-            }
 
             // 通用渲染器：只下发**当前页**。
             //
@@ -1308,6 +1057,203 @@ impl Engine {
         self.page_drafts.remove(&k).unwrap_or_default()
     }
 
+    // ---- 编辑型页面：草稿读取与落盘 ----
+
+    /// 当前页某个字段的草稿；没改过就用 `fallback`（= 页面上显示的现值）。
+    fn draft_or(&self, key: &str, fallback: &str) -> String {
+        self.page_drafts
+            .get(&self.draft_key(key))
+            .cloned()
+            .unwrap_or_else(|| fallback.to_string())
+    }
+
+    fn has_draft_prefix(&self, prefix: &str) -> bool {
+        let p = format!("{}::{prefix}", self.page_id);
+        self.page_drafts.keys().any(|k| k.starts_with(&p))
+    }
+
+    /// 把 `prefix` 下被勾/取消的字段合到 `current` 上。
+    ///
+    /// 为什么是"合"而不是"取全部勾选项"：没动过的字段不该因为前端没回传就当取消。
+    fn draft_toggles(&self, prefix: &str, current: &[String]) -> Vec<String> {
+        let mut out: Vec<String> = current.to_vec();
+        let p = format!("{}::{prefix}", self.page_id);
+        for (k, v) in &self.page_drafts {
+            let Some(id) = k.strip_prefix(&p) else { continue };
+            let on = v.trim() == "true";
+            match (on, out.iter().position(|x| x == id)) {
+                (true, None) => out.push(id.to_string()),
+                (false, Some(i)) => {
+                    out.remove(i);
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// 提交后清掉当前页草稿：留着会让"已保存"与输入框里的旧值对不上。
+    fn clear_page_drafts(&mut self) {
+        let p = format!("{}::", self.page_id);
+        self.page_drafts.retain(|k, _| !k.starts_with(&p));
+    }
+
+    /// 配置页提交：逐字段走既有校验链，再统一落盘（一页多张卡只写一次文件）。
+    fn save_config_page(&mut self) {
+        let p = format!("{}::", self.page_id);
+        let pairs: Vec<(String, String)> = self
+            .page_drafts
+            .iter()
+            .filter_map(|(k, v)| k.strip_prefix(&p).map(|k| (k.to_string(), v.clone())))
+            .collect();
+        if pairs.is_empty() {
+            toast(&self.window, "没有改动");
+            return;
+        }
+        for (k, v) in &pairs {
+            self.set_field(k, v);
+        }
+        self.clear_page_drafts();
+        self.handle(Cmd::SaveConfig);
+    }
+
+    /// 领域页提交：三段说明书 + 组件/技能勾选，一次写完并重建装配。
+    fn save_domain_page(&mut self) {
+        let Some(id) = self.sel.domain.clone().filter(|s| !s.is_empty()) else {
+            toast(&self.window, "先点一行「编辑」选中领域");
+            return;
+        };
+        let root = self.cfg.domains_root();
+        let rows = wpa_engine::domain::list(&root, &self.cfg.domain.active);
+        let Some(row) = rows.iter().find(|r| r.id == id) else {
+            toast(&self.window, format!("领域不存在：{id}"));
+            return;
+        };
+        let persona = self.draft_or("persona", &row.persona);
+        let workflow = self.draft_or("workflow", &row.workflow_text);
+        let constraints = self.draft_or("constraints", &row.constraints_text);
+        let comps = self.draft_toggles("component:", &row.component_ids);
+        let skills = self.draft_toggles("skill:", &row.skills);
+        // 只在真的动过时才写：老领域的 domain.toml 可能根本没有 components/skills 段，
+        // 无条件写会以"没有 components 数组"失败，把没改过的用户挡在门外。
+        let has_comp = self.has_draft_prefix("component:");
+        let has_skill = self.has_draft_prefix("skill:");
+
+        let path = root.join(&id).join("domain.toml");
+        let mut errs: Vec<String> = Vec::new();
+        if let Err(e) = wpa_engine::domain::set_text_fields(
+            &path,
+            &[
+                ("persona", persona.as_str()),
+                ("workflow", workflow.as_str()),
+                ("constraints", constraints.as_str()),
+            ],
+        ) {
+            errs.push(e);
+        }
+        if has_comp {
+            if let Err(e) = wpa_engine::domain::set_components(&path, &comps) {
+                errs.push(e);
+            }
+        }
+        if has_skill {
+            if let Err(e) = wpa_engine::domain::set_skills(&path, &skills) {
+                errs.push(e);
+            }
+        }
+        if !errs.is_empty() {
+            toast(&self.window, format!("保存失败：{}", errs.join("；")));
+            return;
+        }
+        self.clear_page_drafts();
+        self.rebuild();
+        toast(&self.window, "领域已保存");
+    }
+
+    /// 空间页提交：没改的字段沿用工作区当前值（不因为前端没回传就清空）。
+    fn save_space_page(&mut self) {
+        let Some(name) = self.sel.space.clone().filter(|s| !s.is_empty()) else {
+            toast(&self.window, "先点一行「编辑」选中空间");
+            return;
+        };
+        let Some(w) = self.ws.as_ref().and_then(|ws| ws.get(&name)) else {
+            toast(&self.window, format!("空间不存在：{name}"));
+            return;
+        };
+        let cwd = self.draft_or("cwd", &w.cwd);
+        let whitelist = self.draft_or("whitelist", &w.plugins.join("\n"));
+        let permission = self.draft_or(
+            "permission",
+            if w.unrestricted { "unrestricted" } else { "global" },
+        );
+        let sandbox = self.draft_or(
+            "sandbox",
+            match w.sandbox_enabled {
+                Some(true) => "on",
+                _ => "off",
+            },
+        );
+        let high_risk = self.draft_or(
+            "high_risk",
+            match w.allow_high_risk {
+                Some(true) => "on",
+                Some(false) => "off",
+                None => "domain",
+            },
+        );
+        self.clear_page_drafts();
+        self.handle(Cmd::SpaceSave {
+            name,
+            cwd,
+            whitelist,
+            permission,
+            sandbox,
+            high_risk,
+        });
+    }
+
+    /// 模型页提交：密钥显示为圆点时表示"不改"，沿用旧值。
+    fn save_model_page(&mut self) {
+        let Some(sel) = self.sel.model.clone() else {
+            toast(&self.window, "先点「编辑」或右上角「新建」");
+            return;
+        };
+        let editing = !sel.is_empty();
+        let old = self.cfg.llm.profiles.iter().find(|p| p.name == sel).cloned();
+        let g = |f: fn(&base_llm::LlmProfile) -> String| old.as_ref().map(f).unwrap_or_default();
+
+        let name = if editing { sel.clone() } else { self.take_draft("name") };
+        let driver = self.draft_or("driver", &if editing { g(|p| p.driver.clone()) } else { "openai".into() });
+        let base_url = self.draft_or("base_url", &g(|p| p.base_url.clone()));
+        let model = self.draft_or("model", &g(|p| p.model.clone()));
+        let key = {
+            let d = self.draft_or("api_key", "••••••");
+            if d == "••••••" {
+                old.as_ref().and_then(|p| p.api_key.clone()).unwrap_or_default()
+            } else {
+                d
+            }
+        };
+        let ctx = self.draft_or("context_window", &g(|p| p.context_window.unwrap_or(32_000).to_string()));
+        let tools_ok = self.draft_or("supports_tools", "true").trim() == "true";
+        let vision = self.draft_or("vision", "false").trim() == "true";
+        let enabled = self.draft_or("enabled", "true").trim() == "true";
+
+        self.clear_page_drafts();
+        self.sel.model = None;
+        self.handle(Cmd::SaveModel {
+            name,
+            driver,
+            base_url,
+            model,
+            api_key: key,
+            ctx,
+            tools_ok,
+            vision,
+            enabled,
+        });
+    }
+
     fn page_action(&mut self, action: &str, key: &str) {
         match action {
             "session.new" => self.handle(Cmd::NewSession),
@@ -1354,6 +1300,68 @@ impl Engine {
                     );
                 }
             }
+            // ---- 领域页 ----
+            // 编辑型页面的统一套路：先"选中"，页面按选中项现拼（表单值预填），
+            // 提交时才写盘。没有"改一半自动落盘"——领域/空间/档案改错一条，
+            // 下次装配整页就歪了。
+            "domain.edit" => {
+                self.sel.domain = Some(key.to_string());
+                self.apply_snapshot();
+            }
+            "domain.activate" => self.handle(Cmd::SwitchDomain(key.to_string())),
+            "domain.delete" => self.handle(Cmd::DomainRemove(key.to_string())),
+            "domain.create" => {
+                let id = self.take_draft("id");
+                let name = self.take_draft("name");
+                if id.trim().is_empty() {
+                    toast(&self.window, "先填领域 id");
+                } else {
+                    self.sel.domain = None;
+                    self.handle(Cmd::DomainCreate { id, name });
+                }
+            }
+            "domain.save" => self.save_domain_page(),
+            // ---- 空间页 ----
+            "space.edit" => {
+                self.sel.space = Some(key.to_string());
+                self.apply_snapshot();
+            }
+            "space.activate" => self.handle(Cmd::SwitchSpace(key.to_string())),
+            "space.delete" => self.handle(Cmd::RemoveSpace(key.to_string())),
+            "space.pick-dir" => self.handle(Cmd::SpacePick(key.to_string())),
+            "space.init-dir" => self.handle(Cmd::InitSpaceDir(key.to_string())),
+            "space.open-dir" => self.handle(Cmd::OpenSpaceDir(key.to_string())),
+            "space.create" => {
+                let name = self.take_draft("name");
+                let note = self.take_draft("note");
+                if name.trim().is_empty() {
+                    toast(&self.window, "先填空间名");
+                } else {
+                    self.sel.space = None;
+                    self.handle(Cmd::CreateSpace { name, note });
+                }
+            }
+            "space.save" => self.save_space_page(),
+            // ---- 模型页 ----
+            "model.new" => {
+                self.sel.model = Some(String::new());
+                self.apply_snapshot();
+            }
+            "model.edit" => {
+                self.sel.model = Some(key.to_string());
+                self.apply_snapshot();
+            }
+            "model.use" => self.handle(Cmd::UseModel(key.to_string())),
+            "model.test" => self.handle(Cmd::TestModel(key.to_string())),
+            "model.delete" => {
+                self.sel.model = None;
+                self.handle(Cmd::DeleteModel(key.to_string()));
+            }
+            "model.save" => self.save_model_page(),
+            // ---- 配置页 ----
+            // 开关类字段也走草稿：点一下不落盘，点本卡「保存」才写——
+            // 否则误点一个沙箱开关就立刻生效，回滚还得再点一次。
+            "config.save" => self.save_config_page(),
             other => {
                 push_trace(
                     &self.window,
@@ -1367,7 +1375,6 @@ impl Engine {
             }
         }
     }
-
     fn handle(&mut self, cmd: Cmd) {
         match cmd {
             Cmd::Send(text) => self.send_turn(text),
@@ -1407,6 +1414,11 @@ impl Engine {
                 self.page_drafts.insert(k, value);
             }
             Cmd::PageSubmit(action) => self.page_action(&action, ""),
+            Cmd::PagePick { key, path } => {
+                let k = self.draft_key(&key);
+                self.page_drafts.insert(k, path);
+                self.apply_snapshot();
+            }
             Cmd::SetTheme(dark) => {
                 self.cfg.app.theme = if dark { "dark".into() } else { "light".into() };
                 ui_set(&self.window, move |app| app.set_is_dark(dark));
@@ -1424,10 +1436,6 @@ impl Engine {
                     open_in_explorer(dir, &self.window);
                 }
             }
-            Cmd::SetField { key, value } | Cmd::DraftField { key, value } => {
-                self.set_field(&key, &value)
-            }
-            Cmd::SetFieldPath { key, path } => self.set_field(&key, &path),
             Cmd::SaveConfig => {
                 let errs = self.cfg.validate();
                 if !errs.is_empty() {
@@ -1473,23 +1481,8 @@ impl Engine {
             Cmd::SwitchSpace(name) => self.switch_space(&name),
             Cmd::CreateSpace { name, note } => self.create_space(&name, &note),
             Cmd::RemoveSpace(name) => self.remove_space(&name),
-            Cmd::SpacePick(name) => {
-                self.space_group_edit = self
-                    .ws
-                    .as_ref()
-                    .and_then(|w| w.get(&name))
-                    .map(|w| w.plugins.clone())
-                    .unwrap_or_default();
-                self.apply_snapshot();
-            }
-            Cmd::SpaceToggleGroup(id) => {
-                if let Some(i) = self.space_group_edit.iter().position(|g| g == &id) {
-                    self.space_group_edit.remove(i);
-                } else {
-                    self.space_group_edit.push(id);
-                }
-                self.apply_snapshot();
-            }
+            // 选目录只影响表单草稿；这里重下一遍页面让新路径显示出来。
+            Cmd::SpacePick(_) => self.apply_snapshot(),
             Cmd::SpaceSave {
                 name,
                 cwd,
@@ -1532,46 +1525,20 @@ impl Engine {
                 );
             }
             Cmd::SwitchDomain(id) => {
+                // 界面下拉给的是显示名，表格行给的是 id：两种都收，统一归一成 id。
+                let root = self.cfg.domains_root();
+                let rows = wpa_engine::domain::list(&root, &self.cfg.domain.active);
+                let id = rows
+                    .iter()
+                    .find(|r| r.id == id)
+                    .or_else(|| rows.iter().find(|r| r.name == id))
+                    .map(|r| r.id.clone())
+                    .unwrap_or(id);
                 self.cfg.domain.active = id.clone();
                 self.save_config_quiet();
-                self.domain_edit = None;
                 self.rebuild();
                 toast(&self.window, format!("已切换到领域：{id}"));
             }
-            Cmd::DomainPick(i) => {
-                let rows =
-                    wpa_engine::domain::list(&self.cfg.domains_root(), &self.cfg.domain.active);
-                if let Some(r) = rows.get(i) {
-                    self.domain_edit = Some((r.id.clone(), r.component_ids.clone()));
-                }
-                self.apply_snapshot();
-            }
-            Cmd::DomainToggleGroup(g) => {
-                if let Some((_, groups)) = &mut self.domain_edit {
-                    if let Some(i) = groups.iter().position(|x| x == &g) {
-                        groups.remove(i);
-                    } else {
-                        groups.push(g);
-                    }
-                }
-                self.apply_snapshot();
-            }
-            Cmd::DomainSaveGroups => {
-                if let Some((id, groups)) = self.domain_edit.clone() {
-                    let path = self.cfg.domains_root().join(&id).join("domain.toml");
-                    match wpa_engine::domain::set_components(&path, &groups) {
-                        Ok(()) => {
-                            self.domain_edit = None;
-                            self.rebuild();
-                            toast(&self.window, "领域已保存");
-                        }
-                        Err(e) => toast(&self.window, format!("保存失败：{e}")),
-                    }
-                } else {
-                    toast(&self.window, "先选中一个领域再保存");
-                }
-            }
-            Cmd::DomainToggleSkill(name) => self.toggle_domain_skill(&name),
             Cmd::DomainCreate { id, name } => {
                 match wpa_engine::domain::create_domain(&self.cfg.domains_root(), &id, &name) {
                     Ok(()) => {
@@ -1588,15 +1555,6 @@ impl Engine {
                         toast(&self.window, format!("已删除领域：{id}"));
                     }
                     Err(e) => toast(&self.window, format!("删除失败：{e}")),
-                }
-            }
-            Cmd::DomainSummarySave { id, summary } => {
-                match wpa_engine::domain::set_summary(&self.cfg.domains_root(), &id, &summary) {
-                    Ok(()) => {
-                        self.apply_snapshot();
-                        toast(&self.window, "领域概要已保存");
-                    }
-                    Err(e) => toast(&self.window, format!("保存失败：{e}")),
                 }
             }
             Cmd::DomainSaveAll {
@@ -1618,35 +1576,6 @@ impl Engine {
                     }
                     Err(e) => toast(&self.window, format!("保存失败：{e}")),
                 }
-            }
-            Cmd::DomainAiGenerate { id, summary } => self.ai_generate_domain(&id, &summary),
-            Cmd::DomainKbAddRow | Cmd::DomainKbRemoveRow(_) => {
-                toast(
-                    &self.window,
-                    "知识库声明在 domain.toml 的 [[kb]] 里编辑；保存后重新装配即生效",
-                );
-            }
-            Cmd::DomainKbSave(_) => {
-                toast(&self.window, "知识库声明请在 domain.toml 里编辑（组件读取 fs_roots）");
-            }
-            Cmd::DomainExtAdd { .. } | Cmd::DomainExtRemove(_) => {
-                toast(
-                    &self.window,
-                    "外部工具已停止支持；需要新能力请写成 wasm 组件",
-                );
-            }
-            Cmd::OpenGenSpec => {
-                let path = match wpa_engine::domain::ensure_gen_spec(&self.cfg.data_root()) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        toast(&self.window, format!("生成规格书失败：{e}"));
-                        return;
-                    }
-                };
-                if let Some(dir) = path.parent() {
-                    open_in_explorer(dir, &self.window);
-                }
-                toast(&self.window, format!("领域生成规格书：{}", path.display()));
             }
             Cmd::OpenSkillsDir => {
                 let dir = self.cfg.data_root().join("skills");
@@ -1679,48 +1608,14 @@ impl Engine {
                     _ => toast(&self.window, format!("档案 {name} 未配置 base_url")),
                 }
             }
+            // 编辑/新建档案不再开浮层：把选中态一设，页内表单自然会带值重下。
             Cmd::EditModel(name) => {
-                if let Some(p) = self.cfg.llm.profiles.iter().find(|p| p.name == name) {
-                    let (n, d, u, m, k, c, t, v, e) = (
-                        p.name.clone(),
-                        p.driver.clone(),
-                        p.base_url.clone(),
-                        p.model.clone(),
-                        p.api_key.clone().unwrap_or_default(),
-                        p.context_window.unwrap_or(32_000).to_string(),
-                        p.supports_tools.unwrap_or(true),
-                        p.supports_vision.unwrap_or(false),
-                        p.enabled,
-                    );
-                    ui_set(&self.window, move |app| {
-                        app.set_md_name(n.into());
-                        app.set_md_driver(d.into());
-                        app.set_md_url(u.into());
-                        app.set_md_model(m.into());
-                        app.set_md_key(k.into());
-                        app.set_md_ctx(c.into());
-                        app.set_md_tools(t);
-                        app.set_md_vision(v);
-                        app.set_md_enabled(e);
-                        app.set_md_new(false);
-                        app.set_md_open(true);
-                    });
-                }
+                self.sel.model = Some(name);
+                self.apply_snapshot();
             }
             Cmd::NewModel => {
-                ui_set(&self.window, |app| {
-                    app.set_md_name("".into());
-                    app.set_md_driver("openai".into());
-                    app.set_md_url("".into());
-                    app.set_md_model("".into());
-                    app.set_md_key("".into());
-                    app.set_md_ctx("32000".into());
-                    app.set_md_tools(true);
-                    app.set_md_vision(false);
-                    app.set_md_enabled(true);
-                    app.set_md_new(true);
-                    app.set_md_open(true);
-                });
+                self.sel.model = Some(String::new());
+                self.apply_snapshot();
             }
             Cmd::SaveModel {
                 name,
@@ -1944,7 +1839,6 @@ impl Engine {
         };
         match ws.switch(name) {
             Ok(_) => {
-                self.space_group_edit.clear();
                 self.rebuild();
                 toast(&self.window, format!("已切换到空间：{name}"));
             }
@@ -2024,7 +1918,6 @@ impl Engine {
         };
         match ws.update(w) {
             Ok(()) => {
-                self.space_group_edit.clear();
                 self.rebuild();
                 toast(&self.window, "空间已保存");
             }
@@ -2035,91 +1928,6 @@ impl Engine {
     // -----------------------------------------------------------------------
     // 领域 / 技能 / 模型
     // -----------------------------------------------------------------------
-
-    fn toggle_domain_skill(&mut self, name: &str) {
-        // 改哪个领域：优先编辑态选中的，否则当前激活的
-        let id = match &self.domain_edit {
-            Some((id, _)) => id.clone(),
-            None => self.cfg.domain.active.clone(),
-        };
-        if id.trim().is_empty() {
-            toast(&self.window, "没有选中领域");
-            return;
-        }
-        let dir = self.cfg.domains_root().join(&id);
-        let path = dir.join("domain.toml");
-        let mut skills = wpa_engine::domain::load(&dir)
-            .map(|p| p.manifest.skills)
-            .unwrap_or_default();
-        if let Some(i) = skills.iter().position(|s| s == name) {
-            skills.remove(i);
-        } else {
-            skills.push(name.to_string());
-        }
-        match wpa_engine::domain::set_skills(&path, &skills) {
-            Ok(()) => {
-                self.rebuild();
-                toast(&self.window, format!("领域 {id} 的技能引用已更新"));
-            }
-            Err(e) => toast(&self.window, format!("保存失败：{e}")),
-        }
-    }
-
-    /// AI 生成领域说明书（一次模型调用，不走 Agent 主循环）。
-    fn ai_generate_domain(&mut self, id: &str, summary: &str) {
-        let dir = self.cfg.domains_root().join(id);
-        let Ok(pack) = wpa_engine::domain::load(&dir) else {
-            toast(&self.window, format!("领域 {id} 装载失败"));
-            return;
-        };
-        if summary.trim().is_empty() {
-            toast(&self.window, "先写一句这个领域是干什么的，再让模型展开");
-            return;
-        }
-        let spec = wpa_engine::domain::ensure_gen_spec(&self.cfg.data_root())
-            .and_then(|p| std::fs::read_to_string(&p).map_err(|e| e.to_string()))
-            .unwrap_or_default();
-        let (sys, user) = wpa_engine::domain::gen_prompt(&pack, summary, &spec);
-        let chain = self.cfg.llm.resolve_chain(self.cfg.llm.active.as_deref());
-        let (provider, _w) = wpa_engine::llm::FallbackProvider::build(&chain);
-        let Some(provider) = provider else {
-            toast(&self.window, "没有可用模型：先到「模型」页配一个档案");
-            return;
-        };
-        let msgs = vec![
-            base_llm::ChatMessage {
-                role: base_llm::ChatRole::System,
-                content: sys,
-                tool_calls: None,
-                tool_call_id: None,
-            },
-            base_llm::ChatMessage {
-                role: base_llm::ChatRole::User,
-                content: user,
-                tool_calls: None,
-                tool_call_id: None,
-            },
-        ];
-        ui_set(&self.window, |app| app.set_ai_busy(true));
-        let out = self.rt.block_on(provider.complete(&msgs, &[]));
-        ui_set(&self.window, |app| app.set_ai_busy(false));
-        match out {
-            Ok(c) => {
-                let text = c.content.unwrap_or_default();
-                match wpa_engine::domain::extract_json_object(&text) {
-                    Ok(v) => match wpa_engine::domain::apply_generated(&dir, &v) {
-                        Ok(rep) => {
-                            self.rebuild();
-                            toast(&self.window, rep.describe());
-                        }
-                        Err(e) => toast(&self.window, format!("写入领域失败：{e}")),
-                    },
-                    Err(e) => toast(&self.window, format!("模型返回的不是可用的 JSON：{e}")),
-                }
-            }
-            Err(e) => toast(&self.window, format!("模型调用失败：{e}")),
-        }
-    }
 
     /// 能力页/工具页选中一条：把详情填进右栏。
     fn describe_tool(&mut self, name: &str) {
@@ -2402,7 +2210,6 @@ impl Engine {
         }
         self.save_config_quiet();
         self.rebuild();
-        ui_set(&self.window, |app| app.set_md_open(false));
         toast(&self.window, format!("档案 {name} 已保存"));
     }
 
@@ -2512,9 +2319,25 @@ fn active_model_name(cfg: &AppConfig) -> String {
         .unwrap_or_else(|| cfg.llm.model.clone())
 }
 
-/// 领域声明的组能装配出多少工具（与装配期展开口径一致：组内工具数）。
-fn self_tool_count(snap: &wpa_engine::Snapshot, groups: &[String]) -> usize {
-    wpa_engine::snapshot::tool_surface(&snap.tools, groups)
+/// 把未提交的草稿盖回页面声明。
+///
+/// 页面内容是 Rust 侧现拼的，重下（换选中项、选完路径）就会回到"已保存的值"。
+/// 草稿是唯一的用户输入真相，所以重下时必须盖一遍。
+fn overlay_drafts(
+    pages: &mut [wpa_ui_model::PageSpec],
+    drafts: &std::collections::HashMap<String, String>,
+) {
+    for p in pages.iter_mut() {
+        for b in p.blocks.iter_mut() {
+            if let wpa_ui_model::Block::Form { fields, .. } = b {
+                for f in fields.iter_mut() {
+                    if let Some(v) = drafts.get(&format!("{}::{}", p.id, f.key)) {
+                        f.value = v.clone();
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// `base-store` 的会话记录 → 界面行。
@@ -2543,33 +2366,6 @@ fn skill_state(s: &wpa_engine::SkillRow) -> String {
         "已启用".into()
     }
 }
-
-/// `FieldKind` → 界面控件类型字符串（`.slint` 的 `CfgItem.kind`）。
-fn field_kind_str(k: &FieldKind) -> &'static str {
-    match k {
-        FieldKind::Bool => "bool",
-        FieldKind::Int { .. } => "int",
-        FieldKind::Slider { .. } => "slider",
-        FieldKind::Float { .. } => "float",
-        FieldKind::Text => "text",
-        FieldKind::Secret => "secret",
-        FieldKind::Path { .. } => "path",
-        FieldKind::Enum { .. } => "enum",
-        FieldKind::Pick { .. } => "pick",
-        FieldKind::Action { .. } => "action",
-        FieldKind::List => "list",
-    }
-}
-
-/// 下拉候选项：枚举取静态表，动态来源按配置实时解析。
-fn field_options(k: &FieldKind, cfg: &AppConfig) -> Vec<String> {
-    match k {
-        FieldKind::Enum { options } => options.iter().map(|s| (*s).to_string()).collect(),
-        FieldKind::Pick { from } | FieldKind::Action { from } => from.options(cfg),
-        _ => Vec::new(),
-    }
-}
-
 
 fn now_ms() -> u64 {
     std::time::SystemTime::now()

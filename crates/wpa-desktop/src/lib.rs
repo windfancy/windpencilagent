@@ -8,7 +8,7 @@ pub mod render;
 
 use std::path::PathBuf;
 
-use slint::{ComponentHandle, Model};
+use slint::ComponentHandle;
 
 use engine_thread::Cmd;
 
@@ -121,40 +121,7 @@ fn run_inner(config_path: PathBuf) -> anyhow::Result<()> {
         });
     }
     // 空间
-    {
-        let h = handle.tx.clone();
-        app.on_space_switch(move |name| {
-            let _ = h.send(Cmd::SwitchSpace(name.to_string()));
-        });
-    }
-    {
-        let h = handle.tx.clone();
-        app.on_space_create(move |name, note| {
-            let _ = h.send(Cmd::CreateSpace {
-                name: name.to_string(),
-                note: note.to_string(),
-            });
-        });
-    }
-    {
-        let h = handle.tx.clone();
-        app.on_space_remove(move |name| {
-            let _ = h.send(Cmd::RemoveSpace(name.to_string()));
-        });
-    }
     // 模型
-    {
-        let h = handle.tx.clone();
-        app.on_model_use(move |name| {
-            let _ = h.send(Cmd::UseModel(name.to_string()));
-        });
-    }
-    {
-        let h = handle.tx.clone();
-        app.on_model_test(move |name| {
-            let _ = h.send(Cmd::TestModel(name.to_string()));
-        });
-    }
     // 记忆
     // 外观（先本地生效，再落盘）
     {
@@ -186,31 +153,7 @@ fn run_inner(config_path: PathBuf) -> anyhow::Result<()> {
         });
     }
     // 内置能力配置卡片：按钮/开关即时落盘（无效值会被引擎拒绝并在提示条说明原因）
-    {
-        let h = handle.tx.clone();
-        app.on_cfg_edit(move |key, value| {
-            let _ = h.send(Cmd::SetField {
-                key: key.to_string(),
-                value: value.to_string(),
-            });
-        });
-    }
     // 文本/列表逐字草稿：只进内存，点「保存配置」统一落盘
-    {
-        let h = handle.tx.clone();
-        app.on_cfg_draft(move |key, value| {
-            let _ = h.send(Cmd::DraftField {
-                key: key.to_string(),
-                value: value.to_string(),
-            });
-        });
-    }
-    {
-        let h = handle.tx.clone();
-        app.on_cfg_save(move || {
-            let _ = h.send(Cmd::SaveConfig);
-        });
-    }
     {
         let h = handle.tx.clone();
         app.on_open_config(move || {
@@ -237,62 +180,8 @@ fn run_inner(config_path: PathBuf) -> anyhow::Result<()> {
         });
     }
     // 模型档案编辑（P0-6）
-    {
-        let h = handle.tx.clone();
-        app.on_model_new(move || {
-            let _ = h.send(Cmd::NewModel);
-        });
-    }
-    {
-        let h = handle.tx.clone();
-        app.on_model_edit(move |n| {
-            let _ = h.send(Cmd::EditModel(n.to_string()));
-        });
-    }
-    {
-        let h = handle.tx.clone();
-        app.on_model_delete(move |n| {
-            let _ = h.send(Cmd::DeleteModel(n.to_string()));
-        });
-    }
-    {
-        let h = handle.tx.clone();
-        let weak = app.as_weak();
-        app.on_model_save(move || {
-            let Some(app) = weak.upgrade() else { return };
-            let _ = h.send(Cmd::SaveModel {
-                name: app.get_md_name().to_string(),
-                driver: app.get_md_driver().to_string(),
-                base_url: app.get_md_url().to_string(),
-                model: app.get_md_model().to_string(),
-                api_key: app.get_md_key().to_string(),
-                ctx: app.get_md_ctx().to_string(),
-                tools_ok: app.get_md_tools(),
-                vision: app.get_md_vision(),
-                enabled: app.get_md_enabled(),
-            });
-        });
-    }
     // 领域页组绑定
-    {
-        let h = handle.tx.clone();
-        app.on_domain_pick(move |i| {
-            let _ = h.send(Cmd::DomainPick(i as usize));
-        });
-    }
-    {
-        let h = handle.tx.clone();
-        app.on_domain_toggle_group(move |g| {
-            let _ = h.send(Cmd::DomainToggleGroup(g.to_string()));
-        });
-    }
     // 领域页：技能引用（点 chip 即写 domain.toml）
-    {
-        let h = handle.tx.clone();
-        app.on_domain_toggle_skill(move |n| {
-            let _ = h.send(Cmd::DomainToggleSkill(n.to_string()));
-        });
-    }
     // 能力页：技能包导入 / 删除 / 打开目录
     {
         let h = handle.tx.clone();
@@ -334,18 +223,6 @@ fn run_inner(config_path: PathBuf) -> anyhow::Result<()> {
             });
         });
     }
-    {
-        let h = handle.tx.clone();
-        app.on_open_gen_spec(move || {
-            let _ = h.send(Cmd::OpenGenSpec);
-        });
-    }
-    {
-        let h = handle.tx.clone();
-        app.on_domain_save_groups(move || {
-            let _ = h.send(Cmd::DomainSaveGroups);
-        });
-    }
     // 能力页注册表操作（启用/禁用/安装/卸载 → 写 registry.toml + 重新装配）
     {
         let h = handle.tx.clone();
@@ -362,19 +239,7 @@ fn run_inner(config_path: PathBuf) -> anyhow::Result<()> {
         });
     }
     // 切换领域（写配置 + 重新装配）
-    {
-        let h = handle.tx.clone();
-        app.on_domain_switch(move |id| {
-            let _ = h.send(Cmd::SwitchDomain(id.to_string()));
-        });
-    }
     // 重新装配（装了新包 / 手工改了清单后重读）
-    {
-        let h = handle.tx.clone();
-        app.on_tree_reload(move || {
-            let _ = h.send(Cmd::ReloadTree);
-        });
-    }
     // 组管理：主动扫描发现（自举 → 扫描 → 对账 → 落盘 → 重新装配）
     {
         let h = handle.tx.clone();
@@ -398,19 +263,9 @@ fn run_inner(config_path: PathBuf) -> anyhow::Result<()> {
     }
     {
         let h = handle.tx.clone();
-        let weak = app.as_weak();
         app.on_domain_select(move |name| {
-            // 下拉给的是领域显示名，按名字从界面持有的 domains 里查 id 再切
-            let id = weak.upgrade()
-                .and_then(|a| {
-                    let model = a.get_domains();
-                    (0..model.row_count())
-                        .filter_map(|i| model.row_data(i))
-                        .find(|d| d.name == name)
-                        .map(|d| d.id.to_string())
-                })
-                .unwrap_or_else(|| name.to_string());
-            let _ = h.send(Cmd::SwitchDomain(id));
+            // 下拉给的是显示名；名字→id 的归一放在引擎里做（界面不再持有领域表）
+            let _ = h.send(Cmd::SwitchDomain(name.to_string()));
         });
     }
     {
@@ -423,190 +278,30 @@ fn run_inner(config_path: PathBuf) -> anyhow::Result<()> {
     }
     // 任务看板
     // 空间编辑 + 目录浏览
-    {
-        let h = handle.tx.clone();
-        let weak = app.as_weak();
-        app.on_space_save(move |name| {
-            let Some(a) = weak.upgrade() else { return };
-            let _ = h.send(Cmd::SpaceSave {
-                name: name.to_string(),
-                cwd: a.get_edit_cwd().to_string(),
-                whitelist: a.get_edit_whitelist().to_string(),
-                permission: a.get_edit_permission().to_string(),
-                sandbox: a.get_edit_sandbox().to_string(),
-                high_risk: a.get_edit_high_risk().to_string(),
-            });
-        });
-    }
-    {
-        let weak = app.as_weak();
-        app.on_pick_dir(move |key| {
-            let Some(p) = native_dialog::pick_dir("选择目录") else { return };
-            if let Some(a) = weak.upgrade() {
-                if key == "space-cwd" {
-                    a.set_edit_cwd(p.into());
-                }
-            }
-        });
-    }
     // 空间工具组勾选（按组授权）
-    {
-        let h = handle.tx.clone();
-        app.on_space_pick(move |name| { let _ = h.send(Cmd::SpacePick(name.to_string())); });
-    }
-    {
-        let h = handle.tx.clone();
-        app.on_space_group_toggle(move |id| { let _ = h.send(Cmd::SpaceToggleGroup(id.to_string())); });
-    }
     // 工作区：打开目录 / 初始化骨架
-    {
-        let h = handle.tx.clone();
-        app.on_open_workspace_dir(move |name| { let _ = h.send(Cmd::OpenSpaceDir(name.to_string())); });
-    }
-    {
-        let h = handle.tx.clone();
-        app.on_init_workspace_dir(move |name| { let _ = h.send(Cmd::InitSpaceDir(name.to_string())); });
-    }
     // 会话管理
     {
         let h = handle.tx.clone();
         app.on_session_list(move |filter| { let _ = h.send(Cmd::SessionList(filter.to_string())); });
-    }
-    {
-        let h = handle.tx.clone();
-        app.on_session_open(move |id| { let _ = h.send(Cmd::SessionOpen(id.to_string())); });
     }
     // 会话预览：只读拉取消息，不动当前对话
     {
         let h = handle.tx.clone();
         app.on_preview_session(move |id| { let _ = h.send(Cmd::SessionView(id.to_string())); });
     }
-    {
-        let h = handle.tx.clone();
-        app.on_session_delete(move |id| { let _ = h.send(Cmd::SessionDelete(id.to_string())); });
-    }
-    {
-        let h = handle.tx.clone();
-        app.on_session_export(move |id| { let _ = h.send(Cmd::SessionExport(id.to_string())); });
-    }
-    {
-        let h = handle.tx.clone();
-        app.on_session_recall(move |id| { let _ = h.send(Cmd::SessionRecall(id.to_string())); });
-    }
     // 领域 CRUD + 文件编辑
-    {
-        let h = handle.tx.clone();
-        app.on_domain_create(move |id, name| { let _ = h.send(Cmd::DomainCreate { id: id.to_string(), name: name.to_string() }); });
-    }
-    {
-        let h = handle.tx.clone();
-        app.on_domain_remove(move |id| { let _ = h.send(Cmd::DomainRemove(id.to_string())); });
-    }
     // 领域说明书三段一起保存
-    {
-        let h = handle.tx.clone();
-        app.on_dom_save_all(move |id, persona, workflow, constraints| {
-            let _ = h.send(Cmd::DomainSaveAll {
-                id: id.to_string(),
-                persona: persona.to_string(),
-                workflow: workflow.to_string(),
-                constraints: constraints.to_string(),
-            });
-        });
-    }
     // 知识库整表编辑：加一行 / 删一行 / 保存全部。
     // Slint 侧有这三个 callback 并已转发到主窗口，但这里必须再接一次 on_* 绑定，
     // 否则按钮点了只是调一个空回调——消息永远发不到引擎线程。
-    {
-        let h = handle.tx.clone();
-        app.on_kb_add_row(move || { let _ = h.send(Cmd::DomainKbAddRow); });
-    }
-    {
-        let h = handle.tx.clone();
-        app.on_kb_remove_row(move |i| { let _ = h.send(Cmd::DomainKbRemoveRow(i as usize)); });
-    }
-    {
-        let h = handle.tx.clone();
-        app.on_kb_save(move |id| { let _ = h.send(Cmd::DomainKbSave(id.to_string())); });
-    }
     // 领域私有外部工具：加 exe / 加声明式目录 / 移除
     //
     // 「加」要弹文件/目录选择器。选择器必须在 UI 线程弹（模态对话框属于窗口系统），
     // 而落盘在引擎线程。所以这里选完路径再发命令，使用说明从 UI 属性里取。
-    {
-        let h = handle.tx.clone();
-        let weak = app.as_weak();
-        app.on_ext_add_exe(move || {
-            let Some(app) = weak.upgrade() else { return };
-            let picked = crate::native_dialog::pick_file(
-                "选择要登记的外部程序",
-                Some("可执行文件\0*.exe\0所有文件\0*.*\0\0"),
-            );
-            let Some(path) = picked else { return };
-            let usage = app.get_ext_usage().to_string();
-            let _ = h.send(Cmd::DomainExtAdd {
-                kind: "exe".to_string(),
-                path,
-                usage,
-            });
-        });
-    }
-    {
-        let h = handle.tx.clone();
-        let weak = app.as_weak();
-        app.on_ext_add_dir(move || {
-            let Some(app) = weak.upgrade() else { return };
-            // 目录里要有 PnC.toml 才算声明式插件；选错由引擎报错并 toast
-            let picked = crate::native_dialog::pick_dir("选择声明式插件目录（含 PnC.toml）");
-            let Some(path) = picked else { return };
-            let usage = app.get_ext_usage().to_string();
-            let _ = h.send(Cmd::DomainExtAdd {
-                kind: "declarative".to_string(),
-                path,
-                usage,
-            });
-        });
-    }
-    {
-        let h = handle.tx.clone();
-        app.on_ext_remove(move |i| {
-            let _ = h.send(Cmd::DomainExtRemove(i as usize));
-        });
-    }
     // 领域概要保存：读 UI 里的当前文本（TextEdit 绑定在 root.dom-summary 上）
-    {
-        let h = handle.tx.clone();
-        let weak = app.as_weak();
-        app.on_save_summary(move |id, summary| {
-            let text = weak
-                .upgrade()
-                .map(|a| a.get_dom_summary().to_string())
-                .unwrap_or_else(|| summary.to_string());
-            let _ = h.send(Cmd::DomainSummarySave { id: id.to_string(), summary: text });
-        });
-    }
     // 概要字数：Slint 的 string 没有 length，编辑/切领域时由 UI 线程算好下发
-    {
-        let weak = app.as_weak();
-        app.on_summary_edited(move || {
-            if let Some(a) = weak.upgrade() {
-                let n = a.get_dom_summary().chars().count() as i32;
-                a.set_dom_summary_len(n);
-            }
-        });
-    }
     // AI 生成领域配置（用编辑框当前文本；空了才回落到已保存的概要）
-    {
-        let h = handle.tx.clone();
-        let weak = app.as_weak();
-        app.on_ai_generate(move |id| {
-            let summary = weak
-                .upgrade()
-                .map(|a| a.get_dom_summary().to_string())
-                .unwrap_or_default();
-            let _ = h.send(Cmd::DomainAiGenerate { id: id.to_string(), summary });
-        });
-    }
     // 配置路径浏览（#13.1/#16）：UI 线程同步弹原生对话框，选到的路径走 SetField
     {
         let h = handle.tx.clone();
@@ -619,7 +314,7 @@ fn run_inner(config_path: PathBuf) -> anyhow::Result<()> {
                 native_dialog::pick_file(&title, Some("可执行文件\0*.exe\0所有文件\0*.*\0\0"))
             };
             if let Some(path) = picked {
-                let _ = h.send(Cmd::SetFieldPath { key: key.to_string(), path });
+                let _ = h.send(Cmd::PagePick { key: key.to_string(), path });
             }
         });
     }

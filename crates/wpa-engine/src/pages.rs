@@ -79,6 +79,7 @@ pub const ACTIONS: &[(&str, &str)] = &[
     // —— 空间（数据在 spaces/<name>/）——
     ("space.activate", "切换"),
     ("space.create", "新建"),
+    ("space.edit", "编辑"),
     ("space.delete", "删除"),
     ("space.save", "保存"),
     ("space.pick-dir", "选目录"),
@@ -90,6 +91,7 @@ pub const ACTIONS: &[(&str, &str)] = &[
     ("model.use", "启用"),
     ("model.test", "测试"),
     ("model.new", "新建"),
+    ("model.edit", "编辑"),
     ("model.save", "保存"),
     ("model.delete", "删除"),
     // —— 组件运行时（数据在 components/ 目录）——
@@ -117,15 +119,7 @@ pub fn host_pages(snap: &Snapshot, cfg: &AppConfig) -> Vec<PageSpec> {
         domain(snap),
         space(snap),
         components(snap),
-        config_page(
-            cfg,
-            ids::CFG_MODEL,
-            "模型",
-            "可插拔的模型档案：一份档案 = 一个厂商 + 一个模型 + 凭证。",
-            "model",
-            100,
-            ConfigPage::Model,
-        ),
+        model_page(snap, cfg),
         config_page(
             cfg,
             ids::CFG_CAPABILITY,
@@ -261,17 +255,137 @@ fn domain(snap: &Snapshot) -> PageSpec {
     .action("domain.create")
     .when_empty("domains/ 下还没有领域");
 
-    // 激活领域的说明书正文：领域页的核心是"这个领域把模型当成谁"。
-    if let Some(d) = snap.domains.iter().find(|d| d.active) {
-        if !d.persona.trim().is_empty() {
-            page = page.with(Block::Text { title: "角色".into(), body: d.persona.clone() });
+    // 新建：只收 id 与显示名。组件/说明书建完再填——一次性要七八个字段的表单
+    // 会让"新建"看起来很重，而实际常用路径是"照着一个近似的改"。
+    if matches!(snap.sel.domain.as_deref(), Some("")) {
+        return page
+            .with(Block::Text {
+                title: "新建领域".into(),
+                body: "id 只能用小写字母、数字、连字符，落盘为 domains/<id>/。".into(),
+            })
+            .with(Block::form_submit(
+                vec![
+                    FormField::new("id", "领域 id", String::new(), "text"),
+                    FormField::new("name", "显示名", String::new(), "text"),
+                ],
+                "domain.create",
+            ));
+    }
+
+    // 选中项：显式选中 > 当前激活 > 第一条。
+    // 三级回落是为了"打开页面就有东西可看"，而不是必须先点一下表格。
+    let target = snap
+        .sel
+        .domain
+        .clone()
+        .or_else(|| snap.domains.iter().find(|d| d.active).map(|d| d.id.clone()))
+        .or_else(|| snap.domains.first().map(|d| d.id.clone()));
+    let Some(d) = target.as_ref().and_then(|id| snap.domains.iter().find(|x| &x.id == id)) else {
+        return page;
+    };
+
+    let title = if d.name.is_empty() { d.id.clone() } else { d.name.clone() };
+    let mut fields = vec![
+        FormField::new("persona", "角色", d.persona.clone(), "text").multiline(5),
+        FormField::new("workflow", "工作范式", d.workflow_text.clone(), "text").multiline(5),
+        FormField::new("constraints", "边界", d.constraints_text.clone(), "text").multiline(4),
+    ];
+
+    // 组件/技能引用：多选在当前渲染器里只能表达成"一组布尔字段"。
+    // 视觉上退化成复选框列表（不再是 chip），但勾选语义与写回 domain.toml 的
+    // 行为一致——这是本轮明确接受的裁剪，不是遗漏。
+    let mut comp_ids = d.components.clone();
+    for c in &snap.components {
+        if !comp_ids.contains(&c.id) {
+            comp_ids.push(c.id.clone());
         }
-        if !d.workflow_text.trim().is_empty() {
-            page = page.with(Block::Text { title: "工作范式".into(), body: d.workflow_text.clone() });
+    }
+    for id in comp_ids {
+        let on = d.components.iter().any(|x| x == &id);
+        let help = snap
+            .components
+            .iter()
+            .find(|c| c.id == id)
+            .map(|c| format!("{} 个工具 · {}", c.tools, c.world))
+            .unwrap_or_else(|| "未装载（勾着也会是空工具面）".to_string());
+        fields.push(FormField {
+            key: format!("component:{id}"),
+            label: format!("组件 {id}"),
+            value: on.to_string(),
+            kind: "boolean".into(),
+            help,
+            ..Default::default()
+        });
+    }
+    let mut skill_names = d.skills.clone();
+    for s in &snap.skills {
+        if !skill_names.contains(&s.name) {
+            skill_names.push(s.name.clone());
         }
-        if !d.constraints_text.trim().is_empty() {
-            page = page.with(Block::Text { title: "边界".into(), body: d.constraints_text.clone() });
-        }
+    }
+    for name in skill_names {
+        let on = d.skills.iter().any(|x| x == &name);
+        fields.push(FormField {
+            key: format!("skill:{name}"),
+            label: format!("技能 {name}"),
+            value: on.to_string(),
+            kind: "boolean".into(),
+            ..Default::default()
+        });
+    }
+
+    page = page.with(Block::Text {
+        title: format!("说明书 · {title}"),
+        body: "三段自然语言会被原样读进系统提示词。改完点本块下方的按钮保存。".into(),
+    });
+    page = page.with(Block::form_submit(fields, "domain.save"));
+
+    // 知识与扩展工具本版**只读**：渲染器还没有"表格加行/删行"，做成输入框
+    // 反而是个假开关。增删仍在 domains/<id>/domain.toml 里改——表里先让人看见现状。
+    if !d.kb.is_empty() {
+        page = page.with(Block::Table {
+            columns: vec![
+                Column { key: "kind".into(), label: "知识类型".into(), weight: 2 },
+                Column { key: "loc".into(), label: "位置".into(), weight: 4 },
+                Column { key: "use".into(), label: "用途".into(), weight: 4 },
+            ],
+            rows: d
+                .kb
+                .iter()
+                .map(|k| Row {
+                    key: k.index.to_string(),
+                    cells: vec![k.label.clone(), k.location.clone(), k.purpose.clone()],
+                    tone: Tone::Muted,
+                    actions: Vec::new(),
+                })
+                .collect(),
+        });
+    }
+    if !d.external.is_empty() {
+        page = page.with(Block::Table {
+            columns: vec![
+                Column { key: "name".into(), label: "扩展工具".into(), weight: 3 },
+                Column { key: "path".into(), label: "程序".into(), weight: 5 },
+                Column { key: "state".into(), label: "状态".into(), weight: 2 },
+            ],
+            rows: d
+                .external
+                .iter()
+                .map(|e| Row {
+                    key: e.index.to_string(),
+                    cells: vec![
+                        e.name.clone(),
+                        e.path.clone(),
+                        if e.exists { "就绪".into() } else { "找不到程序".into() },
+                    ],
+                    tone: if e.exists { Tone::Ok } else { Tone::Error },
+                    actions: Vec::new(),
+                })
+                .collect(),
+        });
+    }
+    if !d.error.is_empty() {
+        page = page.with(Block::Text { title: "装载失败".into(), body: d.error.clone() });
     }
     page
 }
@@ -305,7 +419,7 @@ fn domain_row(d: &DomainCardRow) -> Row {
 }
 
 fn space(snap: &Snapshot) -> PageSpec {
-    PageSpec::host(
+    let mut page = PageSpec::host(
         ids::SPACE,
         "空间",
         "工作区：每个空间独立目录、独立工具白名单。切换即重建装配。",
@@ -322,7 +436,84 @@ fn space(snap: &Snapshot) -> PageSpec {
         rows: snap.spaces.iter().map(space_row).collect(),
     })
     .action("space.create")
-    .when_empty("还没有工作区")
+    .when_empty("还没有工作区");
+
+    // 新建：名称即目录名，工作目录可以先空着（空 = 用空间自己的数据目录）。
+    if matches!(snap.sel.space.as_deref(), Some("")) {
+        return page
+            .with(Block::Text {
+                title: "新建空间".into(),
+                body: "空间名会作为目录名；工作目录建完在下方「编辑」里设。".into(),
+            })
+            .with(Block::form_submit(
+                vec![
+                    FormField::new("name", "空间名", String::new(), "text"),
+                    FormField::new("note", "说明", String::new(), "text"),
+                ],
+                "space.create",
+            ));
+    }
+
+    let target = snap
+        .sel
+        .space
+        .clone()
+        .or_else(|| snap.spaces.iter().find(|s| s.active).map(|s| s.name.clone()));
+    let Some(s) = target.as_ref().and_then(|n| snap.spaces.iter().find(|x| &x.name == n)) else {
+        return page;
+    };
+
+    page = page.with(Block::Text {
+        title: format!("空间 · {}", s.name),
+        body: if s.active {
+            "这是当前空间：保存后会重建装配（工具面重新计算）。".to_string()
+        } else {
+            "不是当前空间：保存后，下次切过来时生效。".to_string()
+        },
+    });
+    page.with(Block::form_submit(
+        vec![
+            // 名称是身份：改名等于换一个空间，所以编辑态只读。
+            FormField {
+                key: "name".into(),
+                label: "空间名".into(),
+                value: s.name.clone(),
+                kind: "text".into(),
+                readonly: true,
+                help: "空间名是目录名，不可在此改名".into(),
+                ..Default::default()
+            },
+            FormField::new("cwd", "工作目录", s.cwd.clone(), "path"),
+            FormField::new("whitelist", "工具白名单", s.whitelist.join("\n"), "items").multiline(4),
+            FormField {
+                key: "permission".into(),
+                label: "权限模式".into(),
+                value: s.permission.clone(),
+                kind: "choice".into(),
+                options: vec!["global".into(), "unrestricted".into()],
+                help: "global = 继承全局授权；unrestricted = 完全访问".into(),
+                ..Default::default()
+            },
+            FormField {
+                key: "sandbox".into(),
+                label: "沙箱".into(),
+                value: s.sandbox.clone(),
+                kind: "choice".into(),
+                options: vec!["off".into(), "on".into()],
+                ..Default::default()
+            },
+            FormField {
+                key: "high_risk".into(),
+                label: "高风险工具".into(),
+                value: s.high_risk.clone(),
+                kind: "choice".into(),
+                options: vec!["domain".into(), "on".into(), "off".into()],
+                help: "domain = 跟随领域声明；on = 全部放行；off = 全部拦下".into(),
+                ..Default::default()
+            },
+        ],
+        "space.save",
+    ))
 }
 
 fn space_row(s: &SpaceRow) -> Row {
@@ -335,10 +526,12 @@ fn space_row(s: &SpaceRow) -> Row {
             if s.root.is_empty() { s.cwd.clone() } else { s.root.clone() },
         ],
         tone: if s.active { Tone::Ok } else { Tone::Muted },
-        // 切换空间会重建装配，属"重"操作；选目录与打开目录是纯本地动作。
+        // 切换空间会重建装配，属"重"操作；编辑会选中该空间让下方表单预填。
         actions: vec![
             "space.activate".into(),
-            "space.pick-dir".into(),
+            "space.edit".into(),
+            "space.init-dir".into(),
+            "space.delete".into(),
             "space.open-dir".into(),
         ],
     }
@@ -413,9 +606,177 @@ fn component_row(c: &ComponentRow) -> Row {
     }
 }
 
-/// 配置页的四个宿主页从同一张卡片表按 `ConfigPage` 过滤出来。
+/// 模型页：档案表（选/测/编/删）+ 选中档案的编辑表单 + 这一页的配置项。
 ///
-/// 一个函数画四页，是因为这四页结构完全相同（标题 + 若干卡片，卡片里是表单）。
+/// 档案不是配置项：它是一份可增删的实体，所以有独立表格与动作；
+/// 而"温度、轮数"这类是全局行为，仍走下面的卡片。
+fn model_page(snap: &Snapshot, cfg: &AppConfig) -> PageSpec {
+    let cols = vec![
+        Column { key: "name".into(), label: "档案".into(), weight: 3 },
+        Column { key: "model".into(), label: "模型".into(), weight: 3 },
+        Column { key: "ctx".into(), label: "上下文".into(), weight: 2 },
+        Column { key: "flags".into(), label: "能力".into(), weight: 3 },
+        Column { key: "state".into(), label: "状态".into(), weight: 2 },
+    ];
+    let rows: Vec<Row> = snap
+        .models
+        .iter()
+        .map(|m| {
+            let mut flags = Vec::new();
+            if m.tools_ok {
+                flags.push("工具");
+            }
+            if m.vision {
+                flags.push("视觉");
+            }
+            Row {
+                key: m.name.clone(),
+                cells: vec![
+                    m.name.clone(),
+                    m.model.clone(),
+                    m.context_window.to_string(),
+                    if flags.is_empty() { "-".into() } else { flags.join(" / ") },
+                    match (m.active, m.enabled) {
+                        (true, _) => "生效中".into(),
+                        (false, false) => "已停用".into(),
+                        _ => "待命".into(),
+                    },
+                ],
+                tone: if m.active {
+                    Tone::Ok
+                } else if !m.enabled {
+                    Tone::Muted
+                } else {
+                    Tone::Warn
+                },
+                actions: vec![
+                    "model.use".into(),
+                    "model.test".into(),
+                    "model.edit".into(),
+                    "model.delete".into(),
+                ],
+            }
+        })
+        .collect();
+
+    let mut page = PageSpec::host(
+        ids::CFG_MODEL,
+        "模型",
+        "可插拔的模型档案：一份档案 = 一个厂商 + 一个模型 + 凭证。",
+        "model",
+        order_of(ids::CFG_MODEL),
+    )
+    .with(Block::Table { columns: cols, rows })
+    // 新建档案不是"配置项"，不能塞进卡片，所以是页级动作。
+    .action("model.new")
+    .when_empty("还没有模型档案");
+
+    if let Some(sel) = snap.sel.model.as_deref() {
+        let editing = !sel.is_empty();
+        let p = cfg.llm.profiles.iter().find(|p| p.name == sel);
+        let val = |f: fn(&base_llm::LlmProfile) -> String| p.map(f).unwrap_or_default();
+        // 密钥只显示"已设置"：真值不出宿主，改的时候整串覆盖。
+        let key_shown = p
+            .and_then(|p| p.api_key.as_ref())
+            .map(|k| if k.trim().is_empty() { String::new() } else { "••••••".to_string() })
+            .unwrap_or_default();
+        let fields = vec![
+            FormField {
+                key: "name".into(),
+                label: "档案名".into(),
+                value: sel.to_string(),
+                kind: "text".into(),
+                readonly: editing,
+                help: "档案名是唯一标识；改名等于新建一条".into(),
+                ..Default::default()
+            },
+            FormField {
+                key: "driver".into(),
+                label: "驱动".into(),
+                value: if editing { val(|p| p.driver.clone()) } else { "openai".into() },
+                kind: "choice".into(),
+                options: vec!["openai".into(), "anthropic".into(), "gemini".into()],
+                ..Default::default()
+            },
+            FormField::new(
+                "base_url",
+                "接口地址",
+                if editing { val(|p| p.base_url.clone()) } else { String::new() },
+                "text",
+            ),
+            FormField::new(
+                "model",
+                "模型名",
+                if editing { val(|p| p.model.clone()) } else { String::new() },
+                "text",
+            ),
+            FormField {
+                key: "api_key".into(),
+                label: "密钥".into(),
+                value: key_shown,
+                kind: "secret".into(),
+                help: "已设置时显示为圆点；保持圆点不变 = 不改".into(),
+                ..Default::default()
+            },
+            FormField::new(
+                "context_window",
+                "上下文窗口",
+                if editing { val(|p| p.context_window.unwrap_or(32000).to_string()) } else { "32000".into() },
+                "int",
+            ),
+            FormField {
+                key: "supports_tools".into(),
+                label: "支持工具调用".into(),
+                value: if editing { val(|p| p.supports_tools.unwrap_or(true).to_string()) } else { "true".into() },
+                kind: "boolean".into(),
+                ..Default::default()
+            },
+            FormField {
+                key: "vision".into(),
+                label: "支持视觉".into(),
+                value: if editing { val(|p| p.supports_vision.unwrap_or(false).to_string()) } else { "false".into() },
+                kind: "boolean".into(),
+                ..Default::default()
+            },
+            FormField {
+                key: "enabled".into(),
+                label: "启用".into(),
+                value: if editing { val(|p| p.enabled.to_string()) } else { "true".into() },
+                kind: "boolean".into(),
+                help: "停用的档案不进 fallback 链".into(),
+                ..Default::default()
+            },
+        ];
+        page = page.with(Block::Text {
+            title: if editing { format!("编辑档案 · {sel}") } else { "新建档案".into() },
+            body: "字段值取自当前配置；保存时以表单里的为准。".into(),
+        });
+        page = page.with(Block::form_submit(fields, "model.save"));
+    } else {
+        page = page.with(Block::Text {
+            title: "编辑档案".into(),
+            body: "点表格里某一行的「编辑」在这里改；点右上角「新建」加一份。".into(),
+        });
+    }
+
+    // 这一页自己的配置项（温度、轮数等）仍按卡片渲染。
+    for card in cards() {
+        if card.page != ConfigPage::Model {
+            continue;
+        }
+        let fields: Vec<FormField> = card.fields.iter().map(|f| form_field(cfg, f)).collect();
+        page = page.with(Block::Text {
+            title: card.title.to_string(),
+            body: card.desc.to_string(),
+        });
+        page = page.with(Block::form_submit(fields, "config.save"));
+    }
+    page
+}
+
+/// 其余三个配置页从同一张卡片表按 `ConfigPage` 过滤出来。
+///
+/// 一个函数画三页，是因为这四页结构完全相同（标题 + 若干卡片，卡片里是表单）。
 /// 为每页各写一遍只会让"新增一个配置项要改四处"的历史重演。
 fn config_page(
     cfg: &AppConfig,
@@ -427,10 +788,6 @@ fn config_page(
     page: ConfigPage,
 ) -> PageSpec {
     let mut out = PageSpec::host(id, title, desc, icon, order);
-    if page == ConfigPage::Model {
-        // 模型页的页头动作是"新建档案"：档案不是配置项，不能塞进某张卡片。
-        out = out.action("model.new");
-    }
     for card in cards() {
         if card.page != page {
             continue;
@@ -440,8 +797,8 @@ fn config_page(
             title: card.title.to_string(),
             body: card.desc.to_string(),
         });
-        // 每张卡一个提交按钮：一次只保存一卡，失败时用户知道是哪张卡没存上。
-        // submit 名是宿主登记的 `config.save`，前端据此把该块字段值交回来。
+        // 每张卡一个提交按钮，但落盘是"这一页的改动一起写"：草稿按页归集，
+        // 一张卡存完另一张卡的输入不会被丢。
         out = out.with(Block::form_submit(fields, "config.save"));
     }
     out.when_empty("这一页没有可配置项")
@@ -746,6 +1103,87 @@ pub fn format_time(ms: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 领域页：选中一个领域后，表单必须带三段说明书 + 组件勾选，且提交名是 domain.save。
+    #[test]
+    fn domain_page_prefills_form_for_selected_domain() {
+        let mut snap = Snapshot::default();
+        snap.domains.push(DomainCardRow {
+            id: "default".into(),
+            name: "默认".into(),
+            kind: "base".into(),
+            persona: "你是助手".into(),
+            workflow_text: "先读再改".into(),
+            constraints_text: "不碰系统盘".into(),
+            components: vec!["core.todo".into()],
+            skills: vec!["review".into()],
+            kb: vec![crate::domain::KbRow {
+                index: 0,
+                kind: "dir".into(),
+                label: "目录".into(),
+                location: "kb/".into(),
+                purpose: "资料".into(),
+                format: String::new(),
+                entries: 2,
+                error: String::new(),
+            }],
+            ..Default::default()
+        });
+        snap.sel.domain = Some("default".into());
+
+        let page = domain(&snap);
+        let form = page
+            .blocks
+            .iter()
+            .find_map(|b| match b {
+                Block::Form { fields, submit } => Some((fields, submit)),
+                _ => None,
+            })
+            .expect("选中领域后必须有表单");
+        assert_eq!(form.1.as_deref(), Some("domain.save"));
+        assert!(form.0.iter().any(|f| f.key == "persona" && f.value == "你是助手"));
+        assert!(form.0.iter().any(|f| f.key == "workflow" && f.value == "先读再改"));
+        assert!(form.0.iter().any(|f| f.key == "component:core.todo" && f.value == "true"));
+        assert!(form.0.iter().any(|f| f.key == "skill:review" && f.value == "true"));
+        // 未选中的组件不能被预勾
+        assert!(!form.0.iter().any(|f| f.key == "component:core.memory" && f.value == "true"));
+        // 知识库只读：以表格呈现，不带动作
+        assert!(page.blocks.iter().any(|b| matches!(b, Block::Table { rows, .. }
+            if rows.iter().any(|r| r.cells.contains(&"目录".to_string())))));
+    }
+
+    /// 空间页：选中空间后表单预填，且名称字段只读（改名等于换一个空间）。
+    #[test]
+    fn space_page_prefills_form_and_keeps_name_readonly() {
+        let mut snap = Snapshot::default();
+        snap.spaces.push(SpaceRow {
+            name: "demo".into(),
+            active: true,
+            cwd: "D:/work".into(),
+            root: "D:/work".into(),
+            whitelist: vec!["core.todo".into()],
+            permission: "global".into(),
+            sandbox: "off".into(),
+            high_risk: "domain".into(),
+            ..Default::default()
+        });
+        snap.sel.space = Some("demo".into());
+
+        let page = space(&snap);
+        let (fields, submit) = page
+            .blocks
+            .iter()
+            .find_map(|b| match b {
+                Block::Form { fields, submit } => Some((fields, submit)),
+                _ => None,
+            })
+            .expect("选中空间后必须有表单");
+        assert_eq!(submit.as_deref(), Some("space.save"));
+        let name = fields.iter().find(|f| f.key == "name").expect("要有名称字段");
+        assert!(name.readonly, "名称是身份，编辑态必须只读");
+        assert!(fields.iter().any(|f| f.key == "cwd" && f.value == "D:/work"));
+        assert!(fields.iter().any(|f| f.key == "whitelist" && f.value == "core.todo"));
+    }
 
     fn view(id: &str, actions: &[&str]) -> wasm_host::ComponentView {
         wasm_host::ComponentView {

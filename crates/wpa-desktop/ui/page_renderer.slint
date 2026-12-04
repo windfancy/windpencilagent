@@ -376,6 +376,8 @@ component FactsBlock inherits Rectangle {
 component FieldRow inherits VerticalLayout {
     in property <RenderField> field;
     callback edited(string, string);
+    /// 路径字段的「…」：交给宿主弹原生对话框（前端不自己拼路径）
+    callback pick(string);
 
     spacing: 3px;
 
@@ -423,8 +425,25 @@ component FieldRow inherits VerticalLayout {
         edited => { root.edited(root.field.key, self.text); }
     }
 
-    // 其余（text / secret / path / int / float / slider）用单行输入。
-    if (root.field.lines <= 0 && root.field.kind != "boolean" && root.field.kind != "choice") : LineEdit {
+    // 路径：输入框 + 「…」。不给按钮就只能手敲绝对路径——那是最容易被拼错的一类值。
+    if (root.field.lines <= 0 && root.field.kind == "path") : HorizontalLayout {
+        spacing: Theme.spacing.xs;
+
+        LineEdit {
+            text: root.field.value;
+            read-only: root.field.readonly;
+            horizontal-stretch: 1;
+            edited => { root.edited(root.field.key, self.text); }
+        }
+        Button {
+            text: "…";
+            disabled: root.field.readonly;
+            clicked => { root.pick(root.field.key); }
+        }
+    }
+
+    // 其余（text / secret / int / float / slider）用单行输入。
+    if (root.field.lines <= 0 && root.field.kind != "boolean" && root.field.kind != "choice" && root.field.kind != "path") : LineEdit {
         text: root.field.value;
         read-only: root.field.readonly;
         edited => { root.edited(root.field.key, self.text); }
@@ -447,6 +466,7 @@ component FormBlock inherits Rectangle {
     in property <string> submit-label;
     callback edited(string, string);
     callback submit(string);
+    callback pick(string);
 
     height: inner.preferred-height;
     border-radius: Theme.spacing.sm;
@@ -461,6 +481,7 @@ component FormBlock inherits Rectangle {
         for f in root.fields : FieldRow {
             field: f;
             edited(k, v) => { root.edited(k, v); }
+            pick(k) => { root.pick(k); }
         }
 
         if (root.submit-action != "") : HorizontalLayout {
@@ -558,6 +579,8 @@ export component PageView inherits Rectangle {
     callback field-edit(string, string);
     /// 提交动作名
     callback submit(string);
+    /// 路径字段点「…」：字段 key
+    callback pick(string);
 
     background: transparent;
 
@@ -644,6 +667,7 @@ export component PageView inherits Rectangle {
                 submit-label: blk.submit-label;
                 edited(k, v) => { root.field-edit(k, v); }
                 submit(a) => { root.submit(a); }
+                pick(k) => { root.pick(k); }
             }
             if (blk.kind == "board") : BoardBlock {
                 lanes: blk.lanes;

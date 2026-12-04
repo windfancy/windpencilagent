@@ -311,6 +311,21 @@ pub struct ComponentRow {
     pub views: usize,
 }
 
+/// 编辑型页面（领域 / 空间 / 模型）的选中态。
+///
+/// 为什么放在快照里而不是让前端记：页面内容是 Rust 侧按选中项现拼的
+/// （表单要预填**那一条**的值），前端只拿到一页成品。选中态若留在前端，
+/// 刷新后页面内容与"界面上高亮的那一行"就可能对不上。
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct PageSel {
+    /// 领域 id；`Some("")` = 正在新建
+    pub domain: Option<String>,
+    /// 空间名；`Some("")` = 正在新建
+    pub space: Option<String>,
+    /// 模型档案名；`Some("")` = 正在新建
+    pub model: Option<String>,
+}
+
 /// 基座整体快照。
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Snapshot {
@@ -354,6 +369,8 @@ pub struct Snapshot {
     /// 放在快照里而不是让前端各自拼：Slint 与 TUI 是**两个**前端，
     /// 各拼一遍的结果就是"两边顺序不一样、字段不一样"。
     pub pages: Vec<wpa_ui_model::PageSpec>,
+    /// 编辑型页面的选中项（表单预填的依据）。
+    pub sel: PageSel,
 }
 
 impl Snapshot {
