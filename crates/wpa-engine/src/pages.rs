@@ -76,6 +76,8 @@ pub const ACTIONS: &[(&str, &str)] = &[
     ("domain.toggle-skill", "引用技能"),
     ("domain.ext-add", "添加扩展"),
     ("domain.ext-remove", "移除扩展"),
+    ("domain.kb-add", "添加知识库"),
+    ("domain.kb-remove", "移除知识库"),
     // —— 空间（数据在 spaces/<name>/）——
     ("space.activate", "切换"),
     ("space.create", "新建"),
@@ -340,54 +342,145 @@ fn domain(snap: &Snapshot) -> PageSpec {
     });
     page = page.with(Block::form_submit(fields, "domain.save"));
 
-    // 知识与扩展工具本版**只读**：渲染器还没有"表格加行/删行"，做成输入框
-    // 反而是个假开关。增删仍在 domains/<id>/domain.toml 里改——表里先让人看见现状。
-    if !d.kb.is_empty() {
-        page = page.with(Block::Table {
-            columns: vec![
-                Column { key: "kind".into(), label: "知识类型".into(), weight: 2 },
-                Column { key: "loc".into(), label: "位置".into(), weight: 4 },
-                Column { key: "use".into(), label: "用途".into(), weight: 4 },
-            ],
-            rows: d
-                .kb
-                .iter()
-                .map(|k| Row {
-                    key: k.index.to_string(),
-                    cells: vec![k.label.clone(), k.location.clone(), k.purpose.clone()],
-                    tone: Tone::Muted,
-                    actions: Vec::new(),
-                })
-                .collect(),
-        });
-    }
-    if !d.external.is_empty() {
-        page = page.with(Block::Table {
-            columns: vec![
-                Column { key: "name".into(), label: "扩展工具".into(), weight: 3 },
-                Column { key: "path".into(), label: "程序".into(), weight: 5 },
-                Column { key: "state".into(), label: "状态".into(), weight: 2 },
-            ],
-            rows: d
-                .external
-                .iter()
-                .map(|e| Row {
-                    key: e.index.to_string(),
-                    cells: vec![
-                        e.name.clone(),
-                        e.path.clone(),
-                        if e.exists { "就绪".into() } else { "找不到程序".into() },
-                    ],
-                    tone: if e.exists { Tone::Ok } else { Tone::Error },
-                    actions: Vec::new(),
-                })
-                .collect(),
-        });
-    }
+    // 知识与扩展工具：表格 + 行内「移除」，表下各一张「新增」表单。
+    //
+    // 为什么"加一行"是追加表单而不是表格内联编辑：渲染器只有行级动作，没有
+    // 格内输入框。追加表单还顺带把校验放在看得见的地方——填错是被表单拒绝，
+    // 而不是写出一个到装载期才报错的声明。
+    //
+    // 两张表都**不**做"空表就不画"：空表要能看见"还没有"，否则第一条永远
+    // 加不进去（表单得一直在）。
+    page = page.with(Block::Text {
+        title: "知识库".into(),
+        body: "领域要用的外部数据（漏洞库、词表、向量集）。这里只登记「哪座库、在哪、干什么用」，读写走 kb 组工具。".into(),
+    });
+    page = page.with(Block::Table {
+        columns: vec![
+            Column { key: "kind".into(), label: "类型".into(), weight: 2 },
+            Column { key: "loc".into(), label: "位置".into(), weight: 4 },
+            Column { key: "use".into(), label: "用途".into(), weight: 4 },
+            Column { key: "entries".into(), label: "条目".into(), weight: 3 },
+        ],
+        rows: d.kb.iter().map(kb_row).collect(),
+    });
+    page = page.with(Block::form_submit(
+        vec![
+            FormField {
+                key: "kb.kind".into(),
+                label: "类型".into(),
+                value: "file".into(),
+                kind: "choice".into(),
+                options: vec![
+                    "file".into(),
+                    "csv".into(),
+                    "md".into(),
+                    "sqlite".into(),
+                    "vector".into(),
+                ],
+                help: "拿不准就用 file：条目数按非空行统计".into(),
+                ..Default::default()
+            },
+            FormField {
+                help: "相对领域目录（如 kb/dict.csv），或 domains/<id>/… 相对数据根".into(),
+                ..FormField::new("kb.location", "位置", String::new(), "path")
+            },
+            FormField::new("kb.purpose", "用途", String::new(), "text"),
+            FormField {
+                help: "查回来长什么样，如 id,title,cve_id——给模型看的，不参与解析".into(),
+                ..FormField::new("kb.format", "数据样例", String::new(), "text")
+            },
+        ],
+        "domain.kb-add",
+    ));
+
+    page = page.with(Block::Text {
+        title: "扩展工具".into(),
+        body: "领域私有的本机程序（不进 plugins/、不进全局注册表）。只填路径就是零参工具；要带参数，先在 domain.toml 写 args/params 再回本页改风险。".into(),
+    });
+    page = page.with(Block::Table {
+        columns: vec![
+            Column { key: "name".into(), label: "名称".into(), weight: 3 },
+            Column { key: "path".into(), label: "程序".into(), weight: 4 },
+            Column { key: "state".into(), label: "状态".into(), weight: 2 },
+            Column { key: "tools".into(), label: "产出工具".into(), weight: 3 },
+        ],
+        rows: d.external.iter().map(external_row).collect(),
+    });
+    page = page.with(Block::form_submit(
+        vec![
+            FormField {
+                key: "ext.kind".into(),
+                label: "类型".into(),
+                value: "exe".into(),
+                kind: "choice".into(),
+                options: vec!["exe".into(), "declarative".into()],
+                help: "exe = 直接登记一个本机程序".into(),
+                ..Default::default()
+            },
+            FormField {
+                help: "相对领域目录或绝对路径；带空格的路径不用加引号".into(),
+                ..FormField::new("ext.path", "程序路径", String::new(), "path")
+            },
+            FormField::new("ext.name", "显示名", String::new(), "text"),
+            FormField::new("ext.usage", "使用说明", String::new(), "text").multiline(3),
+            FormField {
+                help: "工具名前缀，空 = ext；最终名为 <命名空间>.<文件名>".into(),
+                ..FormField::new("ext.namespace", "命名空间", String::new(), "text")
+            },
+            FormField {
+                key: "ext.risk".into(),
+                label: "风险档".into(),
+                value: "high".into(),
+                kind: "choice".into(),
+                options: vec!["low".into(), "medium".into(), "high".into(), "critical".into()],
+                help: "外部程序默认 high：仍走审批链".into(),
+                ..Default::default()
+            },
+        ],
+        "domain.ext-add",
+    ));
     if !d.error.is_empty() {
         page = page.with(Block::Text { title: "装载失败".into(), body: d.error.clone() });
     }
     page
+}
+
+/// 知识库一行：`key` 是声明下标（行内「移除」靠它定位）。
+fn kb_row(k: &crate::domain::KbRow) -> Row {
+    Row {
+        key: k.index.to_string(),
+        cells: vec![
+            k.label.clone(),
+            k.location.clone(),
+            k.purpose.clone(),
+            // 数不出条目时把原因写在条目列：这一列本来就是"这库有多少东西"，
+            // 空着比写原因更误导。
+            if k.error.is_empty() { k.entries.to_string() } else { k.error.clone() },
+        ],
+        tone: if k.error.is_empty() { Tone::Muted } else { Tone::Error },
+        actions: vec!["domain.kb-remove".into()],
+    }
+}
+
+/// 扩展工具一行：`key` 是声明下标。
+fn external_row(e: &crate::domain::ExternalRow) -> Row {
+    Row {
+        key: e.index.to_string(),
+        cells: vec![
+            e.name.clone(),
+            e.path.clone(),
+            if e.exists {
+                "就绪".into()
+            } else if e.error.is_empty() {
+                "不可用".into()
+            } else {
+                e.error.clone()
+            },
+            if e.tools.is_empty() { "-".into() } else { e.tools.join(", ") },
+        ],
+        tone: if e.exists { Tone::Ok } else { Tone::Error },
+        actions: vec!["domain.ext-remove".into()],
+    }
 }
 
 fn domain_row(d: &DomainCardRow) -> Row {
@@ -483,7 +576,7 @@ fn space(snap: &Snapshot) -> PageSpec {
                 help: "空间名是目录名，不可在此改名".into(),
                 ..Default::default()
             },
-            FormField::new("cwd", "工作目录", s.cwd.clone(), "path"),
+            FormField::new("cwd", "工作目录", s.cwd.clone(), "dir"),
             FormField::new("whitelist", "工具白名单", s.whitelist.join("\n"), "items").multiline(4),
             FormField {
                 key: "permission".into(),
@@ -813,7 +906,12 @@ fn form_field(cfg: &AppConfig, f: &crate::config_schema::Field) -> FormField {
         FieldKind::Float { .. } => ("float".to_string(), Vec::new()),
         FieldKind::Text => ("text".to_string(), Vec::new()),
         FieldKind::Secret => ("secret".to_string(), Vec::new()),
-        FieldKind::Path { .. } => ("path".to_string(), Vec::new()),
+        FieldKind::Path { dir } => (
+            // 目录与文件分开：同一个「…」按钮，弹的对话框不一样（选 exe 与选
+            // 工作目录不能共用一个对话框，否则有一边永远选不对）。
+            if *dir { "dir" } else { "path" }.to_string(),
+            Vec::new(),
+        ),
         FieldKind::Enum { options } => {
             ("choice".to_string(), options.iter().map(|s| s.to_string()).collect())
         }
@@ -1147,9 +1245,48 @@ mod tests {
         assert!(form.0.iter().any(|f| f.key == "skill:review" && f.value == "true"));
         // 未选中的组件不能被预勾
         assert!(!form.0.iter().any(|f| f.key == "component:core.memory" && f.value == "true"));
-        // 知识库只读：以表格呈现，不带动作
-        assert!(page.blocks.iter().any(|b| matches!(b, Block::Table { rows, .. }
-            if rows.iter().any(|r| r.cells.contains(&"目录".to_string())))));
+        // 知识库：行 key = 声明下标，行内带「移除」；表下另有「添加知识库」表单
+        let kb = page
+            .blocks
+            .iter()
+            .find_map(|b| match b {
+                Block::Table { rows, .. }
+                    if rows.iter().any(|r| r.cells.contains(&"目录".to_string())) =>
+                {
+                    Some(rows)
+                }
+                _ => None,
+            })
+            .expect("知识库要以表格呈现");
+        assert_eq!(kb[0].key, "0", "行实体必须是声明下标");
+        assert_eq!(kb[0].actions, vec!["domain.kb-remove"], "行内要有移除动作");
+        assert!(page.blocks.iter().any(|b| matches!(b, Block::Form { submit: Some(s), .. }
+            if s == "domain.kb-add")));
+    }
+
+    /// 领域页在没有 KB / 扩展工具时也必须画两张「新增」表单。
+    ///
+    /// 上一版是 `if !d.kb.is_empty()` 才出块——那意味着第一条声明永远加不进去，
+    /// 只能去改 domain.toml。空表由渲染器画「暂无数据」，块本身必须一直在。
+    #[test]
+    fn domain_page_offers_add_forms_even_when_lists_are_empty() {
+        let mut snap = Snapshot::default();
+        snap.domains.push(DomainCardRow { id: "d".into(), name: "D".into(), ..Default::default() });
+        snap.sel.domain = Some("d".into());
+
+        let page = domain(&snap);
+        let submits: Vec<&str> = page
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                Block::Form { submit: Some(s), .. } => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(submits.contains(&"domain.kb-add"), "缺知识库新增表单：{submits:?}");
+        assert!(submits.contains(&"domain.ext-add"), "缺扩展工具新增表单：{submits:?}");
+        let tables = page.blocks.iter().filter(|b| matches!(b, Block::Table { .. })).count();
+        assert_eq!(tables, 3, "领域表 + 知识库表 + 扩展表，实际 {tables}");
     }
 
     /// 空间页：选中空间后表单预填，且名称字段只读（改名等于换一个空间）。
@@ -1255,14 +1392,50 @@ mod tests {
         );
     }
 
-    /// 宿主自己声明的页级动作必须全部在表内——否则 TUI/GUI 会画出一个
-    /// 宿主自己都路由不到的按钮（这类错误只有前端点了才会发现）。
+    /// 宿主页引用到的每个动作——页级 / 行内 / 表单提交——都必须在动作表里。
+    ///
+    /// 只查页级是不够的：行内动作漏登记时按钮显示英文原名，点了落到前端兜底
+    /// 分支，用户看到的只是"没反应"。
     #[test]
-    fn host_pages_only_declare_registered_actions() {
-        let pages = host_pages(&Snapshot::default(), &AppConfig::default());
+    fn host_pages_only_reference_registered_actions() {
+        let mut snap = Snapshot::default();
+        snap.domains.push(DomainCardRow {
+            id: "d".into(),
+            name: "D".into(),
+            kb: vec![crate::domain::KbRow { index: 0, ..Default::default() }],
+            external: vec![crate::domain::ExternalRow { index: 0, ..Default::default() }],
+            ..Default::default()
+        });
+        snap.sel.domain = Some("d".into());
+        snap.spaces.push(SpaceRow { name: "s".into(), ..Default::default() });
+        snap.sel.space = Some("s".into());
+
+        let pages = host_pages(&snap, &AppConfig::default());
         for p in &pages {
             for a in &p.actions {
-                assert!(is_known_action(a), "页 `{}` 声明了未登记的动作 `{a}`", p.id);
+                assert!(is_known_action(a), "页 `{}` 的页级动作 `{a}` 未登记", p.id);
+            }
+            for b in &p.blocks {
+                match b {
+                    Block::Form { submit: Some(s), .. } => {
+                        assert!(is_known_action(s), "页 `{}` 的表单提交 `{s}` 未登记", p.id)
+                    }
+                    Block::Table { rows, .. } | Block::Entries(rows) => {
+                        for r in rows {
+                            for a in &r.actions {
+                                assert!(is_known_action(a), "页 `{}` 的行内动作 `{a}` 未登记", p.id);
+                            }
+                        }
+                    }
+                    Block::Board(lanes) => {
+                        for r in lanes.iter().flat_map(|l| l.rows.iter()) {
+                            for a in &r.actions {
+                                assert!(is_known_action(a), "页 `{}` 的行内动作 `{a}` 未登记", p.id);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
     }

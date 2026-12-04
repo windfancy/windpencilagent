@@ -753,24 +753,7 @@ impl Engine {
         let rows = wpa_engine::domain::list(&self.cfg.domains_root(), &self.cfg.domain.active);
         snap.domains = rows
             .into_iter()
-            .map(|r| wpa_engine::DomainCardRow {
-                active: r.active,
-                id: r.id,
-                name: r.name,
-                kind: r.kind,
-                summary: r.summary,
-                components: r.component_ids,
-                skills: r.skills,
-                knowledge_entries: r.knowledge_entries,
-                persona: r.persona,
-                workflow_text: r.workflow_text,
-                constraints_text: r.constraints_text,
-                has_workflow: r.has_workflow,
-                kb: r.kb,
-                external: r.external,
-                error: r.error.unwrap_or_default(),
-                tools: 0,
-            })
+            .map(wpa_engine::DomainCardRow::from_row)
             .collect();
 
         // 模型档案
@@ -1170,6 +1153,132 @@ impl Engine {
         toast(&self.window, "领域已保存");
     }
 
+    /// 当前选中领域的 `domain.toml` 路径。
+    ///
+    /// `sel.domain` 为空（没点过「编辑」）时返回 `None`：KB / 扩展工具的增删是
+    /// 写盘操作，不能"猜一个领域往上写"。
+    fn selected_domain_toml(&self) -> Option<std::path::PathBuf> {
+        let id = self.sel.domain.clone().filter(|s| !s.is_empty())?;
+        Some(self.cfg.domains_root().join(&id).join("domain.toml"))
+    }
+
+    /// 清掉指定字段的草稿（不动同页其它块的输入）。
+    ///
+    /// 新增一条 KB 后若整页清草稿，用户刚写了一半的说明书会被一起清空，
+    /// 而说明书只有"保存"这一个提交时机。
+    fn clear_drafts(&mut self, keys: &[&str]) {
+        for k in keys {
+            let key = format!("{}::{k}", self.page_id);
+            self.page_drafts.remove(&key);
+        }
+    }
+
+    /// 领域页：追加一条知识库声明。
+    fn add_domain_kb(&mut self) {
+        let Some(path) = self.selected_domain_toml() else {
+            toast(&self.window, "先点一行「编辑」选中领域");
+            return;
+        };
+        let location = self.draft_or("kb.location", "");
+        if location.trim().is_empty() {
+            toast(&self.window, "先填「位置」：相对领域目录，或 domains/<id>/…");
+            return;
+        }
+        let decl = wpa_engine::domain::KbDecl {
+            // 没动过下拉就用表单上的默认值（与页面显示一致）。
+            kind: self.draft_or("kb.kind", "file"),
+            location,
+            purpose: self.take_draft("kb.purpose"),
+            format: self.take_draft("kb.format"),
+        };
+        match wpa_engine::domain::add_kb(&path, decl) {
+            Ok(()) => {
+                self.clear_drafts(&["kb.kind", "kb.location", "kb.purpose", "kb.format"]);
+                self.rebuild();
+                toast(&self.window, "已添加知识库声明");
+            }
+            Err(e) => toast(&self.window, format!("添加失败：{e}")),
+        }
+    }
+
+    /// 领域页：按下标移除一条知识库声明（下标越界由引擎报错）。
+    fn remove_domain_kb(&mut self, key: &str) {
+        let Some(path) = self.selected_domain_toml() else {
+            toast(&self.window, "先点一行「编辑」选中领域");
+            return;
+        };
+        let Ok(index) = key.trim().parse::<usize>() else {
+            toast(&self.window, "这一行没有声明下标，无法移除");
+            return;
+        };
+        match wpa_engine::domain::remove_kb(&path, index) {
+            Ok(()) => {
+                self.rebuild();
+                toast(&self.window, "已移除知识库声明");
+            }
+            Err(e) => toast(&self.window, format!("移除失败：{e}")),
+        }
+    }
+
+    /// 领域页：追加一条外部工具声明。
+    ///
+    /// 只收"路径 + 说明"这几个能在一张表单里填完的字段；`args` / `params` /
+    /// `stdin` 是嵌套结构，手写在 domain.toml 里更清楚，加完再回本页改风险。
+    fn add_domain_ext(&mut self) {
+        let Some(path) = self.selected_domain_toml() else {
+            toast(&self.window, "先点一行「编辑」选中领域");
+            return;
+        };
+        let program = self.draft_or("ext.path", "");
+        if program.trim().is_empty() {
+            toast(&self.window, "先填「程序路径」");
+            return;
+        }
+        let decl = wpa_engine::domain::ExternalDecl {
+            kind: self.draft_or("ext.kind", "exe"),
+            path: program,
+            name: self.take_draft("ext.name"),
+            usage: self.take_draft("ext.usage"),
+            namespace: self.take_draft("ext.namespace"),
+            risk: self.draft_or("ext.risk", "high"),
+            ..Default::default()
+        };
+        match wpa_engine::domain::add_external(&path, decl) {
+            Ok(()) => {
+                self.clear_drafts(&[
+                    "ext.kind",
+                    "ext.path",
+                    "ext.name",
+                    "ext.usage",
+                    "ext.namespace",
+                    "ext.risk",
+                ]);
+                self.rebuild();
+                toast(&self.window, "已添加扩展工具");
+            }
+            Err(e) => toast(&self.window, format!("添加失败：{e}")),
+        }
+    }
+
+    /// 领域页：按下标移除一条外部工具声明。
+    fn remove_domain_ext(&mut self, key: &str) {
+        let Some(path) = self.selected_domain_toml() else {
+            toast(&self.window, "先点一行「编辑」选中领域");
+            return;
+        };
+        let Ok(index) = key.trim().parse::<usize>() else {
+            toast(&self.window, "这一行没有声明下标，无法移除");
+            return;
+        };
+        match wpa_engine::domain::remove_external(&path, index) {
+            Ok(()) => {
+                self.rebuild();
+                toast(&self.window, "已移除扩展工具");
+            }
+            Err(e) => toast(&self.window, format!("移除失败：{e}")),
+        }
+    }
+
     /// 空间页提交：没改的字段沿用工作区当前值（不因为前端没回传就清空）。
     fn save_space_page(&mut self) {
         let Some(name) = self.sel.space.clone().filter(|s| !s.is_empty()) else {
@@ -1321,6 +1430,10 @@ impl Engine {
                 }
             }
             "domain.save" => self.save_domain_page(),
+            "domain.kb-add" => self.add_domain_kb(),
+            "domain.kb-remove" => self.remove_domain_kb(key),
+            "domain.ext-add" => self.add_domain_ext(),
+            "domain.ext-remove" => self.remove_domain_ext(key),
             // ---- 空间页 ----
             "space.edit" => {
                 self.sel.space = Some(key.to_string());

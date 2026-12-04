@@ -532,6 +532,13 @@ fn show_ui_views(cfg: &AppConfig) -> anyhow::Result<()> {
                 views: views.iter().filter(|v| v.component == l.id).count(),
             })
             .collect(),
+        // 领域行要填：领域页的 KB / 扩展表与两张「新增」表单只有在**选中一个
+        // 领域**时才拼出来。不填的话 ui-views 永远显示 `table(0)`，验收时
+        // 看不到"这页到底有没有那些块"。
+        domains: wpa_engine::domain::list(&cfg.domains_root(), &cfg.domain.active)
+            .into_iter()
+            .map(wpa_engine::DomainCardRow::from_row)
+            .collect(),
         ..Default::default()
     };
     dump_pages(cfg, &snap, &views)

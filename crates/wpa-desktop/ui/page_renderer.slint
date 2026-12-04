@@ -3,7 +3,7 @@
 // ## 职责边界
 //
 // 它只回答「一个块长什么样」。它不知道配置、领域、会话是什么，也不持有业务
-// 状态——数据由 Rust 侧下发，操作通过三个回调交回去：
+// 状态——数据由 Rust 侧下发，操作通过四个回调交回去：
 //
 // - `act(action, key)`：点了按钮。`action` 是宿主登记的动作名，`key` 是行实体
 //   （页级动作传空串）。前端不判断"这个按钮该干什么"，只上报名字。
@@ -50,7 +50,8 @@ export struct RenderField {
     label: string,
     value: string,
     help: string,
-    /// text / secret / boolean / choice / items / path / int / float / slider
+    /// text / secret / boolean / choice / items / path / dir / int / float / slider
+    /// （`path` = 选文件，`dir` = 选目录：语义属于字段定义，渲染器只跟着画按钮）
     kind: string,
     options: [string],
     /// 0 = 单行；>0 = 多行行数
@@ -376,8 +377,9 @@ component FactsBlock inherits Rectangle {
 component FieldRow inherits VerticalLayout {
     in property <RenderField> field;
     callback edited(string, string);
-    /// 路径字段的「…」：交给宿主弹原生对话框（前端不自己拼路径）
-    callback pick(string);
+    /// 路径字段的「…」：(字段 key, 是否选目录)。交给宿主弹原生对话框——
+    /// 前端不自己拼路径，也不猜"这个字段该选文件还是目录"，那是 kind 的事。
+    callback pick(string, bool);
 
     spacing: 3px;
 
@@ -426,7 +428,8 @@ component FieldRow inherits VerticalLayout {
     }
 
     // 路径：输入框 + 「…」。不给按钮就只能手敲绝对路径——那是最容易被拼错的一类值。
-    if (root.field.lines <= 0 && root.field.kind == "path") : HorizontalLayout {
+    // `dir` 与 `path` 共用这段：两者的区别只在「…」弹的是目录还是文件。
+    if (root.field.lines <= 0 && (root.field.kind == "path" || root.field.kind == "dir")) : HorizontalLayout {
         spacing: Theme.spacing.xs;
 
         LineEdit {
@@ -438,12 +441,12 @@ component FieldRow inherits VerticalLayout {
         Button {
             text: "…";
             disabled: root.field.readonly;
-            clicked => { root.pick(root.field.key); }
+            clicked => { root.pick(root.field.key, root.field.kind == "dir"); }
         }
     }
 
     // 其余（text / secret / int / float / slider）用单行输入。
-    if (root.field.lines <= 0 && root.field.kind != "boolean" && root.field.kind != "choice" && root.field.kind != "path") : LineEdit {
+    if (root.field.lines <= 0 && root.field.kind != "boolean" && root.field.kind != "choice" && root.field.kind != "path" && root.field.kind != "dir") : LineEdit {
         text: root.field.value;
         read-only: root.field.readonly;
         edited => { root.edited(root.field.key, self.text); }
@@ -466,7 +469,8 @@ component FormBlock inherits Rectangle {
     in property <string> submit-label;
     callback edited(string, string);
     callback submit(string);
-    callback pick(string);
+    /// (字段 key, 是否选目录)
+    callback pick(string, bool);
 
     height: inner.preferred-height;
     border-radius: Theme.spacing.sm;
@@ -481,7 +485,7 @@ component FormBlock inherits Rectangle {
         for f in root.fields : FieldRow {
             field: f;
             edited(k, v) => { root.edited(k, v); }
-            pick(k) => { root.pick(k); }
+            pick(k, dir) => { root.pick(k, dir); }
         }
 
         if (root.submit-action != "") : HorizontalLayout {
@@ -579,8 +583,8 @@ export component PageView inherits Rectangle {
     callback field-edit(string, string);
     /// 提交动作名
     callback submit(string);
-    /// 路径字段点「…」：字段 key
-    callback pick(string);
+    /// 路径字段点「…」：(字段 key, 是否选目录)
+    callback pick(string, bool);
 
     background: transparent;
 
@@ -667,7 +671,7 @@ export component PageView inherits Rectangle {
                 submit-label: blk.submit-label;
                 edited(k, v) => { root.field-edit(k, v); }
                 submit(a) => { root.submit(a); }
-                pick(k) => { root.pick(k); }
+                pick(k, d) => { root.pick(k, d); }
             }
             if (blk.kind == "board") : BoardBlock {
                 lanes: blk.lanes;

@@ -1952,7 +1952,7 @@ export component AppWindow inherits Window {
                         act(a, k) => { root.page-action(a, k); }
                         field-edit(k, v) => { root.page-field(k, v); }
                         submit(a) => { root.page-submit(a); }
-                        pick(k) => { root.pick-path(k, true); }
+                        pick(k, d) => { root.pick-path(k, d); }
                     }
                     KitGallery {
                         visible: root.page == 11;

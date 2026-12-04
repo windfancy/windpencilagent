@@ -195,6 +195,35 @@ pub struct DomainCardRow {
     pub error: String,
 }
 
+impl DomainCardRow {
+    /// `domain::DomainRow` → 页面行：字段一一对应，`error` 折成一句话。
+    ///
+    /// 抽出来是为了让「磁盘上的 domain.toml → 页面行」这条链能在集成测试里
+    /// 复现；贴在 desktop 里手写时，测试只能手工搓二十个字段，等于把同一份
+    /// 映射写第二遍（改一处漏一处）。
+    pub fn from_row(r: crate::domain::DomainRow) -> Self {
+        Self {
+            active: r.active,
+            id: r.id,
+            name: r.name,
+            kind: r.kind,
+            summary: r.summary,
+            components: r.component_ids,
+            skills: r.skills,
+            knowledge_entries: r.knowledge_entries,
+            persona: r.persona,
+            workflow_text: r.workflow_text,
+            constraints_text: r.constraints_text,
+            has_workflow: r.has_workflow,
+            kb: r.kb,
+            external: r.external,
+            error: r.error.unwrap_or_default(),
+            // 工具面计数由装配层另行填写（这里只搬数据）。
+            tools: 0,
+        }
+    }
+}
+
 /// 按领域声明的组，从工具面里数出"该领域会装配出多少工具"。
 ///
 /// 与 `build_session` 的组展开规则一致（组 → `catalog::TOOL_GROUP` 里的工具）。

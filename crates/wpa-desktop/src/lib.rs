@@ -310,8 +310,16 @@ fn run_inner(config_path: PathBuf) -> anyhow::Result<()> {
             let picked = if is_dir {
                 native_dialog::pick_dir(&title)
             } else {
-                // python/pip 选可执行文件；配置路径字段选目录
-                native_dialog::pick_file(&title, Some("可执行文件\0*.exe\0所有文件\0*.*\0\0"))
+                // 选文件时按字段给过滤器：外部工具要 exe，知识库要数据文件，
+                // 其余（配置里的文件路径）不设限——让用户在对话框里自己找。
+                let filter = if key.starts_with("kb.") {
+                    Some("数据文件\0*.csv;*.md;*.txt;*.db;*.sqlite;*.json\0所有文件\0*.*\0\0")
+                } else if key.starts_with("ext.") {
+                    Some("可执行文件\0*.exe\0所有文件\0*.*\0\0")
+                } else {
+                    None
+                };
+                native_dialog::pick_file(&title, filter)
             };
             if let Some(path) = picked {
                 let _ = h.send(Cmd::PagePick { key: key.to_string(), path });

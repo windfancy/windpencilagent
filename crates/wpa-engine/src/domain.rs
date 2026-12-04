@@ -880,6 +880,36 @@ pub fn set_external(domain_toml: &std::path::Path, decls: &[ExternalDecl]) -> Re
     atomic_write(domain_toml, &out.join("\n"))
 }
 
+/// 读 `domain.toml` 里 `[[external]]` 的声明原文。
+///
+/// 与 [`load`] 的区别：不装载、不降级、不探测路径——UI 编辑要基于**文件里写了
+/// 什么**。装载会把 dll 时代的声明降级成一条错误，基于装载结果做增删会把邻行
+/// 的旁路字段一起冲掉。
+pub fn read_external(domain_toml: &Path) -> Result<Vec<ExternalDecl>, String> {
+    let text = std::fs::read_to_string(domain_toml)
+        .map_err(|e| format!("读取 {} 失败：{e}", domain_toml.display()))?;
+    let file: DomainFile =
+        toml::from_str(&text).map_err(|e| format!("解析 {} 失败：{e}", domain_toml.display()))?;
+    Ok(file.external)
+}
+
+/// 追加一条外部工具声明。
+pub fn add_external(domain_toml: &Path, decl: ExternalDecl) -> Result<(), String> {
+    let mut list = read_external(domain_toml)?;
+    list.push(decl);
+    set_external(domain_toml, &list)
+}
+
+/// 按下标删一条外部工具声明（越界报错，不静默无事发生）。
+pub fn remove_external(domain_toml: &Path, index: usize) -> Result<(), String> {
+    let mut list = read_external(domain_toml)?;
+    if index >= list.len() {
+        return Err(format!("没有第 {} 条扩展声明（共 {} 条）", index + 1, list.len()));
+    }
+    list.remove(index);
+    set_external(domain_toml, &list)
+}
+
 /// 整段覆盖写 `domain.toml` 的 `[[kb]]` 段（其余内容一字不动）。
 ///
 /// 与 [`set_external`] 同一取舍：`[[kb]]` 是 UI 整表加出来的结构（一行四个键），
@@ -924,6 +954,32 @@ pub fn set_kb(domain_toml: &std::path::Path, decls: &[KbDecl]) -> Result<(), Str
     }
     out.push(String::new());
     atomic_write(domain_toml, &out.join("\n"))
+}
+
+/// 读 `domain.toml` 里 `[[kb]]` 的声明原文（不装载、不校验路径）。
+pub fn read_kb(domain_toml: &Path) -> Result<Vec<KbDecl>, String> {
+    let text = std::fs::read_to_string(domain_toml)
+        .map_err(|e| format!("读取 {} 失败：{e}", domain_toml.display()))?;
+    let file: DomainFile =
+        toml::from_str(&text).map_err(|e| format!("解析 {} 失败：{e}", domain_toml.display()))?;
+    Ok(file.kb)
+}
+
+/// 追加一条知识库声明。
+pub fn add_kb(domain_toml: &Path, decl: KbDecl) -> Result<(), String> {
+    let mut list = read_kb(domain_toml)?;
+    list.push(decl);
+    set_kb(domain_toml, &list)
+}
+
+/// 按下标删一条知识库声明（越界报错，不静默无事发生）。
+pub fn remove_kb(domain_toml: &Path, index: usize) -> Result<(), String> {
+    let mut list = read_kb(domain_toml)?;
+    if index >= list.len() {
+        return Err(format!("没有第 {} 条知识库声明（共 {} 条）", index + 1, list.len()));
+    }
+    list.remove(index);
+    set_kb(domain_toml, &list)
 }
 
 /// 精确改写 `domain.toml` 里某一段**多行文本**（persona / workflow / constraints）。
@@ -2155,6 +2211,69 @@ mod tests {
         assert!(t3.contains("[domain]"));
         assert!(load(&root.join("sec")).unwrap().kb.is_empty());
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 增删走「读→改一条→整段写回」：追加不能丢已有的，删一条不能碰别的段。
+    #[test]
+    fn add_and_remove_kb_roundtrip() {
+        let root = test_root("kbcrud");
+        create_domain(&root, "sec", "安全").unwrap();
+        let file = root.join("sec").join("domain.toml");
+
+        add_kb(
+            &file,
+            KbDecl {
+                purpose: "漏洞库".into(),
+                location: "db/cve.db".into(),
+                kind: "sqlite".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        add_kb(
+            &file,
+            KbDecl {
+                purpose: "词表".into(),
+                location: "kb/dict.csv".into(),
+                kind: "csv".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let list = read_kb(&file).unwrap();
+        assert_eq!(list.len(), 2, "两次追加都该在：{list:?}");
+        assert_eq!(list[1].purpose, "词表");
+
+        // 删第 0 条：剩下那条原样，顺序即文件顺序
+        remove_kb(&file, 0).unwrap();
+        let list = read_kb(&file).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].location, "kb/dict.csv");
+
+        // 越界要报错，不能"删了个寂寞"
+        assert!(remove_kb(&file, 5).is_err(), "越界必须报错");
+
+        // 删光后其它段还在
+        remove_kb(&file, 0).unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(kb_headers(&text), 0);
+        assert!(text.contains("[domain]") && text.contains("components = ["));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 外部工具声明同样走「读→改→写」，且删除后 `[domain]` 段不受影响。
+    #[test]
+    fn add_and_remove_external_roundtrip() {
+        let root = test_root("extcrud");
+        create_domain(&root, "sec", "安全").unwrap();
+        let file = root.join("sec").join("domain.toml");
+        add_external(&file, exe_decl()).unwrap();
+        assert_eq!(read_external(&file).unwrap().len(), 1);
+        remove_external(&file, 0).unwrap();
+        assert!(read_external(&file).unwrap().is_empty());
+        assert!(std::fs::read_to_string(&file).unwrap().contains("[domain]"));
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -95,8 +95,11 @@ pub struct FormField {
     /// 当前值（已按显示格式转成字符串；密钥类为空串）。
     pub value: String,
     pub help: String,
-    /// 控件类型：`text` / `secret` / `boolean` / `items` / `path` /
+    /// 控件类型：`text` / `secret` / `boolean` / `items` / `path` / `dir` /
     /// `int` / `float` / `slider` / `choice`。
+    ///
+    /// `path` 与 `dir` 都是"输入框 + 「…」"，区别只在弹文件还是目录对话框：
+    /// 同一个按钮服务两种选择会让其中一边永远选不对（选 exe 与选工作目录）。
     pub kind: String,
     /// `choice` 的候选项。
     pub options: Vec<String>,

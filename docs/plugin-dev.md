@@ -149,6 +149,7 @@ variant tool-error {
 
 五种块：`stats` / `entries` / `table` / `form` / `board`。
 九种字段控件：`text` / `secret` / `boolean` / `items` / `path` / `int` / `float` / `slider` / `choice`。
+（宿主自己的页面另有 `dir`：与 `path` 同为"输入框 + 「…」"，区别只是弹目录对话框。）
 
 细节在 [§3](#3-页面型扩展可选)。再次强调：如果你只是写工具，**跳过这一节**。
 
@@ -525,7 +526,8 @@ fn read_note(name: &str) -> Result<String, ToolError> {
 记忆    memory.append / memory.load
 技能    skill.import / skill.toggle / skill.remove
 领域    domain.activate / domain.create / domain.delete / domain.edit / domain.save
-        domain.toggle-component / domain.toggle-skill / domain.ext-add / domain.ext-remove
+        domain.toggle-component / domain.toggle-skill
+        domain.ext-add / domain.ext-remove / domain.kb-add / domain.kb-remove
 空间    space.activate / space.create / space.edit / space.delete / space.save
         space.pick-dir / space.open-dir / space.init-dir
 配置    config.save
