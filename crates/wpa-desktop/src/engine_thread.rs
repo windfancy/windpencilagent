@@ -36,7 +36,7 @@ use wpa_engine::minimal::LoadedComponent;
 use wpa_engine::{ApprovalBridge, ApprovalChoice, PendingApproval, SessionPersist};
 
 use crate::{
-    AppWindow, CapGroupRow, ChatMsg, RegEntryRow, RegGroupRow, SessionRow, SkillItem, ToolRow,
+    AppWindow, ChatMsg, SessionRow, ToolRow,
     TraceRow,
 };
 
@@ -60,10 +60,8 @@ pub enum Cmd {
     RemoveSpace(String),
     UseModel(String),
     TestModel(String),
-    ToolTest(String),
     ReloadTree,
     ScanPlugins,
-    OpenPluginsDir,
     OpenConfig,
     SetTheme(bool),
     SetFont(u32),
@@ -74,16 +72,9 @@ pub enum Cmd {
     InitSpaceDir(String),
     ApprovalGrantSession(String),
     ApprovalGrantSpace(String),
-    PickTool(String),
-    RegOp { id: String, op: String },
-    OpenSkillsDir,
     DeleteModel(String),
     SwitchDomain(String),
     CopyMessage(String),
-    SkillImport { path: String },
-    SkillRemove { name: String },
-    SkillPick(String),
-    SkillOp { name: String, op: String },
     SessionList(String),
     SessionView(String),
     SessionOpen(String),
@@ -92,7 +83,6 @@ pub enum Cmd {
     SessionRecall(String),
     DomainCreate { id: String, name: String },
     DomainRemove(String),
-    ResetGroupBreakers(String),
     // ---- 通用页面渲染器 ----
     /// 切到某一页（页 id 来自 `wpa_ui_model::ids` 或组件声明）。空串 = 无渲染页。
     ShowPage(String),
@@ -680,19 +670,6 @@ impl Engine {
             snap.tool_count = snap.tools.len();
         }
 
-        // 组件 → 能力页（组概念已删除：一个 .wasm 就是一个能力单元）
-        snap.cap_groups = self
-            .loaded
-            .iter()
-            .map(|c| wpa_engine::CapGroupRow {
-                id: c.id.clone(),
-                label: c.name.clone(),
-                source: format!("wasm 组件 v{}", c.version),
-                tools: c.tools.len(),
-                declared: true,
-            })
-            .collect();
-
         // 会话列表：优先复用已打开的句柄（少开一次库）
         snap.sessions = match &self.persist {
             Some(p) => p.list().iter().map(session_row_of).collect(),
@@ -769,6 +746,17 @@ impl Engine {
                 self.views = fresh;
             }
         }
+        // 组件页：文件层面（含停用/损坏）与装配层面（工具/页面/能力/熔断）合成一张表。
+        // 只给装配结果的话，停用的组件会从页面上凭空消失——那正是"我停用了，
+        // 界面却没变化"的来源。必须放在 views 刷新**之后**，否则页面数是上一回合的。
+        let health = self
+            .host
+            .as_ref()
+            .map(|h| h.health())
+            .unwrap_or_default();
+        snap.components =
+            wpa_engine::components_admin::rows(&self.cfg, &self.loaded, &self.views, &health);
+
         // 选中态随快照走：页面内容按"选中了哪一条"现拼，前端只拿到成品。
         snap.sel = self.sel.clone();
         snap.attach_pages(&self.cfg, &self.views);
@@ -782,7 +770,6 @@ impl Engine {
     /// 十来个列表逐个 diff 的代码量远大于"重算一遍再整体下发"。
     fn apply_snapshot(&mut self) {
         let snap = self.snapshot();
-        let cfg = self.cfg.clone();
         let page_id = self.page_id.clone();
         let w = self.window.clone();
 
@@ -803,9 +790,7 @@ impl Engine {
             app.set_version(snap.version.clone().into());
             app.set_data_root(snap.data_root.clone().into());
             app.set_tool_count(snap.tool_count as i32);
-            app.set_plugins_root(cfg.components_root().display().to_string().into());
-            app.set_skills_root(cfg.data_root().join("skills").display().to_string().into());
-            app.set_scope_text(snap.scope_rules.join("\n").into());
+            app.set_scope_text(snap.scope_rules.join("\n").into());            app.set_scope_text(snap.scope_rules.join("\n").into());
 
             // 工具面
             let tools: Vec<ToolRow> = snap
@@ -819,70 +804,6 @@ impl Engine {
                 })
                 .collect();
             app.set_tools(ModelRc::new(VecModel::from(tools)));
-
-            // 能力页：基座组（= 组件组）
-            let caps: Vec<CapGroupRow> = snap
-                .cap_groups
-                .iter()
-                .map(|g| CapGroupRow {
-                    id: g.id.clone().into(),
-                    label: g.label.clone().into(),
-                    source: g.source.clone().into(),
-                    tools: g.tools as i32,
-                    declared: g.declared,
-                })
-                .collect();
-            app.set_cap_groups(ModelRc::new(VecModel::from(caps)));
-
-            // 能力页：注册表视图（组件即条目，组即组）
-            let reg_groups: Vec<RegGroupRow> = snap
-                .cap_groups
-                .iter()
-                .map(|g| RegGroupRow {
-                    id: g.id.clone().into(),
-                    label: g.label.clone().into(),
-                    source: "wasm 组件".into(),
-                    description: "同一组的组件共同提供这一类能力".into(),
-                    enabled: g.declared,
-                    total: g.tools as i32,
-                    active: if g.declared { g.tools as i32 } else { 0 },
-                    broken: 0,
-                    discovered: 0,
-                })
-                .collect();
-            let reg_entries: Vec<RegEntryRow> = snap
-                .tools
-                .iter()
-                .map(|t| RegEntryRow {
-                    id: t.name.clone().into(),
-                    group: t.group.clone().into(),
-                    name: t.name.clone().into(),
-                    source: "wasm 组件".into(),
-                    risk: t.risk.clone().into(),
-                    status: "ok".into(),
-                    enabled: true,
-                    installed: true,
-                    installable: false,
-                    group_enabled: snap
-                        .cap_groups
-                        .iter()
-                        .find(|g| g.id == t.group)
-                        .map(|g| g.declared)
-                        .unwrap_or(true),
-                    note: t.description.clone().into(),
-                })
-                .collect();
-            app.set_reg_summary(
-                format!(
-                    "{} 个组件 · {} 个组 · {} 个工具",
-                    snap.tools.len(),
-                    snap.cap_groups.len(),
-                    snap.tool_count
-                )
-                .into(),
-            );
-            app.set_reg_groups(ModelRc::new(VecModel::from(reg_groups)));
-            app.set_reg_entries(ModelRc::new(VecModel::from(reg_entries)));
 
             // 会话列表
             let rows: Vec<SessionRow> = snap
@@ -917,30 +838,6 @@ impl Engine {
                     .collect::<Vec<_>>(),
             )));
 
-            // 技能
-            let skills: Vec<SkillItem> = snap
-                .skills
-                .iter()
-                .map(|s| SkillItem {
-                    id: s.id.clone().into(),
-                    name: s.name.clone().into(),
-                    trigger: s.trigger.clone().into(),
-                    version: s.version.clone().into(),
-                    chars: s.chars as i32,
-                    state: wpa_engine::skills::state_label(s).into(),
-                    installed: s.installed,
-                    enabled: s.enabled,
-                    broken: s.broken,
-                    dir: s.dir.clone().into(),
-                })
-                .collect();
-            app.set_skill_names(ModelRc::new(VecModel::from(
-                snap.skills
-                    .iter()
-                    .map(|s| s.name.clone().into())
-                    .collect::<Vec<_>>(),
-            )));
-            app.set_skills(ModelRc::new(VecModel::from(skills)));
             app.set_model_options(ModelRc::new(VecModel::from(
                 snap.models
                     .iter()
@@ -1049,6 +946,28 @@ impl Engine {
         }
     }
 
+    /// 真测一次档案连通性（「测试」按钮）。
+    ///
+    /// 阻塞最多 5 秒（探测自带超时）：UI 在另一个线程，界面不会卡住，
+    /// 但这 5 秒内引擎线程不处理别的命令——比"点了没反应"好。
+    fn probe_model(&mut self, name: &str) {
+        toast(&self.window, format!("正在测试 {name} …"));
+        let out = self.rt.block_on(wpa_engine::llm::probe_model(&self.cfg, name));
+        let (msg, tone) = match out {
+            Ok(m) => (m, "ok"),
+            Err(e) => (e, "warn"),
+        };
+        push_trace(
+            &self.window,
+            &self.ui.traces,
+            "model",
+            "模型探测",
+            msg.clone(),
+            tone,
+        );
+        toast(&self.window, msg);
+    }
+
     /// 把引擎给出的效果逐条落地。顺序即语义：先提示，再动作，最后刷新。
     fn apply_effects(&mut self, effects: Vec<wpa_engine::Effect>) {
         use wpa_engine::{Effect, Reload, SessionCmd};
@@ -1082,7 +1001,7 @@ impl Engine {
                     SessionCmd::Export(id) => self.handle(Cmd::SessionExport(id)),
                     SessionCmd::Preview(id) => self.handle(Cmd::SessionView(id)),
                 },
-                Effect::TestModel(name) => self.handle(Cmd::TestModel(name)),
+                Effect::TestModel(name) => self.probe_model(&name),
                 Effect::ResetBreaker(id) => match self.host.as_ref() {
                     Some(h) => {
                         let had = h.reset_breaker(&id);
@@ -1226,35 +1145,6 @@ impl Engine {
                 Some(Err(e)) => toast(&self.window, format!("初始化失败：{e}")),
                 None => toast(&self.window, "空间注册表不可用"),
             },
-            Cmd::PickTool(name) => self.describe_tool(&name),
-            Cmd::ToolTest(name) => self.test_tool(&name),
-            // 旧能力页的 `(id, op)` 协议：组概念已删除，能对上组件语义的三种操作
-            // 直接落到组件管理上，其余（组/换组）明确说明为什么不再支持。
-            // 能力页本身在下一轮改成组件管理页，这条兼容路径届时一并删除。
-            Cmd::RegOp { id, op } => match op.as_str() {
-                "enable" => self.page_action("components.enable", &id),
-                "disable" => self.page_action("components.disable", &id),
-                "uninstall" => self.page_action("components.uninstall", &id),
-                "install" => toast(&self.window, "安装请用组件页的「安装」按钮选择 .wasm"),
-                other => toast(
-                    &self.window,
-                    format!("「{other}」是旧注册表时代的组操作，已取消：一个 .wasm 就是一个组件"),
-                ),
-            },
-            Cmd::ResetGroupBreakers(id) => match self.host.as_ref() {
-                Some(h) => {
-                    let had = h.reset_breaker(&id);
-                    toast(
-                        &self.window,
-                        if had {
-                            format!("组件 {id} 的熔断已复位")
-                        } else {
-                            format!("组件 {id} 当前没有熔断记录")
-                        },
-                    );
-                }
-                None => toast(&self.window, "组件宿主未装载"),
-            },
             Cmd::SwitchDomain(id) => {
                 // 界面下拉给的是显示名，表格行给的是 id：两种都收，统一归一成 id。
                 let root = self.cfg.domains_root();
@@ -1288,24 +1178,6 @@ impl Engine {
                     Err(e) => toast(&self.window, format!("删除失败：{e}")),
                 }
             }
-            Cmd::OpenSkillsDir => {
-                let dir = self.cfg.data_root().join("skills");
-                open_in_explorer(&dir, &self.window);
-            }
-            Cmd::OpenPluginsDir => {
-                let dir = self.cfg.components_root();
-                open_in_explorer(&dir, &self.window);
-            }
-            Cmd::SkillPick(name) => self.describe_skill(&name),
-            // 旧技能页的四个按钮：语义都在引擎，这里只把 (name, op) 翻译成动作名。
-            Cmd::SkillOp { name, op } => match op.as_str() {
-                "enable" | "disable" => self.page_action("skill.toggle", &name),
-                "uninstall" | "remove" => self.page_action("skill.remove", &name),
-                "install" => toast(&self.window, "用「导入技能包」选择 zip / md / 目录"),
-                other => toast(&self.window, format!("未知技能操作：{other}")),
-            },
-            Cmd::SkillRemove { name } => self.page_action("skill.remove", &name),
-            Cmd::SkillImport { path } => self.page_action("skill.import", &path),
             Cmd::UseModel(name) => {
                 self.cfg.llm.active = Some(name.clone());
                 if let Some(p) = self.cfg.llm.profiles.iter().find(|p| p.name == name) {
@@ -1581,85 +1453,6 @@ impl Engine {
     // 领域 / 技能 / 模型
     // -----------------------------------------------------------------------
 
-    /// 能力页/工具页选中一条：把详情填进右栏。
-    fn describe_tool(&mut self, name: &str) {
-        let Some(agent) = &self.agent else {
-            toast(&self.window, "会话未就绪");
-            return;
-        };
-        let Some(tool) = agent.tools().get(name) else {
-            toast(&self.window, format!("工具 {name} 不存在"));
-            return;
-        };
-        let (brief, risk, group) = {
-            let brief = tool.brief();
-            let risk = format!("{:?}", tool.risk()).to_lowercase();
-            let group = self
-                .loaded
-                .iter()
-                .find(|c| c.tools.iter().any(|t| t == name))
-                .map(|c| c.id.clone())
-                .unwrap_or_else(|| "core".to_string());
-            (brief, risk, group)
-        };
-        let (n, g, r, b) = (name.to_string(), group, risk, brief);
-        ui_set(&self.window, move |app| {
-            app.set_ab_id(n.clone().into());
-            app.set_ab_name(n.into());
-            app.set_ab_group(g.into());
-            app.set_ab_source("wasm 组件 / 内核内置".into());
-            app.set_ab_risk(r.into());
-            app.set_ab_status("ok".into());
-            app.set_ab_note(b.into());
-            app.set_ab_installed(true);
-            app.set_ab_installable(false);
-            app.set_ab_enabled(true);
-        });
-    }
-
-    /// 工具冒烟：只调无副作用的能力（`*list` / `*status` 一类）。
-    fn test_tool(&mut self, name: &str) {
-        if !name.contains("list") && !name.contains("status") {
-            toast(
-                &self.window,
-                format!("{name} 有副作用，不在这里直连调用；请在对话里用自然语言触发"),
-            );
-            return;
-        }
-        self.tool_call(name, serde_json::json!({}));
-    }
-
-    fn describe_skill(&mut self, name: &str) {
-        let skills = wpa_engine::skills::scan(&self.cfg.data_root());
-        let Some(s) = skills.into_iter().find(|s| s.name == name) else {
-            toast(&self.window, format!("找不到技能 {name}"));
-            return;
-        };
-        let (n, v, st, tr, d, ch, inst, en, br) = (
-            s.name.clone(),
-            s.version.clone(),
-            wpa_engine::skills::state_label(&s),
-            s.trigger.clone(),
-            s.dir.clone(),
-            s.chars as i32,
-            s.installed,
-            s.enabled,
-            s.broken,
-        );
-        ui_set(&self.window, move |app| {
-            app.set_sk_cur(n.clone().into());
-            app.set_sk_has(true);
-            app.set_sk_name(n.into());
-            app.set_sk_version(v.into());
-            app.set_sk_state(st.into());
-            app.set_sk_trigger(tr.into());
-            app.set_sk_dir(d.into());
-            app.set_sk_chars(ch);
-            app.set_sk_installed(inst);
-            app.set_sk_enabled(en);
-            app.set_sk_broken(br);
-        });
-    }
 
     // -----------------------------------------------------------------------
     // 工具调用（界面动作 → 组件）

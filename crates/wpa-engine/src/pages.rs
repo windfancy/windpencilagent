@@ -99,7 +99,10 @@ pub const ACTIONS: &[(&str, &str)] = &[
     // —— 组件运行时（数据在 components/ 目录）——
     ("components.rescan", "重新扫描"),
     ("components.open-dir", "打开目录"),
+    ("components.install", "安装"),
+    ("components.enable", "启用"),
     ("components.disable", "停用"),
+    ("components.uninstall", "卸载"),
     ("components.reset-breaker", "复位熔断"),
 ];
 
@@ -634,6 +637,9 @@ fn space_row(s: &SpaceRow) -> Row {
 ///
 /// 合并成一页的理由：两张表回答的是同一个问题——"这套装配给了我什么"。
 /// 分两页时用户要来回对照"这个工具是谁提供的"。
+///
+/// 组件表是**文件 + 装配**两面的合成（见 `components_admin::rows`）：
+/// 停用的、坏掉的也要在表里，否则用户会遇到"我明明停用了，界面却没变化"。
 fn components(snap: &Snapshot) -> PageSpec {
     let tool_rows: Vec<Row> = snap
         .tools
@@ -649,25 +655,52 @@ fn components(snap: &Snapshot) -> PageSpec {
         })
         .collect();
 
+    let on = snap.components.iter().filter(|c| c.enabled && c.broken.is_none()).count();
+    let off = snap.components.iter().filter(|c| !c.enabled).count();
+    let bad = snap.components.iter().filter(|c| c.enabled && c.broken.is_some()).count();
+    let mut stats = vec![
+        Stat { label: "启用".into(), value: on.to_string(), hint: String::new() },
+        Stat { label: "工具".into(), value: snap.tool_count.to_string(), hint: String::new() },
+    ];
+    if off > 0 {
+        stats.push(Stat {
+            label: "停用".into(),
+            value: off.to_string(),
+            hint: "改回文件名即可启用".into(),
+        });
+    }
+    if bad > 0 {
+        stats.push(Stat {
+            label: "损坏".into(),
+            value: bad.to_string(),
+            hint: "清单缺失或与二进制不符".into(),
+        });
+    }
+
     PageSpec::host(
         ids::COMPONENTS,
         "组件与能力",
-        "已装载的 wasm 组件与它们注册的工具：模型能调到什么，全在这里。",
+        "一个 .wasm 就是一个组件：装进来即启用，停用即改名，卸载移入 _removed。",
         "plug",
         order_of(ids::COMPONENTS),
     )
-    .with(Block::Stats(vec![
-        Stat { label: "组件".into(), value: snap.components.len().to_string(), hint: String::new() },
-        Stat { label: "工具".into(), value: snap.tool_count.to_string(), hint: String::new() },
-    ]))
+    .with(Block::Stats(stats))
     .with(Block::Table {
         columns: vec![
             Column { key: "id".into(), label: "组件".into(), weight: 4 },
-            Column { key: "version".into(), label: "版本".into(), weight: 1 },
+            Column { key: "world".into(), label: "世界".into(), weight: 1 },
+            Column { key: "caps".into(), label: "能力".into(), weight: 3 },
             Column { key: "tools".into(), label: "工具".into(), weight: 1 },
             Column { key: "views".into(), label: "页面".into(), weight: 1 },
+            Column { key: "state".into(), label: "状态".into(), weight: 3 },
         ],
         rows: snap.components.iter().map(component_row).collect(),
+    })
+    .with(Block::Text {
+        title: "能装什么".into(),
+        body: "组件从 components/ 装载；安装会先校验清单（没有清单的裸 wasm 装进来只会\n\
+               变成「点了没反应」）。停用是可逆的：把 .wasm.disabled 改回 .wasm 即可。"
+            .into(),
     })
     .with(Block::Table {
         columns: vec![
@@ -680,22 +713,55 @@ fn components(snap: &Snapshot) -> PageSpec {
     })
     .action("components.rescan")
     .action("components.open-dir")
-    .when_empty("没有装载任何组件")
+    .action("components.install")
+    .when_empty("组件目录里还没有 .wasm：点「安装」选一个，或「打开目录」把文件放进去")
 }
 
 fn component_row(c: &ComponentRow) -> Row {
+    let state = if !c.enabled {
+        "已停用".to_string()
+    } else if let Some(err) = &c.broken {
+        format!("损坏：{err}")
+    } else if c.breaker == "open" {
+        "熔断中".to_string()
+    } else if c.breaker == "half-open" {
+        "半开探测".to_string()
+    } else {
+        "运行中".to_string()
+    };
+    let tone = if !c.enabled {
+        Tone::Muted
+    } else if c.broken.is_some() || c.breaker == "open" {
+        Tone::Error
+    } else {
+        Tone::Ok
+    };
+
+    // 动作按状态给：停用的只能启用/卸载；启用中的可以停用/卸载；
+    // 熔断中的额外给一个"复位"——那是唯一能让它立刻恢复的操作。
+    let mut actions: Vec<String> = Vec::new();
+    if c.enabled {
+        actions.push("components.disable".into());
+    } else {
+        actions.push("components.enable".into());
+    }
+    if c.breaker == "open" || c.breaker == "half-open" {
+        actions.push("components.reset-breaker".into());
+    }
+    actions.push("components.uninstall".into());
+
     Row {
         key: c.id.clone(),
         cells: vec![
             format!("{} ({})", c.name, c.id),
-            c.version.clone(),
+            if c.world.is_empty() { "-".into() } else { c.world.clone() },
+            if c.caps.is_empty() { "-".into() } else { c.caps.join(", ") },
             c.tools.to_string(),
             c.views.to_string(),
+            state,
         ],
-        tone: if c.tools == 0 && c.views == 0 { Tone::Muted } else { Tone::Ok },
-        // 停用 = 改名 `x.wasm.disabled`，不删文件：这是可逆的，
-        // 所以不需要前端二次确认，但按钮文案要用"停用"而不是"删除"。
-        actions: vec!["components.disable".into()],
+        tone,
+        actions,
     }
 }
 
@@ -1201,6 +1267,98 @@ pub fn format_time(ms: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 组件页：三种状态（运行 / 停用 / 损坏）都要在表里，动作按状态给。
+    ///
+    /// 这条测试守的是"停用了却从页面消失"那类问题：页面是用户唯一能看见
+    /// "装了什么"的地方，少一行就等于少一个事实。
+    #[test]
+    fn components_page_lists_every_state_with_matching_actions() {
+        let snap = Snapshot {
+            components: vec![
+            ComponentRow {
+                id: "core.todo".into(),
+                name: "任务板".into(),
+                version: "0.1.0".into(),
+                abi: "wpa@1.4.0".into(),
+                world: "full".into(),
+                tools: 2,
+                views: 1,
+                enabled: true,
+                broken: None,
+                caps: vec!["kv".into()],
+                breaker: "closed".into(),
+            },
+            ComponentRow {
+                id: "core.off".into(),
+                name: "停用的".into(),
+                version: "0.1.0".into(),
+                abi: "wpa@1.4.0".into(),
+                world: "base".into(),
+                tools: 0,
+                views: 0,
+                enabled: false,
+                broken: None,
+                caps: Vec::new(),
+                breaker: String::new(),
+            },
+            ComponentRow {
+                id: "core.bad".into(),
+                name: "坏的".into(),
+                version: String::new(),
+                abi: String::new(),
+                world: String::new(),
+                tools: 0,
+                views: 0,
+                enabled: true,
+                broken: Some("缺少清单".into()),
+                caps: Vec::new(),
+                breaker: String::new(),
+            },
+            ComponentRow {
+                id: "core.tripped".into(),
+                name: "熔断的".into(),
+                version: "0.1.0".into(),
+                abi: "wpa@1.4.0".into(),
+                world: "full".into(),
+                tools: 1,
+                views: 0,
+                enabled: true,
+                broken: None,
+                caps: Vec::new(),
+                breaker: "open".into(),
+            },
+            ],
+            ..Default::default()
+        };
+
+        let page = components(&snap);
+        let table = page
+            .blocks
+            .iter()
+            .find_map(|b| match b {
+                Block::Table { rows, .. } => Some(rows),
+                _ => None,
+            })
+            .expect("组件页必须有组件表");
+        assert_eq!(table.len(), 4, "四种状态都要出现在表里");
+
+        let row = |id: &str| table.iter().find(|r| r.key == id).expect("行存在");
+        assert!(row("core.todo").actions.contains(&"components.disable".to_string()));
+        assert!(row("core.off").actions.contains(&"components.enable".to_string()));
+        assert!(
+            row("core.tripped")
+                .actions
+                .contains(&"components.reset-breaker".to_string()),
+            "熔断中的组件必须给一个能立刻恢复的按钮"
+        );
+        assert!(row("core.bad").cells.last().unwrap().contains("损坏"));
+
+        for a in ["components.rescan", "components.open-dir", "components.install"] {
+            assert!(page.actions.iter().any(|x| x == a), "缺少页级动作 {a}");
+            assert!(is_known_action(a), "{a} 没登记进 ACTIONS");
+        }
+    }
 
     /// 领域页：选中一个领域后，表单必须带三段说明书 + 组件勾选，且提交名是 domain.save。
     #[test]

@@ -235,94 +235,6 @@ pub fn tool_surface(tools: &[ToolRow], group_ids: &[String]) -> usize {
         .count()
 }
 
-/// 能力页左栏的一行：一个**基座能力组**（不是插件契约组）。
-///
-/// 为什么要单独一个结构：`GroupRow` 来自契约群组（插件装出来的），
-/// 纯基座模式下它是空的；而能力页要展示的是 `catalog::CAP_GROUPS` 那 8 组
-/// ——它们永远存在，只是可能有 0 个工具。"组存在"和"组里有东西"是两件事，
-/// 混成一个列表会让用户以为"没有组"。
-#[derive(Debug, Clone, Default, Serialize)]
-pub struct CapGroupRow {
-    pub id: String,
-    pub label: String,
-    /// 实现 crate（`domain.toml` 引用的是 id，source 只用于"这是谁提供的"）
-    pub source: String,
-    /// 该组下**当前工具面里**的工具数
-    pub tools: usize,
-    /// 当前领域是否声明了这个组（false = 被领域收敛掉了，工具不会下发）
-    pub declared: bool,
-}
-
-
-/// 注册表里的一个组（能力页左栏）。
-#[derive(Debug, Clone, Default, Serialize)]
-pub struct RegGroupRow {
-    pub id: String,
-    pub label: String,
-    /// 用户可编辑的组描述（管理 UI 的副标题）。
-    pub description: String,
-    /// builtin / plugin / declarative
-    pub source: String,
-    pub enabled: bool,
-    /// 该组条目总数
-    pub total: usize,
-    /// 其中当前生效的条数（装好+开着+健康）
-    pub active: usize,
-    /// 缺文件的条数
-    pub broken: usize,
-    /// 未安装的条数
-    pub discovered: usize,
-}
-
-/// 该组是否进入「插件工具管理」UI。
-///
-/// `core` / `sandbox` / `shell` / `space` / `memory` 这 5 组是基座内置基础能力，
-/// 由基座自己管理，不进插件工具管理界面；其余组（含「未分配」）都归 UI 管理。
-pub fn is_managed_group(id: &str) -> bool {
-    // 技能不进能力页：它有自己的一级页（与「能力」平级）。
-    // 把 skills 组混在工具组里，用户会以为技能是某个组的附属物——
-    // 这正是"技能只能看不能管"那版的问题。
-    if id == SKILLS_GROUP {
-        return false;
-    }
-    !matches!(id, "core" | "sandbox" | "shell" | "space" | "memory" | "kb")
-}
-
-/// 技能组 id。旧实现从 `plugin_host::adopt` 取，那个 crate 已随 dll 插件树删除。
-pub const SKILLS_GROUP: &str = "skills";
-
-/// 保留的「未分配」组 id。
-///
-/// **只能指向装配层的同一个常量**：这里曾经自己写了一份 `"__unassigned__"`，
-/// 而 `components::UNASSIGNED_GROUP` 是 `"unassigned"`，两处不一致的后果是
-/// 界面上"未分配"组永远匹配不上（组存在、条目数为 0，且没有任何报错）。
-pub const UNASSIGNED: &str = "unassigned";
-
-/// 是否为保留的「未分配」组。
-pub fn is_unassigned(id: &str) -> bool {
-    id == UNASSIGNED
-}
-
-/// 注册表里的一个条目（能力页中栏）。
-#[derive(Debug, Clone, Default, Serialize)]
-pub struct RegEntryRow {
-    pub id: String,
-    pub group: String,
-    pub name: String,
-    pub source: String,
-    pub risk: String,
-    /// ok / broken / discovered
-    pub status: String,
-    pub enabled: bool,
-    pub installed: bool,
-    /// 未安装但文件齐备 → 可点"安装"（候选行为 true，已装行为 false）
-    pub installable: bool,
-    /// 组是否启用（决定它最终生不生效）
-    pub group_enabled: bool,
-    pub note: String,
-    pub capabilities: Vec<String>,
-}
-
 /// 单个已装载组件行（组件库页）。
 ///
 /// 数据源是装配期的 `InstallReport.loaded`。`views` 是该组件声明的页面数——
@@ -332,12 +244,22 @@ pub struct ComponentRow {
     pub id: String,
     pub name: String,
     pub version: String,
+    /// 契约版本（`wpa@1.4.0`）；读不到清单时为空。
+    pub abi: String,
     /// base / standard / full。
     pub world: String,
     /// 注册进工具面的工具数。
     pub tools: usize,
     /// 声明的页面数。
     pub views: usize,
+    /// 文件是否处于启用态（`.wasm` 而不是 `.wasm.disabled`）。
+    pub enabled: bool,
+    /// 启用态却读不出清单 / 装载失败的原因。停用组件不装载，也不算坏。
+    pub broken: Option<String>,
+    /// 组件实际拿到手的能力（来自宿主健康快照，空 = 没有外部能力）。
+    pub caps: Vec<String>,
+    /// 熔断状态：closed / open / half-open。停用组件为空。
+    pub breaker: String,
 }
 
 /// 编辑型页面（领域 / 空间 / 模型）的选中态。
@@ -365,10 +287,6 @@ pub struct Snapshot {
     pub space: String,
     pub tool_count: usize,
     pub tools: Vec<ToolRow>,
-    /// 隔离区工具（未声明组，默认不挂载）
-    pub isolated: Vec<String>,
-    /// 清单启用但本产物未链接的群组
-    pub missing_impls: Vec<String>,
     pub spaces: Vec<SpaceRow>,
     /// 已装入的技能（技能页明细）
     pub skills: Vec<SkillRow>,
@@ -382,13 +300,6 @@ pub struct Snapshot {
     pub domains: Vec<DomainCardRow>,
     /// 模型页：`[[llm.profiles]]` 全部档案（`active` = 当前生效）
     pub models: Vec<ModelRow>,
-    /// 能力页：基座能力组（8 组固定存在，`declared=false` 表示被领域收敛掉）
-    pub cap_groups: Vec<CapGroupRow>,
-    /// 能力页（注册表视图）：组与条目来自 `<data>/registry.toml`，含插件
-    pub reg_groups: Vec<RegGroupRow>,
-    pub reg_entries: Vec<RegEntryRow>,
-    /// 注册表统计摘要（一行文字）
-    pub reg_summary: String,
     /// 会话页（`base-store` 的 `sess` 库）
     pub sessions: Vec<SessionRow>,
     /// 组件库页：已装载组件（世界层级 / 工具数 / 声明页数）
@@ -432,37 +343,6 @@ mod tests {
         assert!(line.contains("未配置模型"));
         assert!(line.contains("全局"));
         assert!(line.contains("工具 0 个"));
-    }
-
-    #[test]
-    fn managed_group_excludes_builtin_base_groups() {
-        for id in ["core", "sandbox", "shell", "space", "memory", "kb"] {
-            assert!(!is_managed_group(id), "{id} 是内置基础能力组，不应进插件管理 UI");
-        }
-        assert!(is_managed_group("file"));
-        assert!(is_managed_group("net"));
-        assert!(is_managed_group("text"));
-        assert!(is_managed_group("my_plugin"));
-        assert!(is_managed_group(UNASSIGNED), "未分配组也归管理 UI 使用");
-        assert!(
-            !is_managed_group(SKILLS_GROUP),
-            "技能组归「技能」页，不进能力页的组树"
-        );
-    }
-
-    #[test]
-    fn is_unassigned_only_matches_reserved_id() {
-        assert!(is_unassigned(UNASSIGNED));
-        assert!(!is_unassigned("__unassigned__"), "旧 id 已迁移，不再视为未分配");
-        assert!(!is_unassigned("core"));
-        assert!(!is_unassigned("未分配"));
-        assert!(!is_unassigned(""));
-    }
-
-    #[test]
-    fn reg_group_row_carries_description() {
-        let row = RegGroupRow { description: "示例描述".to_string(), ..Default::default() };
-        assert_eq!(row.description, "示例描述");
     }
 
     #[test]

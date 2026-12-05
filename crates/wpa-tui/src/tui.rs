@@ -271,19 +271,20 @@ impl App {
                 .collect();
         }
 
-        snap.components = self
+        // 组件页：与桌面端同一个合成函数（文件层面 + 装配层面），
+        // 否则"终端里看到的组件"和"桌面里看到的"会不一样。
+        let health = self
             .report
-            .loaded
-            .iter()
-            .map(|c| wpa_engine::ComponentRow {
-                id: c.id.clone(),
-                name: c.name.clone(),
-                version: c.version.clone(),
-                world: "wasm".to_string(),
-                tools: c.tools.len(),
-                views: self.report.views.iter().filter(|v| v.component == c.id).count(),
-            })
-            .collect();
+            .host
+            .as_ref()
+            .map(|h| h.health())
+            .unwrap_or_default();
+        snap.components = wpa_engine::components_admin::rows(
+            &self.cfg,
+            &self.report.loaded,
+            &self.report.views,
+            &health,
+        );
 
         if let Some(p) = &self.persist {
             snap.sessions = p
@@ -642,13 +643,24 @@ impl App {
                 Effect::Reload(Reload::Snapshot) => self.replan(),
                 Effect::Reload(Reload::Rebuild) => self.rebuild_agent(),
                 Effect::Session(cmd) => self.session_cmd(cmd),
-                Effect::TestModel(name) => self.set_status(format!(
-                    "档案 {name}：终端不做连通性探测，下一轮对话即可验证"
-                )),
+                Effect::TestModel(name) => self.probe_model(&name),
                 Effect::ResetBreaker(id) => self.set_status(format!(
                     "组件 {id}：终端不持有宿主句柄，重启即复位熔断"
                 )),
             }
+        }
+    }
+
+    /// 真测一次档案连通性。终端同步等（自带 5 秒超时），结果进状态行。
+    fn probe_model(&mut self, name: &str) {
+        self.set_status(format!("正在测试 {name} …"));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        match rt.block_on(wpa_engine::llm::probe_model(&self.cfg, name)) {
+            Ok(m) => self.set_status(m),
+            Err(e) => self.set_status(e),
         }
     }
 

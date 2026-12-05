@@ -132,6 +132,67 @@ pub fn summary(items: &[ComponentItem]) -> String {
     s
 }
 
+/// 把"文件层面的事实"（[`scan`]）与"装配层面的事实"（已装载工具 / 页面 / 能力 /
+/// 熔断）合成组件页的行。
+///
+/// 三者必须合成一张表：只给文件层面的，用户看到"有 5 个 .wasm"却不知道哪个真在
+/// 生效；只给装配层面的，停用与损坏的组件就凭空消失——那正是"停用了但界面没变化"
+/// 的来源。
+pub fn rows(
+    cfg: &AppConfig,
+    loaded: &[crate::minimal::LoadedComponent],
+    views: &[wasm_host::ComponentView],
+    health: &[wasm_host::Health],
+) -> Vec<crate::snapshot::ComponentRow> {
+    let (items, _) = scan(cfg);
+    let mut out: Vec<crate::snapshot::ComponentRow> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+
+    for it in &items {
+        let l = loaded.iter().find(|l| l.id == it.id);
+        let h = health.iter().find(|h| h.id == it.id);
+        let prefix = format!("{}.", it.id);
+        out.push(crate::snapshot::ComponentRow {
+            id: it.id.clone(),
+            name: it.name.clone(),
+            version: it.version.clone(),
+            abi: it.abi.clone(),
+            world: it.world.clone(),
+            tools: l.map(|l| l.tools.len()).unwrap_or(0),
+            views: views.iter().filter(|v| v.id.starts_with(&prefix)).count(),
+            enabled: it.enabled,
+            broken: it.broken.clone(),
+            caps: h.map(|h| h.caps.clone()).unwrap_or_default(),
+            breaker: h.map(|h| h.breaker.to_string()).unwrap_or_default(),
+        });
+        seen.push(it.id.clone());
+    }
+
+    // 装载成功但文件不在扫描范围（例如 `[components].dir` 指向别处）：
+    // 装配是既成事实，不能因为目录对不上就从页面上消失。
+    for l in loaded {
+        if seen.contains(&l.id) {
+            continue;
+        }
+        let h = health.iter().find(|h| h.id == l.id);
+        let prefix = format!("{}.", l.id);
+        out.push(crate::snapshot::ComponentRow {
+            id: l.id.clone(),
+            name: l.name.clone(),
+            version: l.version.clone(),
+            abi: String::new(),
+            world: h.map(|h| h.world.clone()).unwrap_or_default(),
+            tools: l.tools.len(),
+            views: views.iter().filter(|v| v.id.starts_with(&prefix)).count(),
+            enabled: true,
+            broken: None,
+            caps: h.map(|h| h.caps.clone()).unwrap_or_default(),
+            breaker: h.map(|h| h.breaker.to_string()).unwrap_or_default(),
+        });
+    }
+    out
+}
+
 fn find(items: &[ComponentItem], id: &str, enabled: bool) -> Option<ComponentItem> {
     items.iter().find(|i| i.id == id && i.enabled == enabled).cloned()
 }
@@ -262,6 +323,46 @@ mod tests {
         // 回收站里的不再被扫到
         let (items, _) = scan(&cfg);
         assert!(items.is_empty());
+    }
+
+    #[test]
+    fn rows_merge_file_state_with_loaded_state() {
+        let (cfg, dir) = tmp_cfg();
+        std::fs::write(dir.join("core.x.wasm"), b"broken").unwrap();
+        std::fs::write(dir.join("core.y.wasm.disabled"), b"off").unwrap();
+        let loaded = vec![crate::minimal::LoadedComponent {
+            id: "core.x".into(),
+            name: "X".into(),
+            version: "1.0".into(),
+            tools: vec!["x.one".into(), "x.two".into()],
+        }];
+        let rows = rows(&cfg, &loaded, &[], &[]);
+        assert_eq!(rows.len(), 2, "{rows:?}");
+
+        let x = rows.iter().find(|r| r.id == "core.x").unwrap();
+        assert!(x.enabled);
+        assert_eq!(x.tools, 2, "工具数来自装配层");
+        assert!(x.broken.is_some(), "文件层面读不出清单要如实标出来");
+
+        let y = rows.iter().find(|r| r.id == "core.y").unwrap();
+        assert!(!y.enabled);
+        assert_eq!(y.tools, 0);
+        assert!(y.broken.is_none(), "停用组件不装载，不算损坏");
+    }
+
+    #[test]
+    fn rows_keep_loaded_components_outside_the_scanned_dir() {
+        let (cfg, _dir) = tmp_cfg();
+        let loaded = vec![crate::minimal::LoadedComponent {
+            id: "core.z".into(),
+            name: "Z".into(),
+            version: "2.0".into(),
+            tools: vec!["z.one".into()],
+        }];
+        let rows = rows(&cfg, &loaded, &[], &[]);
+        assert_eq!(rows.len(), 1, "装配是既成事实，目录对不上也不能从页面消失");
+        assert_eq!(rows[0].id, "core.z");
+        assert!(rows[0].enabled);
     }
 
     #[test]

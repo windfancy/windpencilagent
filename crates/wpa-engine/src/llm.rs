@@ -16,6 +16,8 @@ use base_llm::{
     ToolSchema,
 };
 
+use crate::config::AppConfig;
+
 /// 多档降级 provider：按顺序尝试，任一成功即返回。
 pub struct FallbackProvider {
     chain: Vec<Arc<dyn LlmProvider>>,
@@ -148,5 +150,108 @@ mod tests {
     fn empty_chain_yields_none() {
         let (p, _) = FallbackProvider::build(&[]);
         assert!(p.is_none());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 模型档案连通性探测
+// ---------------------------------------------------------------------------
+
+/// 真测一次档案连通性（界面上「测试」按钮的语义）。
+///
+/// 为什么不"等下一轮对话自然验证"：那一轮可能是三分钟后、也可能带着一串工具调用，
+/// 用户点了「测试」却得不到任何即时反馈，等于按钮没接线。
+///
+/// 判定口径（按 HTTP 状态，不解析响应体——不同厂商格式不同，解析只会制造误报）：
+/// - 2xx：连通；
+/// - 401/403：服务可达但凭证被拒（最需要用户知道的一类失败）；
+/// - 404/405：服务可达，只是该厂商没有 `/models` 端点（Anthropic 就是这样）；
+/// - 其余：按状态码如实报。
+///
+/// 密钥只放进请求头，不进日志、不进错误文案。
+pub async fn probe_model(cfg: &AppConfig, name: &str) -> Result<String, String> {
+    let p = cfg
+        .llm
+        .profiles
+        .iter()
+        .find(|p| p.name == name)
+        .ok_or_else(|| format!("档案 {name} 不存在"))?;
+    let base = p.base_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return Err(format!("档案 {name} 没有填 base_url"));
+    }
+    if !base.starts_with("http://") && !base.starts_with("https://") {
+        return Err(format!("档案 {name} 的 base_url 必须以 http(s):// 开头：{base}"));
+    }
+    let url = format!("{base}/models");
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .map_err(|e| format!("HTTP 客户端创建失败：{e}"))?;
+    let mut req = client.get(&url);
+    if let Some(k) = p.api_key.as_ref().filter(|k| !k.trim().is_empty()) {
+        req = req.bearer_auth(k.trim());
+    }
+    match req.send().await {
+        Ok(r) => {
+            let code = r.status().as_u16();
+            match code {
+                200..=299 => Ok(format!("{name} 连通（{base}，HTTP {code}）")),
+                401 | 403 => Err(format!("{name} 服务可达但凭证被拒（HTTP {code}）")),
+                404 | 405 => Ok(format!(
+                    "{name} 服务可达（该厂商没有 /models 端点，HTTP {code}）"
+                )),
+                _ => Err(format!("{name} 返回 HTTP {code}")),
+            }
+        }
+        Err(e) => Err(format!("{name} 连不上：{e}")),
+    }
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::*;
+
+    fn profile(name: &str, base: &str) -> LlmProfile {
+        LlmProfile {
+            name: name.into(),
+            driver: "openai".into(),
+            base_url: base.into(),
+            model: "m".into(),
+            api_key: Some("sk-test".into()),
+            temperature: None,
+            max_tokens: None,
+            enabled: true,
+            mode: "agent".into(),
+            context_window: Some(32_000),
+            supports_tools: Some(true),
+            supports_vision: Some(false),
+            cost_per_1k_in: None,
+            cost_per_1k_out: None,
+            reasoning_effort: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_profile_is_an_error() {
+        let cfg = AppConfig::default();
+        let err = probe_model(&cfg, "nope").await.unwrap_err();
+        assert!(err.contains("不存在"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn empty_base_url_is_an_error() {
+        let mut cfg = AppConfig::default();
+        cfg.llm.profiles.push(profile("p", "  "));
+        let err = probe_model(&cfg, "p").await.unwrap_err();
+        assert!(err.contains("base_url"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn non_http_scheme_is_refused() {
+        let mut cfg = AppConfig::default();
+        cfg.llm.profiles.push(profile("p", "ftp://example.com"));
+        let err = probe_model(&cfg, "p").await.unwrap_err();
+        assert!(err.contains("http"), "{err}");
     }
 }

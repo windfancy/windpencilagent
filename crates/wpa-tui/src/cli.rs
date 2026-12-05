@@ -520,18 +520,13 @@ fn show_ui_views(cfg: &AppConfig) -> anyhow::Result<()> {
     let snap = wpa_engine::Snapshot {
         data_root: cfg.data_root().display().to_string(),
         tool_count: loaded.tool_count(),
-        components: loaded
-            .loaded
-            .iter()
-            .map(|l| wpa_engine::ComponentRow {
-                id: l.id.clone(),
-                name: l.name.clone(),
-                version: l.version.clone(),
-                world: String::new(),
-                tools: l.tools.len(),
-                views: views.iter().filter(|v| v.component == l.id).count(),
-            })
-            .collect(),
+        // 组件页数据与桌面端/终端同一来源（文件 + 装配两面合成）。
+        components: wpa_engine::components_admin::rows(
+            cfg,
+            &loaded.loaded,
+            &views,
+            &loaded.host.health(),
+        ),
         // 领域行要填：领域页的 KB / 扩展表与两张「新增」表单只有在**选中一个
         // 领域**时才拼出来。不填的话 ui-views 永远显示 `table(0)`，验收时
         // 看不到"这页到底有没有那些块"。
