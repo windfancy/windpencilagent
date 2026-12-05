@@ -2,7 +2,9 @@
 
 > 状态：**执行中**（2026-12-05 决策已定，见 §8）。
 > 进度：R1 ✅（动作路由器 + 58 动作全接线）· R2 ✅（组件管理页 + 技能页收敛 +
-> 模型探测/熔断复位补真）· R3 起未开工。每批开工前整包备份源码。
+> 模型探测/熔断复位补真）· R3 进行中（第 1 步：wt@1.0.0 装载/清单/调用 + 最小 WASI
+> 已跑通，用 windtoolkit 真实组件验收；第 2 步：切换主路径 + 重写 4 个内置组件 +
+> 删 wpa@1.4）。每批开工前整包备份源码。
 > 依据：对 `crates/wpa-desktop` / `wpa-tui` / `wpa-engine` / `wasm-host` / `wit/` /
 > `components-src/` 与 `d:/github/Wind-Pi`、`d:/github/windtoolkit-wit` 的逐文件核对。
 >
