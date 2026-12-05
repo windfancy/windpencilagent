@@ -24,3 +24,9 @@ tokio = { workspace = true }
 toml = "0.8"
 zip = { workspace = true }
 tracing = { workspace = true }
+base64 = { workspace = true }
+native-tls = { workspace = true }
+x509-parser = { workspace = true }
+
+[dev-dependencies]
+base64 = { workspace = true }

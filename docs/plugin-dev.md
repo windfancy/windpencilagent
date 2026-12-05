@@ -108,6 +108,10 @@ fn remember(key: &str, value: &str) -> Result<(), String> {
 方法名与请求/响应形状见 [`wt-host-call.md`](wt-host-call.md)。
 参数没有编译期类型，宿主会严格校验并在错误里指明缺哪个键——**别自己猜形状**。
 
+网络能力的声明名与本地不同：`tcp` / `udp` / `dns` / `tls` 是 P1 一次性探测，
+`tcp_stream` / `session` / `job` / `wordlist` / `listen` / `tls_identity` 是 P2
+有状态句柄。要哪一类就在 `capabilities` 里写哪一个。
+
 ## 四、要页面就导出 `ui`
 
 ```rust
@@ -178,6 +182,12 @@ windpencilagent-tui.exe ui-views     # 12 页 + 被拒的页面声明
 | 页面不出现 | 页 id 没带组件前缀，或动作名未登记 | 看 `ui-views` 的被拒声明 |
 | 页面不刷新 | `views()` 读了缓存/静态数据 | 每次调用都要重新读自己的存储 |
 | 文件写入失败 | `[components].fs_roots` 没包含该目录 | 加到配置里（空 = 全拒） |
+| 网络调用返回「主机不在 net_hosts」 | 网络主机白名单没写这个主机 | 写进 `[components].net_hosts`（与 `http_hosts` 是两张表） |
+| 网络调用返回「端口不在 net_ports」 | 端口没授权 | 写 `"443"` 或区间 `"8000-8100"` |
+| 连 127.0.0.1 被拒 | 私网地址默认禁止 | 白名单里写字面量 + `net_allow_private = true` |
+| DNS 返回「需要显式 resolver」 | MX/TXT 等类型系统解析给不了 | 在 `dns_resolvers` 里加解析器，请求里带 `resolver` |
+| 「句柄不存在或已关闭」 | 空闲超 10 分钟被 TTL 淘汰，或组件重启了 | 重新 `*_open`；别把句柄当永久凭证 |
+| 「句柄属于另一个组件」 | 句柄跨组件复用 | 句柄只对开它的组件有效，这是刻意的 |
 
 ## 八、不写 wasm：把现成程序接进来
 

@@ -415,7 +415,7 @@ pub fn cards() -> Vec<Card> {
             page: ConfigPage::Security,
             title: "WASM 组件",
             desc: "组件是外挂能力：目录里的 .wasm 装进来后，它注册的工具会直接出现在模型面前。\
-                   三个白名单默认全空 —— 装得上，但一个字节都出不去、一个核心工具都调不动。",
+                   白名单默认全空 —— 装得上，但一个字节都出不去。",
             fields: vec![
                 f(
                     "components.enabled",
@@ -460,16 +460,37 @@ pub fn cards() -> Vec<Card> {
                     ConfigSection::Components,
                 ),
                 f(
-                    "components.exec_programs",
-                    "可执行程序白名单",
-                    "一行一个绝对路径（也认唯一匹配的裸名）。空 = 组件不能启动任何进程。",
+                    "components.net_hosts",
+                    "网络主机白名单",
+                    "一行一个主机（tcp/udp/dns 用；api.example.com / *.example.com）。与「出站主机」分开：允许调接口不等于允许扫端口。空 = 全拒。",
                     FieldKind::List,
                     ConfigSection::Components,
                 ),
                 f(
-                    "components.invoke_allow",
-                    "可回调的核心工具",
-                    "一行一个工具名（如 read / bash）。空 = 组件不能调用任何核心工具；组件自己的工具永远不可回调。",
+                    "components.net_ports",
+                    "网络端口白名单",
+                    "一行一个端口或区间：443 / 8000-8100。空 = 全拒。",
+                    FieldKind::List,
+                    ConfigSection::Components,
+                ),
+                f(
+                    "components.net_allow_private",
+                    "允许连私网",
+                    "关闭时，字面量私网/回环地址一律拒绝（域名解析到私网不受此限）。",
+                    FieldKind::Bool,
+                    ConfigSection::Components,
+                ),
+                f(
+                    "components.dns_resolvers",
+                    "自定义 DNS 解析器",
+                    "一行一个地址（8.8.8.8）。空 = 只能走系统解析（只支持 A/AAAA）。",
+                    FieldKind::List,
+                    ConfigSection::Components,
+                ),
+                f(
+                    "components.listen_bind",
+                    "监听地址白名单",
+                    "一行一个地址（127.0.0.1）。空 = 只允许回环。监听是对外开洞，不要随手加 0.0.0.0。",
                     FieldKind::List,
                     ConfigSection::Components,
                 ),
@@ -678,8 +699,11 @@ impl AppConfig {
             "components.fs_roots" => self.components.fs_roots.join("\n"),
             "components.http_hosts" => self.components.http_hosts.join("\n"),
             "components.http_methods" => self.components.http_methods.join("\n"),
-            "components.exec_programs" => self.components.exec_programs.join("\n"),
-            "components.invoke_allow" => self.components.invoke_allow.join("\n"),
+            "components.net_hosts" => self.components.net_hosts.join("\n"),
+            "components.net_ports" => self.components.net_ports.join("\n"),
+            "components.net_allow_private" => self.components.net_allow_private.to_string(),
+            "components.dns_resolvers" => self.components.dns_resolvers.join("\n"),
+            "components.listen_bind" => self.components.listen_bind.join("\n"),
             "logging.level" => self.logging.level.clone(),
             "logging.keep_days" => self.logging.keep_days.to_string(),
             "run.data_dir" => self.run.data_dir.clone().unwrap_or_default(),
@@ -794,8 +818,13 @@ impl AppConfig {
                 self.components.http_methods =
                     parse_list(v).into_iter().map(|m| m.to_ascii_uppercase()).collect()
             }
-            "components.exec_programs" => self.components.exec_programs = parse_list(v),
-            "components.invoke_allow" => self.components.invoke_allow = parse_list(v),
+            "components.net_hosts" => self.components.net_hosts = parse_list(v),
+            "components.net_ports" => self.components.net_ports = parse_list(v),
+            "components.net_allow_private" => {
+                self.components.net_allow_private = parse_bool(v)?
+            }
+            "components.dns_resolvers" => self.components.dns_resolvers = parse_list(v),
+            "components.listen_bind" => self.components.listen_bind = parse_list(v),
             "logging.level" => self.logging.level = v.to_string(),
             "logging.keep_days" => self.logging.keep_days = uint(v)? as u32,
             "run.data_dir" => self.run.data_dir = opt_text(v),

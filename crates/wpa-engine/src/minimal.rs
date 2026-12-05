@@ -290,10 +290,21 @@ pub fn load_components(
     // 能力提供者：文件与出站都在这里落地（三层闸门的第一、二层）。
     let fs = wasm_host::FsPolicy::rooted(roots, !read_only);
     let audit: Arc<dyn wasm_host::AuditSink> = Arc::new(NullAudit);
+    let net = crate::host_net::NetPolicy::from_config(
+        &cfg.components.net_hosts,
+        &cfg.components.net_ports,
+        &cfg.components.dns_resolvers,
+        &cfg.components.listen_bind,
+    )
+    .with_private(cfg.components.net_allow_private);
+    if net.hosts.is_empty() {
+        warnings.push("组件网络主机白名单为空：tcp/udp/dns 能力对所有组件都是拒绝的".into());
+    }
     let call = Arc::new(crate::host_call::HostCallImpl::new(
         &cfg.data_root(),
         fs,
         http,
+        net,
         read_only,
         audit.clone(),
     ));

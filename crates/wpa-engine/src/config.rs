@@ -64,7 +64,7 @@ pub struct AppConfig {
 /// WASM 组件运行时配置。
 ///
 /// 默认姿态是**能跑但没有对外能力**：目录照扫、组件照装，但 `http_hosts` /
-/// `exec_programs` / `invoke_allow` 三个白名单全空 ⇒ 组件拿不到任何出站与回流。
+/// `http_hosts` / `net_hosts` 白名单全空 ⇒ 组件拿不到任何出站能力。
 /// 这与 `NoServices` 时代的行为一致，区别只是现在"要开就能开"，
 /// 而不用改代码。
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -82,10 +82,19 @@ pub struct ComponentsSection {
     pub http_hosts: Vec<String>,
     /// 允许的出站方法（空 = 全拒；默认只读）。
     pub http_methods: Vec<String>,
-    /// 允许组件执行的程序（绝对路径；也接受"唯一匹配的裸名"；空 = 全拒）。
-    pub exec_programs: Vec<String>,
-    /// 允许组件回调的核心工具名（空 = 全拒）。组件调不动自己注册的工具。
-    pub invoke_allow: Vec<String>,
+    /// 网络原语（tcp / udp / dns）可连的主机；空 = 全拒。
+    ///
+    /// 与 `http_hosts` 分开：允许 `https://api.example.com` 的接口调用，
+    /// 不等于允许对同一主机扫端口。两张白名单是两个授权面。
+    pub net_hosts: Vec<String>,
+    /// 网络原语可连的端口：`"443"` 或区间 `"1-1024"`；空 = 全拒。
+    pub net_ports: Vec<String>,
+    /// 是否允许网络原语连私网/回环地址（默认否；字面量地址还要在白名单里）。
+    pub net_allow_private: bool,
+    /// 允许的自定义 DNS 解析器（`8.8.8.8` / `1.1.1.1`）；空 = 只能走系统解析。
+    pub dns_resolvers: Vec<String>,
+    /// 监听器可绑定的地址；空 = 只允许回环（`127.0.0.1` / `::1`）。
+    pub listen_bind: Vec<String>,
 }
 
 impl Default for ComponentsSection {
@@ -98,8 +107,12 @@ impl Default for ComponentsSection {
             http_hosts: Vec::new(),
             // 只读方法：即便用户开了主机白名单，也不会默认具备写能力。
             http_methods: vec!["GET".into(), "HEAD".into()],
-            exec_programs: Vec::new(),
-            invoke_allow: Vec::new(),
+            // 网络原语默认全关：开一个端口扫描面，必须由配置者显式写白名单。
+            net_hosts: Vec::new(),
+            net_ports: Vec::new(),
+            net_allow_private: false,
+            dns_resolvers: Vec::new(),
+            listen_bind: Vec::new(),
         }
     }
 }
@@ -716,12 +729,26 @@ impl AppConfig {
                 ));
             }
         }
-        for p in &self.components.exec_programs {
-            let path = PathBuf::from(p.trim());
-            // 只校验"看起来是路径"的条目：裸名交给运行时按 PATH/唯一匹配解析，
-            // 保存时校验它会误伤"程序还没装"的合法配置。
-            if path.is_absolute() && !path.is_file() {
-                errs.push(format!("[components].exec_programs 指向的文件不存在：{p}"));
+        for h in &self.components.net_hosts {
+            let h = h.trim();
+            if h.is_empty() {
+                continue;
+            }
+            if h.contains("://") || h.contains('/') || h.contains(':') {
+                errs.push(format!(
+                    "[components].net_hosts 只写主机名（不带协议、路径、端口）：{h}"
+                ));
+            }
+        }
+        for p in &self.components.net_ports {
+            let p = p.trim();
+            if p.is_empty() {
+                continue;
+            }
+            if crate::host_net::parse_port_spec(p).is_none() {
+                errs.push(format!(
+                    "[components].net_ports 里 `{p}` 不是端口或区间（例：443 / 8000-8100）"
+                ));
             }
         }
         for r in &self.components.fs_roots {
@@ -1017,8 +1044,6 @@ fs_roots = []              # 额外的组件文件根（相对路径按 exe 同�
                            # 已由装配层**无条件**授权并自动建出，不必写在这里。
 http_hosts = []            # 出站主机；空 = 全拒（只写主机名，如 api.example.com）
 http_methods = ["GET", "HEAD"]
-exec_programs = []         # 可执行程序绝对路径；空 = 组件不能起进程
-invoke_allow = []          # 组件可回调的核心工具（如 read）；空 = 全拒
 "#;
 
 #[cfg(test)]
@@ -1213,7 +1238,6 @@ model = "ma"
         // 同一段内的别的字段、以及无校验规则的新路径字段都不被牵连
         assert!(cfg.validate_field("app.theme").is_empty());
         assert!(cfg.validate_field("sandbox.restricted_token").is_empty());
-        assert!(cfg.validate_field("components.invoke_allow").is_empty());
 
         cfg.llm.mode = "agent".into();
         assert!(cfg.validate_field("llm.mode").is_empty());

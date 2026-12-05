@@ -187,9 +187,24 @@ wit-wt/
 [components]
 enabled = true
 fs_roots = ["data/knowledge", "data/skills"]  # 组件可读写的文件根
-http_hosts = []        # 出站主机；空 = 全拒
+
+# HTTP 出站（接口调用）
+http_hosts = []        # 空 = 全拒
 http_methods = ["GET", "HEAD"]
+
+# 网络原语（tcp / udp / dns）—— 与 http 是两个授权面：
+# 允许调 https://api.example.com 不等于允许对同一主机扫端口
+net_hosts = []         # 空 = 全拒
+net_ports = []         # "443" / "1-1024"；空 = 全拒
+net_allow_private = false  # 字面量私网/回环地址需要它 + 白名单
+dns_resolvers = []     # 空 = 只用系统解析（只给 A/AAAA）
+listen_bind = []       # 空 = 只回环；监听是对外开洞，别随手写 0.0.0.0
 ```
+
+**能力面是一张方法表**（`host.call(method, payload)`），P0 本地 / P1 网络原语 /
+P2 有状态全部实现：kv、文件、http、raw_store、kb_search、tcp、tcp_batch、udp、
+dns、tls_cert、session_*、tcp_open/step/close、job_*、wordlist_*、listener_*、
+tls_identity_*。请求/响应形状与策略见 [`docs/wt-host-call.md`](docs/wt-host-call.md)。
 
 另加燃料上限（默认 1e9）与内存上限（128MiB）、每组件断路器。组件出错不拖垮基座：
 装载失败只进 `warnings`，坏组件被跳过并在「组件与能力」页点名。
@@ -475,9 +490,16 @@ WIT 契约在 [`crates/wasm-host/wit-wt/`](crates/wasm-host/wit-wt)：`worlds.wi
 - `wit/`（`wpa@1.4` 六个具名能力接口 + 三套 world）整体删除，改为
   `crates/wasm-host/wit-wt/`：`core` / `host` / `types` 原样 vendor，
   增量补 `ui`（页面声明）与 `hooks`（事件钩子）两个可选导出。
-- 能力面从"六个接口"收敛成一张 `host.call(method, payload)` 方法表：
-  kv / 文件 / http / 审计 / sysinfo（P0 已实现，P1 网络与 P2 有状态见
-  [`docs/wt-host-call.md`](docs/wt-host-call.md)）。
+- 能力面从"六个接口"收敛成一张 `host.call(method, payload)` 方法表，
+  **P0/P1/P2 全部实现**：
+  - P0 本地：kv、fs、http、http_batch、raw_store/raw_write/raw_stat、kb_search、audit、sysinfo；
+  - P1 网络原语：`tcp` / `tcp_batch` / `udp` / `dns` / `dns_query` / `tls_cert`
+    （自己发 DNS 报文；TLS 只取证书不验证，用于资产盘点）；
+  - P2 有状态：`session_*`（自管 cookie）、`tcp_open/step/close`（多轮协议）、
+    `job_*`（并发 + 限速 + 重试 + 断点续跑）、`wordlist_*`、`listener_*`、
+    `tls_identity_*`（PEM 身份，供监听器做 TLS 服务端）。
+  句柄有归属校验与 TTL（空闲 10 分钟 / 超 64 个淘汰），组件之间不能互操作句柄。
+  详见 [`docs/wt-host-call.md`](docs/wt-host-call.md)。
 - 自带最小 WASI 子集（clocks / poll / random 真实现，cli 与 streams 是桩），
   **不链 `wasi:filesystem` / `wasi:sockets`**——组件要文件与网络只能走 `host.call`。
 - 4 个内置组件按新契约重写：能力调用改走 `host.call`，页面与钩子导出不变。

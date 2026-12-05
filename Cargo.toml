@@ -75,6 +75,12 @@ indexmap = { version = "2", features = ["serde"] }
 futures-util = "0.3"
 zip = { version = "2.2", default-features = false, features = ["deflate"] }
 regex = "1"
+# 组件能力面用到的两件底层工具：
+# - base64：wt 契约的二进制字段一律 b64（tcp/udp 的 payload、证书）
+# - native-tls + x509-parser：tls_cert 要"只看不验"（组件做证书盘点，不是做 TLS 客户端）
+base64 = "0.22"
+native-tls = "0.2"
+x509-parser = "0.16"
 
 [profile.dev]
 # debug 构建只保留行号表，避免巨型 PDB（实测单个 454MB）拖垮链接阶段内存

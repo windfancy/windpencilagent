@@ -652,8 +652,14 @@ fn show_components(cfg: &AppConfig) -> anyhow::Result<()> {
             println!("出站能力（空 = 全拒）：");
             println!("  http 主机：{}", list_or_none(&cfg.components.http_hosts));
             println!("  http 方法：{}", list_or_none(&cfg.components.http_methods));
-            println!("  可执行程序：{}", list_or_none(&cfg.components.exec_programs));
-            println!("  可回调核心工具：{}", list_or_none(&cfg.components.invoke_allow));
+            println!("  net 主机：{}", list_or_none(&cfg.components.net_hosts));
+            println!("  net 端口：{}", list_or_none(&cfg.components.net_ports));
+            println!("  DNS 解析器：{}", list_or_none(&cfg.components.dns_resolvers));
+            println!(
+                "  允许私网：{}",
+                if cfg.components.net_allow_private { "是" } else { "否" }
+            );
+            println!("  监听地址：{}", list_or_none(&cfg.components.listen_bind));
             if !c.warnings.is_empty() {
                 println!("\n装载提示（{} 条）：", c.warnings.len());
                 for w in &c.warnings {

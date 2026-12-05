@@ -24,9 +24,8 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use wasm_host::{
-    HttpRequest, ServiceError,
-};
+pub use wasm_host::HttpRequest;
+use wasm_host::ServiceError;
 
 // ---------------------------------------------------------------------------
 // HTTP 策略
@@ -34,14 +33,15 @@ use wasm_host::{
 
 /// 主机规则：`api.example.com`（精确）或 `*.example.com`（含任意子域）。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HostRule(String);
+pub struct HostRule(pub(crate) String);
 
 impl HostRule {
     pub fn new(rule: impl Into<String>) -> Self {
         Self(rule.into().trim().to_ascii_lowercase())
     }
 
-    fn matches(&self, host: &str) -> bool {
+    /// 白名单匹配（`*.example.com` 只覆盖子域，不含根域）。
+    pub fn matches(&self, host: &str) -> bool {
         match self.0.strip_prefix("*.") {
             // 通配符只覆盖**子域**：`*.example.com` 不含 `example.com` 本身，
             // 否则一条通配会顺带把根域也放开，超乎配置者的本意。

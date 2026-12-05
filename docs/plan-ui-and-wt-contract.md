@@ -1,9 +1,11 @@
 # 方案 v2：界面全量接线 + 插件契约统一到 wt
 
 > 状态：**执行中**（2026-12-05 决策已定，见 §8）。
-> 进度：R1 ✅ · R2 ✅ · **R3 ✅（契约已切到 wt@1.0.0，wpa@1.4 已删除，版本 0.2.0）**。
-> 剩余：R4 host.call P1（tcp/udp/dns/tls）、R5 P2（session/job/wordlist/listener）、
-> R6 TUI 复用路由器（已随 R1 完成）。每批开工前整包备份源码。
+> 进度：**全部完成**。R1 ✅（动作路由器）· R2 ✅（组件管理页）· R3 ✅（契约切 wt@1.0.0）
+> · R4 ✅（host.call P1：tcp/tcp_batch/udp/dns/dns_query/tls_cert）
+> · R5 ✅（host.call P2：session_* / tcp_open·step·close / job_* / wordlist_* /
+> listener_* / tls_identity_*，含 P0 剩余 http_batch / raw_* / kb_search）
+> · R6 ✅（TUI 复用路由器，随 R1 完成）。每批开工前整包备份源码。
 > 依据：对 `crates/wpa-desktop` / `wpa-tui` / `wpa-engine` / `wasm-host` / `wit/` /
 > `components-src/` 与 `d:/github/Wind-Pi`、`d:/github/windtoolkit-wit` 的逐文件核对。
 >
