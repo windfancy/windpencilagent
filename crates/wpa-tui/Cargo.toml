@@ -13,6 +13,7 @@ path = "src/main.rs"
 [dependencies]
 wpa-api = { path = "../wpa-api" }
 wpa-engine = { path = "../wpa-engine" }
+workspace-core = { path = "../workspace-core" }
 wpa-core = { path = "../wpa-core" }
 wpa-ui-model = { path = "../wpa-ui-model" }
 wasm-host = { path = "../wasm-host" }

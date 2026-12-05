@@ -7300,9 +7300,11 @@ dependencies = [
  "toml 0.8.23",
  "tracing",
  "wasm-host",
+ "workspace-core",
  "wpa-api",
  "wpa-core",
  "wpa-ui-model",
+ "zip",
 ]
 
 [[package]]
@@ -7321,6 +7323,7 @@ dependencies = [
  "tracing-subscriber",
  "unicode-width 0.1.14",
  "wasm-host",
+ "workspace-core",
  "wpa-api",
  "wpa-core",
  "wpa-engine",

@@ -47,6 +47,12 @@ struct ChatLine {
 
 struct App {
     cfg: AppConfig,
+    /// 配置文件路径：动作里"写回配置"要用（以前按 app_root 猜，换目录就写错）
+    cfg_path: PathBuf,
+    /// 空间注册表：与桌面端同一份，动作路由要用它做切换 / 新建 / 保存
+    ws: Option<workspace_core::WorkspaceRegistry>,
+    /// 编辑型页面的选中态（动作路由按它决定"编辑哪一个"）
+    psel: wpa_engine::PageSel,
     agent: Arc<Mutex<Option<wpa_core::Agent>>>,
     persist: Option<SessionPersist>,
     session: String,
@@ -72,7 +78,7 @@ pub fn run(cfg: AppConfig, cfg_path: PathBuf) -> anyhow::Result<()> {
 }
 
 impl App {
-    fn new(cfg: AppConfig, _cfg_path: PathBuf) -> anyhow::Result<Self> {
+    fn new(cfg: AppConfig, cfg_path: PathBuf) -> anyhow::Result<Self> {
         let session = "default".to_string();
         let cwd = std::env::current_dir().ok();
 
@@ -131,8 +137,12 @@ impl App {
             }
         }
 
+        let ws = workspace_core::WorkspaceRegistry::open(cfg.workspaces_root()).ok();
         let mut app = App {
             cfg,
+            cfg_path,
+            ws,
+            psel: wpa_engine::PageSel::default(),
             agent: Arc::new(Mutex::new(Some(agent))),
             persist: persist.take(),
             session,
@@ -582,79 +592,108 @@ impl App {
         }
     }
 
-    /// 动作 → 宿主处理。**只认宿主登记过的名字**（组件无法凭空造动作）。
+    /// 动作 → 引擎路由 → 效果落地。
+    ///
+    /// 语义只在 `wpa_engine::actions`（与桌面端同一份）；终端这边只把效果翻译成
+    /// 状态行、工具调用与重绘。终端没有对话框，选择器类动作只报"去桌面端做"，
+    /// 不假装成功。
     fn dispatch(&mut self, action: &str, key: &str) {
         if !wpa_engine::pages::is_known_action(action) {
             self.set_status(format!("未登记的动作：{action}"));
             return;
         }
-        match action {
-            "todo.toggle" => {
-                let id: u64 = key.parse().unwrap_or(0);
-                self.tool_call("todo.write", serde_json::json!({"action":"toggle","id": id}));
+        let page = self.pages.get(self.cur).map(|p| p.id.clone()).unwrap_or_default();
+        let cfg_path = self.cfg_path.clone();
+        // 终端不做表单输入：草稿永远为空（表单类动作会明确提示"先填内容"）。
+        let mut drafts = std::collections::BTreeMap::new();
+        let mut psel = self.psel.clone();
+        let out = {
+            let mut ctx = wpa_engine::ActionCtx {
+                cfg: &mut self.cfg,
+                cfg_path: &cfg_path,
+                ws: self.ws.as_ref(),
+                page: &page,
+                drafts: &mut drafts,
+                sel: &mut psel,
+            };
+            wpa_engine::route(action, key, &mut ctx)
+        };
+        self.psel = psel;
+        match out {
+            Ok(effects) => self.apply_effects(effects),
+            Err(wpa_engine::ActionError::Unknown(a)) => {
+                self.set_status(format!("未登记的动作：{a}"))
             }
-            "todo.remove" => {
-                let id: u64 = key.parse().unwrap_or(0);
-                self.tool_call("todo.write", serde_json::json!({"action":"remove","id": id}));
+        }
+    }
+
+    fn apply_effects(&mut self, effects: Vec<wpa_engine::Effect>) {
+        use wpa_engine::{Effect, Reload};
+        for e in effects {
+            match e {
+                Effect::Say(msg) => self.set_status(msg),
+                Effect::Tool { name, args } => self.tool_call(&name, args),
+                Effect::Open(dir) => self.set_status(format!("目录：{}", dir.display())),
+                Effect::PickFile { title, .. } | Effect::PickDir { title, .. } => self
+                    .set_status(format!(
+                        "终端没有「{title}」对话框：请用桌面端操作，或直接把文件放进目录"
+                    )),
+                Effect::Reload(Reload::None) => {}
+                Effect::Reload(Reload::Snapshot) => self.replan(),
+                Effect::Reload(Reload::Rebuild) => self.rebuild_agent(),
+                Effect::Session(cmd) => self.session_cmd(cmd),
+                Effect::TestModel(name) => self.set_status(format!(
+                    "档案 {name}：终端不做连通性探测，下一轮对话即可验证"
+                )),
+                Effect::ResetBreaker(id) => self.set_status(format!(
+                    "组件 {id}：终端不持有宿主句柄，重启即复位熔断"
+                )),
             }
-            "skill.toggle" => {
-                let root = self.cfg.data_root().join("skills");
-                let path = root.join(key);
-                let disabled = root.join(format!("{key}.disabled"));
-                let res = if path.is_dir() {
-                    std::fs::rename(&path, &disabled)
-                } else if disabled.is_dir() {
-                    std::fs::rename(&disabled, &path)
-                } else {
-                    Err(std::io::Error::new(std::io::ErrorKind::NotFound, "技能目录不存在"))
-                };
-                match res {
-                    Ok(_) => {
-                        self.set_status(format!("技能 {key} 已切换"));
-                        self.refresh_views();
-                    }
-                    Err(e) => self.set_status(format!("切换失败：{e}")),
-                }
+        }
+    }
+
+    /// 会话类动作。终端没有"预览"和"导出"，如实说，不假装。
+    fn session_cmd(&mut self, cmd: wpa_engine::SessionCmd) {
+        use wpa_engine::SessionCmd;
+        match cmd {
+            SessionCmd::New => {
+                let id = format!("s{}", wpa_engine::actions::now_ms());
+                self.open_session(&id);
             }
-            "domain.activate" => {
-                self.cfg.domain.active = key.to_string();
-                match self.cfg.commit(
-                    &self.cfg_path_for_commit(),
-                    &[wpa_engine::ConfigSection::Domain],
-                ) {
-                    Ok(_) => self.set_status(format!("已切换到领域 {key}（重建装配）")),
-                    Err(e) => self.set_status(format!("保存失败：{e}")),
-                }
-                self.replan();
-            }
-            "session.open" => {
-                self.open_session(key);
-            }
-            "session.delete" => {
+            SessionCmd::Open(id) => self.open_session(&id),
+            SessionCmd::Delete(id) => {
                 // 只删落盘记录，不动内核里正在用的会话——用户可能正等着它回答。
                 let meta = wpa_engine::SessionMeta {
                     workspace: String::new(),
                     profile: self.cfg.llm.model.clone(),
                     cwd: String::new(),
                 };
-                match wpa_engine::SessionPersist::open(&self.cfg.data_root(), key, meta) {
+                match wpa_engine::SessionPersist::open(&self.cfg.data_root(), &id, meta) {
                     Ok(p) => match p.delete() {
                         Ok(true) => {
-                            self.set_status(format!("会话 {key} 已删除"));
+                            self.set_status(format!("会话 {id} 已删除"));
                             self.replan();
                         }
-                        Ok(false) => self.set_status(format!("会话 {key} 不存在")),
+                        Ok(false) => self.set_status(format!("会话 {id} 不存在")),
                         Err(e) => self.set_status(format!("删除失败：{e}")),
                     },
                     Err(e) => self.set_status(format!("打开失败：{e}")),
                 }
             }
-            other => self.set_status(format!("该动作在终端里未实现：{other}")),
+            SessionCmd::Export(id) => {
+                self.set_status(format!("会话 {id}：终端不支持导出，用桌面端「导出」"))
+            }
+            SessionCmd::Preview(id) => {
+                self.set_status(format!("会话 {id}：终端不支持预览，用桌面端「预览」"))
+            }
         }
     }
 
-    fn cfg_path_for_commit(&self) -> PathBuf {
-        wpa_engine::config::app_root().join("config.toml")
+    /// 重建装配（配置 / 组件 / 领域变了）：沿用当前会话 id 重新装配一遍。
+    fn rebuild_agent(&mut self) {
+        let id = self.session.clone();
+        self.open_session(&id);
+        self.replan();
     }
 
     /// 重新向组件要一次页面（数据可能变了）。

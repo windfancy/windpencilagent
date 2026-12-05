@@ -77,19 +77,6 @@ pub enum Cmd {
     PickTool(String),
     RegOp { id: String, op: String },
     OpenSkillsDir,
-    EditModel(String),
-    NewModel,
-    SaveModel {
-        name: String,
-        driver: String,
-        base_url: String,
-        model: String,
-        api_key: String,
-        ctx: String,
-        tools_ok: bool,
-        vision: bool,
-        enabled: bool,
-    },
     DeleteModel(String),
     SwitchDomain(String),
     CopyMessage(String),
@@ -97,14 +84,6 @@ pub enum Cmd {
     SkillRemove { name: String },
     SkillPick(String),
     SkillOp { name: String, op: String },
-    SpaceSave {
-        name: String,
-        cwd: String,
-        whitelist: String,
-        permission: String,
-        sandbox: String,
-        high_risk: String,
-    },
     SessionList(String),
     SessionView(String),
     SessionOpen(String),
@@ -113,7 +92,6 @@ pub enum Cmd {
     SessionRecall(String),
     DomainCreate { id: String, name: String },
     DomainRemove(String),
-    DomainSaveAll { id: String, persona: String, workflow: String, constraints: String },
     ResetGroupBreakers(String),
     // ---- 通用页面渲染器 ----
     /// 切到某一页（页 id 来自 `wpa_ui_model::ids` 或组件声明）。空串 = 无渲染页。
@@ -780,7 +758,7 @@ impl Engine {
         // 宿主只负责把 `all_views()` 的声明渲染出来（见下面的 attach_pages）。
 
         // 技能：`<data>/skills/` 下的目录式技能包
-        snap.skills = scan_skills(&self.cfg.data_root());
+        snap.skills = wpa_engine::skills::scan(&self.cfg.data_root());
 
         // 组件页是"活"的：每次重取声明（组件内部状态在回合中会变）。
         // 取失败（组件崩了）时保留上一次的 views：让页面继续显示最后已知状态，
@@ -949,7 +927,7 @@ impl Engine {
                     trigger: s.trigger.clone().into(),
                     version: s.version.clone().into(),
                     chars: s.chars as i32,
-                    state: skill_state(s).into(),
+                    state: wpa_engine::skills::state_label(s).into(),
                     installed: s.installed,
                     enabled: s.enabled,
                     broken: s.broken,
@@ -1021,12 +999,6 @@ impl Engine {
     // 命令分发
     // -----------------------------------------------------------------------
 
-    /// 渲染器按钮 → 既有命令的**唯一**路由点。
-    ///
-    /// 这里不实现任何业务：每种动作都转成一个已有的 `Cmd` 变体，好处是
-    /// "点按钮"和"点旧界面的按钮"走同一条代码路径，不会出现两套行为。
-    /// 动作名已经在装配层过白名单，这里再查一次是为了**接线漏了要看得见**
-    /// （toast + 轨迹），而不是静默无反应。
     /// 草稿键：`<页 id>::<字段 key>`。
     ///
     /// 不带页前缀的话，任务板和记忆页的输入框都叫 `text`，切页就串了。
@@ -1034,465 +1006,106 @@ impl Engine {
         format!("{}::{}", self.page_id, key)
     }
 
-    /// 取走草稿（一次性）：提交成功后输入框应当清空，留着会让用户以为没写进去。
-    fn take_draft(&mut self, key: &str) -> String {
-        let k = self.draft_key(key);
-        self.page_drafts.remove(&k).unwrap_or_default()
-    }
-
-    // ---- 编辑型页面：草稿读取与落盘 ----
-
-    /// 当前页某个字段的草稿；没改过就用 `fallback`（= 页面上显示的现值）。
-    fn draft_or(&self, key: &str, fallback: &str) -> String {
-        self.page_drafts
-            .get(&self.draft_key(key))
-            .cloned()
-            .unwrap_or_else(|| fallback.to_string())
-    }
-
-    fn has_draft_prefix(&self, prefix: &str) -> bool {
-        let p = format!("{}::{prefix}", self.page_id);
-        self.page_drafts.keys().any(|k| k.starts_with(&p))
-    }
-
-    /// 把 `prefix` 下被勾/取消的字段合到 `current` 上。
+    /// 动作 → 引擎路由 → 效果落地。
     ///
-    /// 为什么是"合"而不是"取全部勾选项"：没动过的字段不该因为前端没回传就当取消。
-    fn draft_toggles(&self, prefix: &str, current: &[String]) -> Vec<String> {
-        let mut out: Vec<String> = current.to_vec();
-        let p = format!("{}::{prefix}", self.page_id);
-        for (k, v) in &self.page_drafts {
-            let Some(id) = k.strip_prefix(&p) else { continue };
-            let on = v.trim() == "true";
-            match (on, out.iter().position(|x| x == id)) {
-                (true, None) => out.push(id.to_string()),
-                (false, Some(i)) => {
-                    out.remove(i);
-                }
-                _ => {}
-            }
-        }
-        out
-    }
-
-    /// 提交后清掉当前页草稿：留着会让"已保存"与输入框里的旧值对不上。
-    fn clear_page_drafts(&mut self) {
-        let p = format!("{}::", self.page_id);
-        self.page_drafts.retain(|k, _| !k.starts_with(&p));
-    }
-
-    /// 配置页提交：逐字段走既有校验链，再统一落盘（一页多张卡只写一次文件）。
-    fn save_config_page(&mut self) {
-        let p = format!("{}::", self.page_id);
-        let pairs: Vec<(String, String)> = self
-            .page_drafts
-            .iter()
-            .filter_map(|(k, v)| k.strip_prefix(&p).map(|k| (k.to_string(), v.clone())))
-            .collect();
-        if pairs.is_empty() {
-            toast(&self.window, "没有改动");
-            return;
-        }
-        for (k, v) in &pairs {
-            self.set_field(k, v);
-        }
-        self.clear_page_drafts();
-        self.handle(Cmd::SaveConfig);
-    }
-
-    /// 领域页提交：三段说明书 + 组件/技能勾选，一次写完并重建装配。
-    fn save_domain_page(&mut self) {
-        let Some(id) = self.sel.domain.clone().filter(|s| !s.is_empty()) else {
-            toast(&self.window, "先点一行「编辑」选中领域");
-            return;
-        };
-        let root = self.cfg.domains_root();
-        let rows = wpa_engine::domain::list(&root, &self.cfg.domain.active);
-        let Some(row) = rows.iter().find(|r| r.id == id) else {
-            toast(&self.window, format!("领域不存在：{id}"));
-            return;
-        };
-        let persona = self.draft_or("persona", &row.persona);
-        let workflow = self.draft_or("workflow", &row.workflow_text);
-        let constraints = self.draft_or("constraints", &row.constraints_text);
-        let comps = self.draft_toggles("component:", &row.component_ids);
-        let skills = self.draft_toggles("skill:", &row.skills);
-        // 只在真的动过时才写：老领域的 domain.toml 可能根本没有 components/skills 段，
-        // 无条件写会以"没有 components 数组"失败，把没改过的用户挡在门外。
-        let has_comp = self.has_draft_prefix("component:");
-        let has_skill = self.has_draft_prefix("skill:");
-
-        let path = root.join(&id).join("domain.toml");
-        let mut errs: Vec<String> = Vec::new();
-        if let Err(e) = wpa_engine::domain::set_text_fields(
-            &path,
-            &[
-                ("persona", persona.as_str()),
-                ("workflow", workflow.as_str()),
-                ("constraints", constraints.as_str()),
-            ],
-        ) {
-            errs.push(e);
-        }
-        if has_comp {
-            if let Err(e) = wpa_engine::domain::set_components(&path, &comps) {
-                errs.push(e);
-            }
-        }
-        if has_skill {
-            if let Err(e) = wpa_engine::domain::set_skills(&path, &skills) {
-                errs.push(e);
-            }
-        }
-        if !errs.is_empty() {
-            toast(&self.window, format!("保存失败：{}", errs.join("；")));
-            return;
-        }
-        self.clear_page_drafts();
-        self.rebuild();
-        toast(&self.window, "领域已保存");
-    }
-
-    /// 当前选中领域的 `domain.toml` 路径。
-    ///
-    /// `sel.domain` 为空（没点过「编辑」）时返回 `None`：KB / 扩展工具的增删是
-    /// 写盘操作，不能"猜一个领域往上写"。
-    fn selected_domain_toml(&self) -> Option<std::path::PathBuf> {
-        let id = self.sel.domain.clone().filter(|s| !s.is_empty())?;
-        Some(self.cfg.domains_root().join(&id).join("domain.toml"))
-    }
-
-    /// 清掉指定字段的草稿（不动同页其它块的输入）。
-    ///
-    /// 新增一条 KB 后若整页清草稿，用户刚写了一半的说明书会被一起清空，
-    /// 而说明书只有"保存"这一个提交时机。
-    fn clear_drafts(&mut self, keys: &[&str]) {
-        for k in keys {
-            let key = format!("{}::{k}", self.page_id);
-            self.page_drafts.remove(&key);
-        }
-    }
-
-    /// 领域页：追加一条知识库声明。
-    fn add_domain_kb(&mut self) {
-        let Some(path) = self.selected_domain_toml() else {
-            toast(&self.window, "先点一行「编辑」选中领域");
-            return;
-        };
-        let location = self.draft_or("kb.location", "");
-        if location.trim().is_empty() {
-            toast(&self.window, "先填「位置」：相对领域目录，或 domains/<id>/…");
-            return;
-        }
-        let decl = wpa_engine::domain::KbDecl {
-            // 没动过下拉就用表单上的默认值（与页面显示一致）。
-            kind: self.draft_or("kb.kind", "file"),
-            location,
-            purpose: self.take_draft("kb.purpose"),
-            format: self.take_draft("kb.format"),
-        };
-        match wpa_engine::domain::add_kb(&path, decl) {
-            Ok(()) => {
-                self.clear_drafts(&["kb.kind", "kb.location", "kb.purpose", "kb.format"]);
-                self.rebuild();
-                toast(&self.window, "已添加知识库声明");
-            }
-            Err(e) => toast(&self.window, format!("添加失败：{e}")),
-        }
-    }
-
-    /// 领域页：按下标移除一条知识库声明（下标越界由引擎报错）。
-    fn remove_domain_kb(&mut self, key: &str) {
-        let Some(path) = self.selected_domain_toml() else {
-            toast(&self.window, "先点一行「编辑」选中领域");
-            return;
-        };
-        let Ok(index) = key.trim().parse::<usize>() else {
-            toast(&self.window, "这一行没有声明下标，无法移除");
-            return;
-        };
-        match wpa_engine::domain::remove_kb(&path, index) {
-            Ok(()) => {
-                self.rebuild();
-                toast(&self.window, "已移除知识库声明");
-            }
-            Err(e) => toast(&self.window, format!("移除失败：{e}")),
-        }
-    }
-
-    /// 领域页：追加一条外部工具声明。
-    ///
-    /// 只收"路径 + 说明"这几个能在一张表单里填完的字段；`args` / `params` /
-    /// `stdin` 是嵌套结构，手写在 domain.toml 里更清楚，加完再回本页改风险。
-    fn add_domain_ext(&mut self) {
-        let Some(path) = self.selected_domain_toml() else {
-            toast(&self.window, "先点一行「编辑」选中领域");
-            return;
-        };
-        let program = self.draft_or("ext.path", "");
-        if program.trim().is_empty() {
-            toast(&self.window, "先填「程序路径」");
-            return;
-        }
-        let decl = wpa_engine::domain::ExternalDecl {
-            kind: self.draft_or("ext.kind", "exe"),
-            path: program,
-            name: self.take_draft("ext.name"),
-            usage: self.take_draft("ext.usage"),
-            namespace: self.take_draft("ext.namespace"),
-            risk: self.draft_or("ext.risk", "high"),
-            ..Default::default()
-        };
-        match wpa_engine::domain::add_external(&path, decl) {
-            Ok(()) => {
-                self.clear_drafts(&[
-                    "ext.kind",
-                    "ext.path",
-                    "ext.name",
-                    "ext.usage",
-                    "ext.namespace",
-                    "ext.risk",
-                ]);
-                self.rebuild();
-                toast(&self.window, "已添加扩展工具");
-            }
-            Err(e) => toast(&self.window, format!("添加失败：{e}")),
-        }
-    }
-
-    /// 领域页：按下标移除一条外部工具声明。
-    fn remove_domain_ext(&mut self, key: &str) {
-        let Some(path) = self.selected_domain_toml() else {
-            toast(&self.window, "先点一行「编辑」选中领域");
-            return;
-        };
-        let Ok(index) = key.trim().parse::<usize>() else {
-            toast(&self.window, "这一行没有声明下标，无法移除");
-            return;
-        };
-        match wpa_engine::domain::remove_external(&path, index) {
-            Ok(()) => {
-                self.rebuild();
-                toast(&self.window, "已移除扩展工具");
-            }
-            Err(e) => toast(&self.window, format!("移除失败：{e}")),
-        }
-    }
-
-    /// 空间页提交：没改的字段沿用工作区当前值（不因为前端没回传就清空）。
-    fn save_space_page(&mut self) {
-        let Some(name) = self.sel.space.clone().filter(|s| !s.is_empty()) else {
-            toast(&self.window, "先点一行「编辑」选中空间");
-            return;
-        };
-        let Some(w) = self.ws.as_ref().and_then(|ws| ws.get(&name)) else {
-            toast(&self.window, format!("空间不存在：{name}"));
-            return;
-        };
-        let cwd = self.draft_or("cwd", &w.cwd);
-        let whitelist = self.draft_or("whitelist", &w.plugins.join("\n"));
-        let permission = self.draft_or(
-            "permission",
-            if w.unrestricted { "unrestricted" } else { "global" },
-        );
-        let sandbox = self.draft_or(
-            "sandbox",
-            match w.sandbox_enabled {
-                Some(true) => "on",
-                _ => "off",
-            },
-        );
-        let high_risk = self.draft_or(
-            "high_risk",
-            match w.allow_high_risk {
-                Some(true) => "on",
-                Some(false) => "off",
-                None => "domain",
-            },
-        );
-        self.clear_page_drafts();
-        self.handle(Cmd::SpaceSave {
-            name,
-            cwd,
-            whitelist,
-            permission,
-            sandbox,
-            high_risk,
-        });
-    }
-
-    /// 模型页提交：密钥显示为圆点时表示"不改"，沿用旧值。
-    fn save_model_page(&mut self) {
-        let Some(sel) = self.sel.model.clone() else {
-            toast(&self.window, "先点「编辑」或右上角「新建」");
-            return;
-        };
-        let editing = !sel.is_empty();
-        let old = self.cfg.llm.profiles.iter().find(|p| p.name == sel).cloned();
-        let g = |f: fn(&base_llm::LlmProfile) -> String| old.as_ref().map(f).unwrap_or_default();
-
-        let name = if editing { sel.clone() } else { self.take_draft("name") };
-        let driver = self.draft_or("driver", &if editing { g(|p| p.driver.clone()) } else { "openai".into() });
-        let base_url = self.draft_or("base_url", &g(|p| p.base_url.clone()));
-        let model = self.draft_or("model", &g(|p| p.model.clone()));
-        let key = {
-            let d = self.draft_or("api_key", "••••••");
-            if d == "••••••" {
-                old.as_ref().and_then(|p| p.api_key.clone()).unwrap_or_default()
-            } else {
-                d
-            }
-        };
-        let ctx = self.draft_or("context_window", &g(|p| p.context_window.unwrap_or(32_000).to_string()));
-        let tools_ok = self.draft_or("supports_tools", "true").trim() == "true";
-        let vision = self.draft_or("vision", "false").trim() == "true";
-        let enabled = self.draft_or("enabled", "true").trim() == "true";
-
-        self.clear_page_drafts();
-        self.sel.model = None;
-        self.handle(Cmd::SaveModel {
-            name,
-            driver,
-            base_url,
-            model,
-            api_key: key,
-            ctx,
-            tools_ok,
-            vision,
-            enabled,
-        });
-    }
-
+    /// **这里不实现任何业务**：语义全在 `wpa_engine::actions`，桌面端与终端端
+    /// 共用同一份。这里只做"UI 层才能做的事"——弹提示、开对话框、调一次工具、
+    /// 重下页面。动作名先过装配层白名单，`route` 再查一次：接线漏了要看得见
+    /// （toast + 轨迹），而不是静默无反应。
     fn page_action(&mut self, action: &str, key: &str) {
-        match action {
-            "session.new" => self.handle(Cmd::NewSession),
-            "session.open" => self.handle(Cmd::SessionOpen(key.to_string())),
-            "session.delete" => self.handle(Cmd::SessionDelete(key.to_string())),
-            "session.export" => self.handle(Cmd::SessionExport(key.to_string())),
-            // ---- 组件页动作 ----
-            // 动作落到**组件自己的工具**上，宿主不解析组件的存储格式：
-            // 任务板的第一列是 `0|3|标题` 还是 JSON，是组件的事。走工具还顺带
-            // 保留了风险分级与审计——这是"宿主替组件写 kv"给不了的。
-            "todo.add" => {
-                let text = self.take_draft("text");
-                if text.trim().is_empty() {
-                    toast(&self.window, "先写点内容再提交");
-                } else {
-                    self.tool_call("todo.write", serde_json::json!({"action":"add","text":text}));
-                }
-            }
-            "todo.toggle" => {
-                let id: u32 = key.trim().parse().unwrap_or(0);
-                if id == 0 {
-                    toast(&self.window, "这一行没有任务 id，无法切换");
-                } else {
-                    self.tool_call("todo.write", serde_json::json!({"action":"toggle","id":id}));
-                }
-            }
-            "todo.remove" => {
-                let id: u32 = key.trim().parse().unwrap_or(0);
-                if id == 0 {
-                    toast(&self.window, "这一行没有任务 id，无法删除");
-                } else {
-                    self.tool_call("todo.write", serde_json::json!({"action":"remove","id":id}));
-                }
-            }
-            "memory.append" => {
-                let text = self.take_draft("text");
-                if text.trim().is_empty() {
-                    toast(&self.window, "先写点内容再提交");
-                } else {
-                    // 界面上这条路径的语义是"记一笔今天的事"，所以固定 daily。
-                    self.tool_call(
-                        "memory.add",
-                        serde_json::json!({"text": text, "kind": "daily"}),
-                    );
-                }
-            }
-            // ---- 领域页 ----
-            // 编辑型页面的统一套路：先"选中"，页面按选中项现拼（表单值预填），
-            // 提交时才写盘。没有"改一半自动落盘"——领域/空间/档案改错一条，
-            // 下次装配整页就歪了。
-            "domain.edit" => {
-                self.sel.domain = Some(key.to_string());
-                self.apply_snapshot();
-            }
-            "domain.activate" => self.handle(Cmd::SwitchDomain(key.to_string())),
-            "domain.delete" => self.handle(Cmd::DomainRemove(key.to_string())),
-            "domain.create" => {
-                let id = self.take_draft("id");
-                let name = self.take_draft("name");
-                if id.trim().is_empty() {
-                    toast(&self.window, "先填领域 id");
-                } else {
-                    self.sel.domain = None;
-                    self.handle(Cmd::DomainCreate { id, name });
-                }
-            }
-            "domain.save" => self.save_domain_page(),
-            "domain.kb-add" => self.add_domain_kb(),
-            "domain.kb-remove" => self.remove_domain_kb(key),
-            "domain.ext-add" => self.add_domain_ext(),
-            "domain.ext-remove" => self.remove_domain_ext(key),
-            // ---- 空间页 ----
-            "space.edit" => {
-                self.sel.space = Some(key.to_string());
-                self.apply_snapshot();
-            }
-            "space.activate" => self.handle(Cmd::SwitchSpace(key.to_string())),
-            "space.delete" => self.handle(Cmd::RemoveSpace(key.to_string())),
-            "space.pick-dir" => self.handle(Cmd::SpacePick(key.to_string())),
-            "space.init-dir" => self.handle(Cmd::InitSpaceDir(key.to_string())),
-            "space.open-dir" => self.handle(Cmd::OpenSpaceDir(key.to_string())),
-            "space.create" => {
-                let name = self.take_draft("name");
-                let note = self.take_draft("note");
-                if name.trim().is_empty() {
-                    toast(&self.window, "先填空间名");
-                } else {
-                    self.sel.space = None;
-                    self.handle(Cmd::CreateSpace { name, note });
-                }
-            }
-            "space.save" => self.save_space_page(),
-            // ---- 模型页 ----
-            "model.new" => {
-                self.sel.model = Some(String::new());
-                self.apply_snapshot();
-            }
-            "model.edit" => {
-                self.sel.model = Some(key.to_string());
-                self.apply_snapshot();
-            }
-            "model.use" => self.handle(Cmd::UseModel(key.to_string())),
-            "model.test" => self.handle(Cmd::TestModel(key.to_string())),
-            "model.delete" => {
-                self.sel.model = None;
-                self.handle(Cmd::DeleteModel(key.to_string()));
-            }
-            "model.save" => self.save_model_page(),
-            // ---- 配置页 ----
-            // 开关类字段也走草稿：点一下不落盘，点本卡「保存」才写——
-            // 否则误点一个沙箱开关就立刻生效，回滚还得再点一次。
-            "config.save" => self.save_config_page(),
-            other => {
+        let page = self.page_id.clone();
+        let cfg_path = self.cfg_path.clone();
+        // 草稿要借出去再收回：`ActionCtx` 同时借用 `cfg` 与 `drafts`，都是 self 的字段。
+        let mut drafts: std::collections::BTreeMap<String, String> =
+            self.page_drafts.drain().collect();
+        let mut sel = self.sel.clone();
+        let out = {
+            let mut ctx = wpa_engine::ActionCtx {
+                cfg: &mut self.cfg,
+                cfg_path: &cfg_path,
+                ws: self.ws.as_ref(),
+                page: &page,
+                drafts: &mut drafts,
+                sel: &mut sel,
+            };
+            wpa_engine::route(action, key, &mut ctx)
+        };
+        self.page_drafts = drafts.into_iter().collect();
+        self.sel = sel;
+
+        match out {
+            Ok(effects) => self.apply_effects(effects),
+            Err(wpa_engine::ActionError::Unknown(a)) => {
                 push_trace(
                     &self.window,
                     &self.ui.traces,
                     "gear",
                     "动作",
-                    format!("{other} 尚未接线"),
+                    format!("{a} 尚未接线"),
                     "warn",
                 );
-                toast(&self.window, format!("动作 {other} 尚未接线"));
+                toast(&self.window, format!("动作 {a} 尚未接线"));
             }
         }
     }
+
+    /// 把引擎给出的效果逐条落地。顺序即语义：先提示，再动作，最后刷新。
+    fn apply_effects(&mut self, effects: Vec<wpa_engine::Effect>) {
+        use wpa_engine::{Effect, Reload, SessionCmd};
+        for e in effects {
+            match e {
+                Effect::Say(msg) => toast(&self.window, msg),
+                Effect::Tool { name, args } => self.tool_call(&name, args),
+                Effect::Open(dir) => open_in_explorer(&dir, &self.window),
+                Effect::PickFile {
+                    action,
+                    title,
+                    filter,
+                } => {
+                    if let Some(path) = crate::native_dialog::pick_file(&title, filter.as_deref()) {
+                        // 选完以路径为 key 再走同一条动作：两段式，前端不解析路径。
+                        self.page_action(&action, &path);
+                    }
+                }
+                Effect::PickDir { action, title } => {
+                    if let Some(path) = crate::native_dialog::pick_dir(&title) {
+                        self.page_action(&action, &path);
+                    }
+                }
+                Effect::Reload(Reload::None) => {}
+                Effect::Reload(Reload::Snapshot) => self.apply_snapshot(),
+                Effect::Reload(Reload::Rebuild) => self.rebuild(),
+                Effect::Session(cmd) => match cmd {
+                    SessionCmd::New => self.handle(Cmd::NewSession),
+                    SessionCmd::Open(id) => self.handle(Cmd::SessionOpen(id)),
+                    SessionCmd::Delete(id) => self.handle(Cmd::SessionDelete(id)),
+                    SessionCmd::Export(id) => self.handle(Cmd::SessionExport(id)),
+                    SessionCmd::Preview(id) => self.handle(Cmd::SessionView(id)),
+                },
+                Effect::TestModel(name) => self.handle(Cmd::TestModel(name)),
+                Effect::ResetBreaker(id) => match self.host.as_ref() {
+                    Some(h) => {
+                        let had = h.reset_breaker(&id);
+                        toast(
+                            &self.window,
+                            if had {
+                                format!("组件 {id} 的熔断已复位")
+                            } else {
+                                format!("组件 {id} 当前没有熔断记录")
+                            },
+                        );
+                    }
+                    None => toast(&self.window, "组件宿主未装载"),
+                },
+            }
+        }
+    }
+
     fn handle(&mut self, cmd: Cmd) {
         match cmd {
             Cmd::Send(text) => self.send_turn(text),
             Cmd::NewSession => {
-                self.cur_session = format!("s{}", now_ms());
+                self.cur_session = format!("s{}", wpa_engine::actions::now_ms());
                 self.agent = None;
                 self.persist = None;
                 {
@@ -1596,14 +1209,6 @@ impl Engine {
             Cmd::RemoveSpace(name) => self.remove_space(&name),
             // 选目录只影响表单草稿；这里重下一遍页面让新路径显示出来。
             Cmd::SpacePick(_) => self.apply_snapshot(),
-            Cmd::SpaceSave {
-                name,
-                cwd,
-                whitelist,
-                permission,
-                sandbox,
-                high_risk,
-            } => self.save_space(&name, &cwd, &whitelist, &permission, &sandbox, &high_risk),
             Cmd::OpenSpaceDir(name) => {
                 if let Some(ws) = &self.ws {
                     let root = ws.workspace_root_of(&name);
@@ -1623,20 +1228,33 @@ impl Engine {
             },
             Cmd::PickTool(name) => self.describe_tool(&name),
             Cmd::ToolTest(name) => self.test_tool(&name),
-            Cmd::RegOp { id, op: _ } => {
-                // 组启停已删除：一个 .wasm 就是一个组件，停用靠改名为 `x.wasm.disabled`。
-                // 界面上不再提供"关组"按钮，这里保留分支只为不破坏旧界面回调。
-                toast(
+            // 旧能力页的 `(id, op)` 协议：组概念已删除，能对上组件语义的三种操作
+            // 直接落到组件管理上，其余（组/换组）明确说明为什么不再支持。
+            // 能力页本身在下一轮改成组件管理页，这条兼容路径届时一并删除。
+            Cmd::RegOp { id, op } => match op.as_str() {
+                "enable" => self.page_action("components.enable", &id),
+                "disable" => self.page_action("components.disable", &id),
+                "uninstall" => self.page_action("components.uninstall", &id),
+                "install" => toast(&self.window, "安装请用组件页的「安装」按钮选择 .wasm"),
+                other => toast(
                     &self.window,
-                    format!("组件 {id} 的启停请改文件名：{id}.wasm.disabled / .wasm"),
-                );
-            }
-            Cmd::ResetGroupBreakers(id) => {
-                toast(
-                    &self.window,
-                    format!("组件组 {id} 的熔断状态不跨进程保留，重启即复位"),
-                );
-            }
+                    format!("「{other}」是旧注册表时代的组操作，已取消：一个 .wasm 就是一个组件"),
+                ),
+            },
+            Cmd::ResetGroupBreakers(id) => match self.host.as_ref() {
+                Some(h) => {
+                    let had = h.reset_breaker(&id);
+                    toast(
+                        &self.window,
+                        if had {
+                            format!("组件 {id} 的熔断已复位")
+                        } else {
+                            format!("组件 {id} 当前没有熔断记录")
+                        },
+                    );
+                }
+                None => toast(&self.window, "组件宿主未装载"),
+            },
             Cmd::SwitchDomain(id) => {
                 // 界面下拉给的是显示名，表格行给的是 id：两种都收，统一归一成 id。
                 let root = self.cfg.domains_root();
@@ -1670,26 +1288,6 @@ impl Engine {
                     Err(e) => toast(&self.window, format!("删除失败：{e}")),
                 }
             }
-            Cmd::DomainSaveAll {
-                id,
-                persona,
-                workflow,
-                constraints,
-            } => {
-                let path = self.cfg.domains_root().join(&id).join("domain.toml");
-                let items = [
-                    ("persona", persona.as_str()),
-                    ("workflow", workflow.as_str()),
-                    ("constraints", constraints.as_str()),
-                ];
-                match wpa_engine::domain::set_text_fields(&path, &items) {
-                    Ok(()) => {
-                        self.rebuild();
-                        toast(&self.window, "领域说明书已保存");
-                    }
-                    Err(e) => toast(&self.window, format!("保存失败：{e}")),
-                }
-            }
             Cmd::OpenSkillsDir => {
                 let dir = self.cfg.data_root().join("skills");
                 open_in_explorer(&dir, &self.window);
@@ -1699,9 +1297,15 @@ impl Engine {
                 open_in_explorer(&dir, &self.window);
             }
             Cmd::SkillPick(name) => self.describe_skill(&name),
-            Cmd::SkillOp { name, op } => self.skill_op(&name, &op),
-            Cmd::SkillRemove { name } => self.skill_op(&name, "uninstall"),
-            Cmd::SkillImport { path } => self.skill_import(&path),
+            // 旧技能页的四个按钮：语义都在引擎，这里只把 (name, op) 翻译成动作名。
+            Cmd::SkillOp { name, op } => match op.as_str() {
+                "enable" | "disable" => self.page_action("skill.toggle", &name),
+                "uninstall" | "remove" => self.page_action("skill.remove", &name),
+                "install" => toast(&self.window, "用「导入技能包」选择 zip / md / 目录"),
+                other => toast(&self.window, format!("未知技能操作：{other}")),
+            },
+            Cmd::SkillRemove { name } => self.page_action("skill.remove", &name),
+            Cmd::SkillImport { path } => self.page_action("skill.import", &path),
             Cmd::UseModel(name) => {
                 self.cfg.llm.active = Some(name.clone());
                 if let Some(p) = self.cfg.llm.profiles.iter().find(|p| p.name == name) {
@@ -1721,26 +1325,6 @@ impl Engine {
                     _ => toast(&self.window, format!("档案 {name} 未配置 base_url")),
                 }
             }
-            // 编辑/新建档案不再开浮层：把选中态一设，页内表单自然会带值重下。
-            Cmd::EditModel(name) => {
-                self.sel.model = Some(name);
-                self.apply_snapshot();
-            }
-            Cmd::NewModel => {
-                self.sel.model = Some(String::new());
-                self.apply_snapshot();
-            }
-            Cmd::SaveModel {
-                name,
-                driver,
-                base_url,
-                model,
-                api_key,
-                ctx,
-                tools_ok,
-                vision,
-                enabled,
-            } => self.save_model(&name, &driver, &base_url, &model, &api_key, &ctx, tools_ok, vision, enabled),
             Cmd::DeleteModel(name) => {
                 self.cfg.llm.profiles.retain(|p| p.name != name);
                 if self.cfg.llm.active.as_deref() == Some(name.as_str()) {
@@ -1886,7 +1470,7 @@ impl Engine {
             Ok(p) => match p.delete() {
                 Ok(_) => {
                     if id == self.cur_session {
-                        self.cur_session = format!("s{}", now_ms());
+                        self.cur_session = format!("s{}", wpa_engine::actions::now_ms());
                         self.agent = None;
                         self.persist = None;
                         self.ensure_agent();
@@ -1993,51 +1577,6 @@ impl Engine {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn save_space(
-        &mut self,
-        name: &str,
-        cwd: &str,
-        whitelist: &str,
-        permission: &str,
-        sandbox: &str,
-        high_risk: &str,
-    ) {
-        let Some(ws) = &self.ws else {
-            toast(&self.window, "空间注册表不可用");
-            return;
-        };
-        let Some(mut w) = ws.get(name) else {
-            toast(&self.window, format!("空间不存在：{name}"));
-            return;
-        };
-        // 空白名单 = 不设限制（不是"一个工具都不许"），与 `effective_tools` 语义一致
-        w.plugins = whitelist
-            .lines()
-            .map(|l| l.trim().to_string())
-            .filter(|l| !l.is_empty())
-            .collect();
-        w.cwd = cwd.trim().to_string();
-        w.unrestricted = permission == "unrestricted";
-        w.sandbox_enabled = match sandbox {
-            "on" => Some(true),
-            "off" => Some(false),
-            _ => None,
-        };
-        w.allow_high_risk = match high_risk {
-            "on" => Some(true),
-            "off" => Some(false),
-            _ => None,
-        };
-        match ws.update(w) {
-            Ok(()) => {
-                self.rebuild();
-                toast(&self.window, "空间已保存");
-            }
-            Err(e) => toast(&self.window, format!("保存失败：{e}")),
-        }
-    }
-
     // -----------------------------------------------------------------------
     // 领域 / 技能 / 模型
     // -----------------------------------------------------------------------
@@ -2091,7 +1630,7 @@ impl Engine {
     }
 
     fn describe_skill(&mut self, name: &str) {
-        let skills = scan_skills(&self.cfg.data_root());
+        let skills = wpa_engine::skills::scan(&self.cfg.data_root());
         let Some(s) = skills.into_iter().find(|s| s.name == name) else {
             toast(&self.window, format!("找不到技能 {name}"));
             return;
@@ -2099,7 +1638,7 @@ impl Engine {
         let (n, v, st, tr, d, ch, inst, en, br) = (
             s.name.clone(),
             s.version.clone(),
-            skill_state(&s).to_string(),
+            wpa_engine::skills::state_label(&s),
             s.trigger.clone(),
             s.dir.clone(),
             s.chars as i32,
@@ -2120,210 +1659,6 @@ impl Engine {
             app.set_sk_enabled(en);
             app.set_sk_broken(br);
         });
-    }
-
-    /// 技能启停/卸载：目录式技能用 `.disabled` 后缀表达停用。
-    fn skill_op(&mut self, name: &str, op: &str) {
-        let root = self.cfg.data_root().join("skills");
-        let on = root.join(name);
-        let off = root.join(format!("{name}.disabled"));
-        let res: Result<String, String> = match op {
-            "disable" => {
-                if on.is_dir() {
-                    std::fs::rename(&on, &off)
-                        .map(|_| format!("技能 {name} 已停用"))
-                        .map_err(|e| format!("停用失败：{e}"))
-                } else {
-                    Err(format!("技能 {name} 已经是停用状态"))
-                }
-            }
-            "enable" => {
-                if off.is_dir() {
-                    std::fs::rename(&off, &on)
-                        .map(|_| format!("技能 {name} 已启用"))
-                        .map_err(|e| format!("启用失败：{e}"))
-                } else {
-                    Err(format!("技能 {name} 已经是启用状态"))
-                }
-            }
-            "uninstall" | "remove" => {
-                let target = if on.is_dir() { on } else { off };
-                std::fs::remove_dir_all(&target)
-                    .map(|_| format!("技能 {name} 已删除"))
-                    .map_err(|e| format!("删除失败：{e}"))
-            }
-            "install" => Err("请用「导入技能包」选择 zip，或直接把技能目录放进技能根目录".into()),
-            other => Err(format!("未知操作：{other}")),
-        };
-        match res {
-            Ok(msg) => {
-                self.apply_snapshot();
-                toast(&self.window, msg);
-            }
-            Err(e) => toast(&self.window, e),
-        }
-    }
-
-    /// 导入技能包（zip）：解到 `<data>/skills/<名字>/`。
-    fn skill_import(&mut self, path: &str) {
-        let root = self.cfg.data_root().join("skills");
-        if let Err(e) = std::fs::create_dir_all(&root) {
-            toast(&self.window, format!("创建技能目录失败：{e}"));
-            return;
-        }
-        let file = match std::fs::File::open(path) {
-            Ok(f) => f,
-            Err(e) => {
-                toast(&self.window, format!("打开 zip 失败：{e}"));
-                return;
-            }
-        };
-        let mut zip = match zip::ZipArchive::new(file) {
-            Ok(z) => z,
-            Err(e) => {
-                toast(&self.window, format!("不是可用的 zip：{e}"));
-                return;
-            }
-        };
-        // 技能名：优先用 SKILL.md 的父目录名，退化为 zip 文件名
-        let mut name = Path::new(path)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("skill")
-            .to_string();
-        for i in 0..zip.len() {
-            let Ok(f) = zip.by_index(i) else { continue };
-            let n = f.name().replace('\\', "/");
-            if n.ends_with("SKILL.md") {
-                if let Some(parent) = Path::new(&n).parent() {
-                    if let Some(last) = parent.file_name().and_then(|s| s.to_str()) {
-                        if !last.is_empty() {
-                            name = last.to_string();
-                        }
-                    }
-                }
-                break;
-            }
-        }
-        let dest = root.join(&name);
-        let mut count = 0usize;
-        let mut err: Option<String> = None;
-        for i in 0..zip.len() {
-            let mut f = match zip.by_index(i) {
-                Ok(f) => f,
-                Err(e) => {
-                    err = Some(format!("读取第 {i} 项失败：{e}"));
-                    break;
-                }
-            };
-            // enclosed_name 会拒绝 `../` 之类的路径：解压必须防目录穿越
-            let Some(rel) = f.enclosed_name() else {
-                continue;
-            };
-            // 去掉 zip 自带的顶层目录，让 SKILL.md 落在技能目录根上
-            let stripped: PathBuf = {
-                let mut it = rel.components();
-                let first = it.next();
-                let rest: PathBuf = match first {
-                    Some(std::path::Component::Normal(seg)) if seg == name.as_str() => it.collect(),
-                    _ => rel.clone(),
-                };
-                if rest.as_os_str().is_empty() {
-                    rel.clone()
-                } else {
-                    rest
-                }
-            };
-            let target = dest.join(&stripped);
-            if f.is_dir() {
-                let _ = std::fs::create_dir_all(&target);
-                continue;
-            }
-            if let Some(parent) = target.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            match std::fs::File::create(&target).and_then(|mut out| std::io::copy(&mut f, &mut out)) {
-                Ok(_) => count += 1,
-                Err(e) => {
-                    err = Some(format!("写入 {} 失败：{e}", target.display()));
-                    break;
-                }
-            }
-        }
-        match err {
-            Some(e) => toast(
-                &self.window,
-                format!("导入中断（已写 {count} 个文件）：{e}"),
-            ),
-            None => {
-                self.apply_snapshot();
-                toast(
-                    &self.window,
-                    format!("技能 {name} 已导入（{count} 个文件）→ {}", dest.display()),
-                );
-            }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn save_model(
-        &mut self,
-        name: &str,
-        driver: &str,
-        base_url: &str,
-        model: &str,
-        api_key: &str,
-        ctx: &str,
-        tools_ok: bool,
-        vision: bool,
-        enabled: bool,
-    ) {
-        let name = name.trim();
-        if name.is_empty() || model.trim().is_empty() {
-            toast(&self.window, "档案名与模型名不能为空");
-            return;
-        }
-        let profile = base_llm::LlmProfile {
-            name: name.to_string(),
-            driver: if driver.trim().is_empty() {
-                "openai".into()
-            } else {
-                driver.trim().to_string()
-            },
-            base_url: base_url.trim().to_string(),
-            model: model.trim().to_string(),
-            api_key: {
-                let k = api_key.trim();
-                if k.is_empty() {
-                    None
-                } else {
-                    Some(k.to_string())
-                }
-            },
-            // 表单只暴露 4 个开关；其余字段保留"未显式设置"的语义，
-            // 由 provider 走各自缺省值，不在界面里假装能配。
-            temperature: None,
-            max_tokens: None,
-            enabled,
-            mode: "agent".into(),
-            context_window: ctx.trim().parse().ok().or(Some(32_000)),
-            supports_tools: Some(tools_ok),
-            supports_vision: Some(vision),
-            cost_per_1k_in: None,
-            cost_per_1k_out: None,
-            reasoning_effort: None,
-        };
-        match self.cfg.llm.profiles.iter().position(|p| p.name == name) {
-            Some(i) => self.cfg.llm.profiles[i] = profile,
-            None => self.cfg.llm.profiles.push(profile),
-        }
-        if self.cfg.llm.active.is_none() {
-            self.cfg.llm.active = Some(name.to_string());
-            self.cfg.llm.model = model.trim().to_string();
-        }
-        self.save_config_quiet();
-        self.rebuild();
-        toast(&self.window, format!("档案 {name} 已保存"));
     }
 
     // -----------------------------------------------------------------------
@@ -2367,16 +1702,6 @@ impl Engine {
     // 配置
     // -----------------------------------------------------------------------
 
-    fn set_field(&mut self, key: &str, value: &str) {
-        match self.cfg.set_field(key, value) {
-            Ok(()) => {
-                // 配置项改动后立即刷新卡片，避免"输入了但界面不认"
-                self.apply_snapshot();
-            }
-            Err(e) => toast(&self.window, e),
-        }
-    }
-
     fn save_config_quiet(&self) {
         if let Err(e) = self.cfg.save(&self.cfg_path) {
             toast(&self.window, format!("配置写盘失败：{e}"));
@@ -2387,6 +1712,37 @@ impl Engine {
 // ---------------------------------------------------------------------------
 // 纯函数辅助
 // ---------------------------------------------------------------------------
+
+/// 毫秒时间戳 → `YYYY-MM-DD HH:MM`（按 UTC 显示，够看"最近谁改过"）。
+fn format_time(ms: u64) -> String {
+    if ms == 0 {
+        return "-".to_string();
+    }
+    let secs = (ms / 1000) as i64;
+    let days = secs.div_euclid(86400);
+    let rem = secs.rem_euclid(86400);
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}",
+        rem / 3600,
+        (rem % 3600) / 60
+    )
+}
+
+/// _days since 1970-01-01 → (year, month, day)，Howard Hinnant 的算法（无依赖）。
+fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (y + if m <= 2 { 1 } else { 0 }, m, d)
+}
+
 
 /// 领域说明书三段 + AGENTS.md 拼成的提示词段。
 /// 当前领域的完整包。`None` = 没有可读的 `domain.toml`（纯内置工具形态合法）。
@@ -2467,170 +1823,4 @@ fn session_row_of(rec: &base_store::SessionRecord) -> wpa_engine::SessionRow {
         workspace: rec.workspace.clone(),
         profile: rec.profile.clone(),
     }
-}
-
-/// 技能状态一句话（界面不做状态推导）。
-fn skill_state(s: &wpa_engine::SkillRow) -> String {
-    if s.broken {
-        "损坏".into()
-    } else if !s.enabled {
-        "已停用".into()
-    } else {
-        "已启用".into()
-    }
-}
-
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
-/// 毫秒时间戳 → 本地时间字符串（会话列表用）。
-fn format_time(ms: u64) -> String {
-    if ms == 0 {
-        return "-".to_string();
-    }
-    let secs = (ms / 1000) as i64;
-    let days = secs.div_euclid(86400);
-    let rem = secs.rem_euclid(86400);
-    let (year, month, day) = civil_from_days(days);
-    format!(
-        "{year:04}-{month:02}-{day:02} {:02}:{:02}",
-        rem / 3600,
-        (rem % 3600) / 60
-    )
-}
-
-/// _days since 1970-01-01 → (year, month, day)，Howard Hinnant 的算法（无依赖）。
-fn civil_from_days(z: i64) -> (i64, i64, i64) {
-    let z = z + 719468;
-    let era = if z >= 0 { z } else { z - 146096 } / 146097;
-    let doe = z - era * 146097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    (y + if m <= 2 { 1 } else { 0 }, m, d)
-}
-
-/// 扫 `<data>/skills/`：目录式（`<name>/SKILL.md`）与单文件式（`<name>.md`）都认。
-///
-/// 停用表达为目录/文件名的 `.disabled` 后缀——不给技能加清单文件，
-/// 因此也没有"enabled 字段"可写，只能靠文件系统表达。
-fn scan_skills(data_root: &Path) -> Vec<wpa_engine::SkillRow> {
-    let root = data_root.join("skills");
-    let Ok(rd) = std::fs::read_dir(&root) else {
-        return Vec::new();
-    };
-    let mut out: Vec<wpa_engine::SkillRow> = Vec::new();
-    for e in rd.flatten() {
-        let path = e.path();
-        let raw = e.file_name().to_string_lossy().into_owned();
-        let (base, enabled) = match raw.strip_suffix(".disabled") {
-            Some(b) => (b.to_string(), false),
-            None => (raw.clone(), true),
-        };
-        if path.is_dir() {
-            let md = path.join("SKILL.md");
-            match std::fs::read_to_string(&md) {
-                Ok(text) => out.push(skill_row(&base, &path, &text, enabled)),
-                Err(_) => out.push(wpa_engine::SkillRow {
-                    id: format!("skills.{base}"),
-                    name: base.clone(),
-                    dir: path.display().to_string(),
-                    installed: true,
-                    enabled,
-                    group_enabled: true,
-                    broken: true,
-                    status: "broken".into(),
-                    note: "缺少 SKILL.md".into(),
-                    version: "-".into(),
-                    ..Default::default()
-                }),
-            }
-            continue;
-        }
-        let lower = base.to_lowercase();
-        if let Some(stem) = lower.strip_suffix(".md") {
-            if let Ok(text) = std::fs::read_to_string(&path) {
-                out.push(skill_row(stem, &path, &text, enabled));
-            }
-        }
-    }
-    out.sort_by(|a, b| a.name.cmp(&b.name));
-    out
-}
-
-fn skill_row(name: &str, path: &Path, text: &str, enabled: bool) -> wpa_engine::SkillRow {
-    let (mut title, mut trigger, body) = split_skill(text);
-    if title.trim().is_empty() {
-        title = name.to_string();
-    }
-    let chars = body.chars().count();
-    if trigger.trim().is_empty() {
-        trigger = body
-            .lines()
-            .map(str::trim)
-            .find(|l| !l.is_empty())
-            .unwrap_or("")
-            .chars()
-            .take(80)
-            .collect();
-    }
-    let broken = body.trim().is_empty();
-    wpa_engine::SkillRow {
-        id: format!("skills.{name}"),
-        name: name.to_string(),
-        trigger,
-        version: "1.0".into(),
-        dir: path.display().to_string(),
-        chars,
-        has_assets: has_assets(path),
-        installed: true,
-        enabled,
-        group_enabled: true,
-        broken,
-        status: if broken {
-            "broken".into()
-        } else if enabled {
-            "ok".into()
-        } else {
-            "disabled".into()
-        },
-        note: format!("{title} · {chars} 字"),
-        ..Default::default()
-    }
-}
-
-/// 拆 `---` front matter：返回 (name, trigger, 正文)。
-///
-/// 复用 `domain::split_front_matter`：技能与领域说明书写的是同一种头，
-/// 各写一份解析只会在"引号要不要去掉"这类细节上分叉。
-fn split_skill(text: &str) -> (String, String, String) {
-    let (meta, body) = wpa_engine::domain::split_front_matter(text);
-    let pick = |key: &str| -> String {
-        meta.iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(key))
-            .map(|(_, v)| v.clone())
-            .unwrap_or_default()
-    };
-    (pick("name"), pick("trigger"), body)
-}
-
-/// 目录里有 SKILL.md 之外的文件（说明带资源）。
-fn has_assets(path: &Path) -> bool {
-    if path.is_file() {
-        return false;
-    }
-    let Ok(rd) = std::fs::read_dir(path) else {
-        return false;
-    };
-    rd.flatten().any(|e| {
-        let n = e.file_name().to_string_lossy().to_ascii_lowercase();
-        n != "skill.md"
-    })
 }

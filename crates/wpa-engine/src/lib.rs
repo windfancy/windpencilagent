@@ -18,8 +18,10 @@
 //! 内核不认识业务词；专业能力全部来自 `components/` 下的 wasm 组件。
 //! 本 crate 也不认识行业词汇——它只负责把配置翻译成一次装配。
 
+pub mod actions;
 pub mod approval_ui;
 pub mod component_tool;
+pub mod components_admin;
 pub mod config;
 pub mod config_schema;
 pub mod core_services;
@@ -31,8 +33,11 @@ pub mod minimal;
 pub mod pages;
 pub mod prompt_files;
 pub mod session_persist;
+pub mod skills;
 pub mod snapshot;
 pub mod wasm_services;
+
+pub use actions::{route, ActionCtx, ActionError, Effect, Reload, SessionCmd};
 
 pub use approval_ui::{ApprovalBridge, ApprovalChoice, ApprovalMode, PendingApproval};
 pub use component_tool::{install_component_tools, ComponentTool};

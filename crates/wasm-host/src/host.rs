@@ -2303,6 +2303,24 @@ impl ComponentHost {
         self.breakers.lock().unwrap().remove(id);
     }
 
+    /// 复位某个组件的熔断计数（"我修好了，再试一次"）。
+    ///
+    /// 熔断状态只活在进程内：删掉这一条等于回到 Closed。返回该组件此前是否有
+    /// 熔断记录——没有记录时前端要说"本来就没熔断"，而不是假装复位成功。
+    pub fn reset_breaker(&self, id: &str) -> bool {
+        let removed = self.breakers.lock().unwrap().remove(id).is_some();
+        self.audit.record(&AuditEvent {
+            component: id.to_string(),
+            kind: AuditKind::Reload,
+            detail: if removed {
+                "手动复位熔断".into()
+            } else {
+                "复位熔断：无熔断记录".into()
+            },
+        });
+        removed
+    }
+
     fn epoch_ticks(&self, timeout_ms: u64) -> u64 {
         let tick = self.cfg.epoch_tick.as_millis().max(1) as u64;
         (timeout_ms / tick).max(1)
