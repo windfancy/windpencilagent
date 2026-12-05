@@ -1,0 +1,31 @@
+package windtoolkit:wt@1.0.0;
+
+// 宿主能力面。
+//
+// 设计取舍：能力调用统一走 `call(method, payload_json)`，而不是为 TCP / UDP / DNS /
+// session / store 各拆一个 WIT interface。原因有三条：
+// 1. 与 windtoolkit 现有 HostApi 的 C 能力表 1:1 对应，41 个 dll 的迁移是机械替换；
+// 2. 与 wind-pi 的 WASM 扩展方案（JSON-RPC 风格主机调用）对齐；
+// 3. 方法集仍在演进，新增一个方法不需要改 WIT ABI；参数结构由文档固定。
+//
+// 静态能力面仍由清单 capabilities + 宿主配置 + 审批链三层约束，见 docs/接口规范.md。
+
+interface host {
+  use types.{host-error};
+
+  enum level {
+    debug,
+    info,
+    warn,
+    error,
+  }
+
+  /// 日志。不打审计，不进对话。
+  log: func(level: level, message: string);
+
+  /// 能力调用。method 见 docs/接口规范.md §5，payload 是 JSON 对象字符串。
+  ///
+  /// 成功返回 JSON 字符串；失败返回 host-error。宿主必须对 method 做白名单校验，
+  /// 未声明能力一律 denied，不得依赖组件自觉。
+  call: func(method: string, payload: string) -> result<string, host-error>;
+}

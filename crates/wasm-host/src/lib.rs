@@ -21,12 +21,15 @@
 
 #![forbid(unsafe_code)]
 
+pub mod abi;
 pub mod breaker;
 pub mod hook;
 pub mod host;
 pub mod manifest;
 pub mod policy;
 pub mod services;
+pub mod wasi_shim;
+pub mod wt;
 
 pub use breaker::{Breaker, BreakerConfig, BreakerState};
 pub use hook::{Decision, EventKind, PluginEvent, Verdict};

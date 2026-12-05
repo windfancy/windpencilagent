@@ -1,0 +1,136 @@
+package windtoolkit:wt@1.0.0;
+
+// 界面声明接口：组件**声明一页长什么样**，宿主负责画。
+//
+// ## 为什么是"声明数据"而不是"渲染像素"
+//
+// 组件跑在沙箱里，拿不到字体、主题、DPR，也不该知道这些。它能可靠回答的问题
+// 只有一个：**这一页有哪些数据、按什么结构排**。颜色、间距、控件、键盘操作
+// 全部由宿主决定。
+//
+// ## 与 wt@1.0.0 的关系
+//
+// 这是本仓库对 wt 的**增量**：既有接口（core / host / types）一字未动，因此按
+// wt@1.0.0 编译的第三方组件（windtoolkit 的 14 个）不需要重编。只有需要页面的
+// 组件才导出本接口（world `plugin-ui` / `plugin-full`）。
+//
+// ## 边界（宿主会校验，组件无法绕过）
+//
+// - 一个组件最多声明 8 页；
+// - 页 id 必须 `<组件命名空间>.<页名>`，与 `describe().id` 的命名空间一致；
+// - 页级/行级只出现**动作名**，动作名属于宿主，组件只能引用已有的按钮。
+
+interface ui {
+  /// 配置/表单字段的控件形状。与 `host.call` 的 settings JSON 同一套语义。
+  variant field-kind {
+    text,
+    secret,
+    boolean,
+    /// 字符串列表（一行一条）
+    items,
+    /// 路径；载荷 true = 选目录，false = 选文件
+    path(bool),
+    int(tuple<s64, s64>),
+    float(tuple<f64, f64>),
+    slider(tuple<s64, s64>),
+    /// 静态枚举（case 名避开关键字 `enum`）
+    choice(list<string>),
+  }
+
+  record field {
+    /// 点分键，组件命名空间下唯一
+    key: string,
+    label: string,
+    /// 一句话说明"改了会怎样"
+    help: string,
+    kind: field-kind,
+    /// 归属卡片分组
+    section: string,
+    /// 改完是否需要重启该组件
+    restart: bool,
+    /// 当前值（字符串形态；宿主按 kind 解释）
+    value: string,
+    /// 候选值（kind = choice 时用）
+    options: list<string>,
+    /// 多行文本的行数；0 = 单行
+    lines: u32,
+    /// 只读字段（如实体 id）不画编辑控件
+    readonly: bool,
+  }
+
+  /// 一个数值块：大号数字 + 小字说明。
+  record stat {
+    label: string,
+    value: string,
+    /// 副文案。空 = 不显示。
+    hint: string,
+  }
+
+  /// 表格列定义。`entries` 形态只用第一列。
+  record column {
+    key: string,
+    label: string,
+    /// 相对宽度权重；0 = 宿主自适应
+    weight: u32,
+  }
+
+  /// 一行数据。
+  record row {
+    /// 行实体 id（任务 id、技能名）。**不显示**，只用于把行内动作路由到实体。
+    key: string,
+    /// 每格文本，顺序对齐 `columns`；缺列按空串处理。
+    cells: list<string>,
+    /// 行级语义：`ok` / `warn` / `error` / `muted`。未知值按 `ok`。
+    tone: string,
+    /// 行级动作名（宿主动作表里的名字）。空 = 该行不可点。
+    actions: list<string>,
+  }
+
+  /// 看板的一列。
+  record lane {
+    id: string,
+    title: string,
+    rows: list<row>,
+  }
+
+  /// 可提交的表单：若干字段 + 一个提交动作。
+  record form {
+    fields: list<field>,
+    /// 提交动作名；none = 只读表单，不画按钮。
+    submit: option<string>,
+  }
+
+  /// 页内的一块内容。
+  variant block {
+    stats(list<stat>),
+    /// 单列条目：每个 row 只取 cells[0]。
+    entries(list<row>),
+    table(tuple<list<column>, list<row>>),
+    form(form),
+    /// 看板：列 + 列内卡片
+    board(list<lane>),
+    /// 一段说明文字（标题 + 正文）
+    text(tuple<string, string>),
+  }
+
+  record view {
+    /// 全局唯一页 id：`<命名空间>.<页名>`
+    id: string,
+    title: string,
+    /// 一句话副标题
+    desc: string,
+    /// 图标名（宿主内置图标表；未知则回落 title 首字）
+    icon: string,
+    /// 导航排序（小者在前）。宿主页占 10 的倍数。
+    order: u32,
+    blocks: list<block>,
+    /// 页级动作名（页头按钮）
+    actions: list<string>,
+  }
+
+  /// 本组件声明的页面。返回空表 = 本组件没有独立页面。
+  ///
+  /// 宿主**随时**可以调（装配期 + 进页刷新 + 工具调用后），因此实现必须是
+  /// 纯读、无副作用、幂等，且要快（几十毫秒内）。
+  views: func() -> list<view>;
+}

@@ -1,0 +1,38 @@
+package windtoolkit:wt@1.0.0;
+
+// 核心接口：每个 wt 组件都必须实现。
+
+interface core {
+  use types.{
+    plugin-manifest,
+    tool-spec,
+    tool-request,
+    tool-reply,
+    tool-error,
+    prompt-section,
+    risk-tier,
+  };
+
+  /// 纯静态元信息，禁止副作用。宿主在发现阶段调用一次，之后与运行期对账。
+  describe: func() -> plugin-manifest;
+
+  /// 本组件注册的工具。空列表 = 纯钩子组件（本仓库不使用）。
+  tools: func() -> list<tool-spec>;
+
+  /// 参数级风险判定。宿主在审批前必调。
+  /// 实现应按参数收紧（例如 web.form 含提交动作时升高档位），不得只回静态档。
+  risk-for: func(tool: string, args: string) -> risk-tier;
+
+  /// 唯一有副作用的入口。未知工具必须返回 invalid-args。
+  call: func(req: tool-request) -> result<tool-reply, tool-error>;
+
+  /// 注入 system prompt 的分段。纯读、快、无副作用；返回空表表示不注入。
+  prompt-sections: func() -> list<prompt-section>;
+
+  /// 配置卡片，JSON 字符串（结构见 docs/接口规范.md §4）。
+  /// 返回 `{}` 表示没有配置项；组件不得依赖宿主预置的配置。
+  settings: func() -> string;
+
+  /// 卸载/退出时调用。可以不做事。
+  shutdown: func();
+}

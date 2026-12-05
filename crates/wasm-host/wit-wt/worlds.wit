@@ -1,0 +1,31 @@
+package windtoolkit:wt@1.0.0;
+
+// world 只描述导出/导入类型面；运行期权限由清单 capabilities + 宿主配置决定。
+//
+// 分层原则：能少给就少给。`compute-plugin` 零 import；要外部能力才用 `plugin`；
+// 要声明页面或介入流程，再各自加一个导出。
+
+/// 纯计算组件：不导入 host，拿不到网络、文件、进程或宿主状态。
+world compute-plugin {
+  export core;
+}
+
+/// 通用工具组件：导出 core，导入 host。
+/// 实际用到哪些 method 由代码决定，宿主按 describe().capabilities 与配置逐项放行。
+world plugin {
+  import host;
+  export core;
+}
+
+/// 带页面的组件：额外导出 ui（宿主据此渲染页）。
+world plugin-ui {
+  include plugin;
+  export ui;
+}
+
+/// 全能力组件：页面 + 钩子。
+world plugin-full {
+  include plugin;
+  export ui;
+  export hooks;
+}

@@ -1,0 +1,59 @@
+package windtoolkit:wt@1.0.0;
+
+// 事件钩子：组件不仅能观察，还能改变流程本身。
+//
+// 与 wt@1.0.0 的关系：本接口是**增量**（既有 core / host / types 未改动），
+// 只有需要介入流程的组件才导出它（world `plugin-full`）。
+//
+// 调用顺序由宿主固定：denylist 硬闸 → 钩子（按 hook-priority 升序）→
+// 参数级 risk-for 分级 → 审批 → 执行。钩子永远在审批之前，不能绕过审批。
+
+interface hooks {
+  use types.{risk-tier};
+
+  enum event-kind {
+    agent-start,
+    agent-end,
+    turn-start,
+    turn-end,
+    before-llm,
+    after-llm,
+    before-tool,
+    after-tool,
+    before-compact,
+    context,
+  }
+
+  record plugin-event {
+    kind: event-kind,
+    turn: u64,
+    /// before-tool / after-tool 时有值
+    tool: option<string>,
+    /// before-tool 时的参数级风险（宿主已算好，组件不必重算）
+    risk: option<risk-tier>,
+    /// JSON 载荷，按 kind 有约定结构
+    payload: string,
+  }
+
+  /// 七种裁决。合并规则（宿主实现，写死）：
+  /// 1) 任一 deny 立即终止分发；
+  /// 2) allow 短路后续 ask，但不短路 deny；
+  /// 3) 无 allow 且有 ask → 交人工审批；
+  /// 4) modify 按 priority 链式，后者见前者结果，上限 4 次；
+  /// 5) steer / follow-up 累加，去重后各上限 3 条；
+  /// 6) 超时 / 熔断 / trap 视作 pass 并写审计，不得阻断主循环。
+  ///
+  /// WIT 的 variant case 只能带单个无名字段，故一律用 `ask(string)`，
+  /// 语义由文档约定（reason / message / payload）。
+  variant verdict {
+    pass,
+    allow,
+    ask(string),
+    deny(string),
+    modify(string),
+    steer(string),
+    follow-up(string),
+  }
+
+  on-event: func(ev: plugin-event) -> verdict;
+}

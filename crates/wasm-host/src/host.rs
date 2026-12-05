@@ -19,6 +19,7 @@ use crate::breaker::{Breaker, BreakerConfig, BreakerState};
 use crate::hook::{Decision, EventKind, PluginEvent, Verdict};
 use crate::manifest::{self, PluginManifest, ScanItem, World};
 use crate::policy::{Capability, CapabilitySet};
+use crate::wasi_shim::WasiCtx;
 use crate::services::{ComponentServices, ExecRequest, FsPolicy, HttpRequest, NoServices};
 use crate::{HostError, Limits};
 
@@ -62,6 +63,9 @@ pub mod bindings_full {
         with: { "windpencil:wpa/session.turn-context": crate::host::TurnContext },
     });
 }
+
+// WASI 桩：组件 std 需要的时钟/轮询/随机（实现见 `wasi_shim.rs`）。
+crate::impl_wasi_hosts!(ComponentState);
 
 // ---------------------------------------------------------------------------
 // 对外 DTO：刻意不依赖 wpa-api，保持"宿主不认识业务词汇"
@@ -193,6 +197,8 @@ impl Default for HostConfig {
 
 pub struct ComponentState {
     limits: StoreLimits,
+    /// WASI 单调时钟的零点：组件里的 `now()` 是相对它算的。
+    pub monotonic_start: std::time::Instant,
     /// 本组件**实际生效**的能力集（world 上限 ∩ 用户配置）。
     ///
     /// linker 必须把 world 声明的 import 全部注册（少一个就实例化失败），
@@ -229,7 +235,7 @@ pub struct ComponentState {
     /// 本回合被注入的上下文注记，宿主决定放进上下文的哪个位置。
     notes: Vec<String>,
     /// `turn-context` 资源句柄表。每次进入回合重置，避免句柄跨回合残留。
-    table: ResourceTable,
+    pub(crate) table: ResourceTable,
 }
 
 /// 一次调用期间的上下文快照（宿主 → 组件与能力提供者）。
@@ -282,6 +288,7 @@ impl ComponentState {
         kv.extend(ctx.preset);
         Self {
             limits,
+            monotonic_start: std::time::Instant::now(),
             caps: ctx.caps,
             kv,
             component_id: ctx.id,

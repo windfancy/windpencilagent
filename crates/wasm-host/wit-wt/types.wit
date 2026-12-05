@@ -1,0 +1,102 @@
+package windtoolkit:wt@1.0.0;
+
+// 稳定层类型：wt@1.x 只加不改，破坏性变更走 wt@2.0.0。
+
+interface types {
+  /// 风险档位，与 windpencilagent / wind-pi 的审批档位对齐。
+  enum risk-tier {
+    none,
+    low,
+    medium,
+    high,
+    critical,
+  }
+
+  /// 宿主能力调用的结构化错误。
+  ///
+  /// `denied` 表示越权（换参数也没用），`invalid` 表示请求本身不合法，
+  /// `network` 表示外部世界失败，`runtime` 表示宿主内部故障。
+  variant host-error {
+    denied(string),
+    invalid(string),
+    network(string),
+    timeout,
+    runtime(string),
+  }
+
+  record tool-spec {
+    /// 全局唯一工具名，`命名空间.动作`，如 scan.web-banner。
+    name: string,
+    /// 一行摘要，只给 UI 工具列表用。
+    brief: string,
+    /// 给模型的完整语义描述：何时用、何时不用、参数含义。
+    description: string,
+    /// JSON Schema 字符串。宿主按此校验参数，插件仍应做非空/范围兜底。
+    input-schema: string,
+    /// 能力标签，供宿主做装配与 UI 展示。
+    capabilities: list<string>,
+    /// 静态典型档位；真实审批以 risk-for 的参数级判定为准。
+    risk: risk-tier,
+    /// 是否可与其他工具并行。有共享可变状态时填 false。
+    concurrency-safe: bool,
+  }
+
+  record tool-request {
+    tool: string,
+    /// JSON 业务参数。宿主不解析，保持透明。
+    args: string,
+  }
+
+  record file-ref {
+    path: string,
+    mime: string,
+    bytes: u64,
+  }
+
+  /// 结果载荷分流，避免把大文件塞进字符串。
+  variant detail-body {
+    text(string),
+    json(string),
+    file-ref(file-ref),
+  }
+
+  record tool-reply {
+    ok: bool,
+    /// 给模型的精简回显（组件自己截断）。
+    summary: string,
+    /// 结构化明细，可空。
+    detail: option<detail-body>,
+    duration-ms: u64,
+  }
+
+  /// 工具错误分类。参数错用 invalid-args，越权用 permission-denied。
+  variant tool-error {
+    invalid-args(string),
+    permission-denied(string),
+    timeout,
+    runtime(string),
+  }
+
+  record prompt-section {
+    title: string,
+    body: string,
+    order: u32,
+  }
+
+  /// 组件清单。发现阶段可从 wasm 的 describe() 读取，不依赖额外清单文件。
+  record plugin-manifest {
+    /// 命名空间.id，必须含 '.'。
+    id: string,
+    name: string,
+    version: string,
+    /// 契约版本，如 wt@1.0.0。
+    abi: string,
+    /// 最大能力面：compute / network / stateful / full。
+    /// 具体权限仍由清单的 capabilities 与宿主配置共同决定。
+    sandbox: string,
+    description: string,
+    /// 本组件声明的宿主能力（http / tcp / session / store / ...）。
+    capabilities: list<string>,
+    min-host-version: option<string>,
+  }
+}

@@ -1,0 +1,24 @@
+package wt:wasi-min;
+
+// 组件 std 实际 import 的 WASI 子集。宿主只实现 clocks / poll / random，
+// cli 与 io/streams 是资源桩：装载可用，调用返回错误。
+// 不声明 wasi:filesystem / wasi:sockets —— 组件不应拥有这两类能力。
+
+world wasi-min {
+  import wasi:clocks/monotonic-clock@0.2.12;
+  import wasi:clocks/wall-clock@0.2.12;
+  import wasi:io/error@0.2.12;
+  import wasi:io/poll@0.2.12;
+  import wasi:io/streams@0.2.12;
+  import wasi:random/insecure-seed@0.2.12;
+  import wasi:cli/environment@0.2.12;
+  import wasi:cli/exit@0.2.12;
+  import wasi:cli/stdin@0.2.12;
+  import wasi:cli/stdout@0.2.12;
+  import wasi:cli/stderr@0.2.12;
+  import wasi:cli/terminal-input@0.2.12;
+  import wasi:cli/terminal-output@0.2.12;
+  import wasi:cli/terminal-stdin@0.2.12;
+  import wasi:cli/terminal-stdout@0.2.12;
+  import wasi:cli/terminal-stderr@0.2.12;
+}
