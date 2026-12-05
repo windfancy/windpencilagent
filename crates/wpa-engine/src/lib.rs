@@ -41,7 +41,7 @@ pub mod skills;
 pub mod snapshot;
 pub mod wasm_services;
 
-pub use actions::{route, ActionCtx, ActionError, Effect, Reload, SessionCmd};
+pub use actions::{is_destructive, route, ActionCtx, ActionError, Effect, Reload, SessionCmd};
 
 pub use approval_ui::{ApprovalBridge, ApprovalChoice, ApprovalMode, PendingApproval};
 pub use component_tool::{install_component_tools, ComponentTool};

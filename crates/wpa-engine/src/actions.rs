@@ -45,6 +45,21 @@ pub enum Reload {
     Rebuild,
 }
 
+/// 破坏性动作：执行前必须二次确认。
+///
+/// 判据是"点了就丢数据且不可逆"，不是"听起来危险"：
+/// - 删除会话 / 领域目录 / 任务、删模型档案 —— 不可逆；
+/// - 组件卸载与技能移除是**移入 `_removed`**（可逆），不算；
+/// - 删知识库/扩展声明只是改 `domain.toml`（可重加），不算。
+///
+/// 放在引擎而不是前端：桌面端弹框、终端端提示"再按一次"，两边共用同一份判断。
+pub fn is_destructive(action: &str) -> bool {
+    matches!(
+        action,
+        "session.delete" | "domain.delete" | "space.delete" | "todo.remove" | "model.delete"
+    )
+}
+
 /// 会话类动作：需要前端手里的活体 Agent，语义只做"转发"。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionCmd {
@@ -914,6 +929,36 @@ mod tests {
     }
 
     /// 反向：实现里出现的名字必须登记，否则组件引用了也拿不到按钮。
+    /// 破坏性判断的口径：只有"不可逆"的才算。
+    ///
+    /// 这条防两个方向：漏判会让误点直接删数据；多判会让每个按钮都弹框，
+    /// 用户学会无脑点「是」，等于没有确认。
+    #[test]
+    fn destructive_actions_are_exactly_the_irreversible_ones() {
+        for a in [
+            "session.delete",
+            "domain.delete",
+            "space.delete",
+            "todo.remove",
+            "model.delete",
+        ] {
+            assert!(is_destructive(a), "{a} 应算破坏性");
+        }
+        for a in [
+            // 移入 `_removed`，可逆
+            "skill.remove",
+            "components.uninstall",
+            // 只是改 domain.toml 里的声明，可重加
+            "domain.kb-remove",
+            "domain.ext-remove",
+            // 非删除
+            "session.open",
+            "components.rescan",
+        ] {
+            assert!(!is_destructive(a), "{a} 不该弹确认");
+        }
+    }
+
     #[test]
     fn unknown_action_is_reported() {
         let dir = scratch("case");

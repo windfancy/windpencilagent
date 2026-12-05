@@ -86,6 +86,8 @@ pub enum Cmd {
     // ---- 通用页面渲染器 ----
     /// 切到某一页（页 id 来自 `wpa_ui_model::ids` 或组件声明）。空串 = 无渲染页。
     ShowPage(String),
+    /// 顶部「刷新」：重新装配并重下当前页（配置/组件文件的改动靠它生效）。
+    Refresh,
     /// 点了渲染出来的按钮：动作名 + 行实体 key（页级动作为空）。
     PageAction { action: String, key: String },
     /// 表单字段被改（只记草稿，不落盘）。
@@ -94,7 +96,6 @@ pub enum Cmd {
     PageSubmit(String),
     /// 路径字段选了新路径：只进草稿，与手动输入同一条路。
     PagePick { key: String, path: String },
-    Refresh,
     Shutdown,
 }
 
@@ -910,6 +911,24 @@ impl Engine {
     /// 重下页面。动作名先过装配层白名单，`route` 再查一次：接线漏了要看得见
     /// （toast + 轨迹），而不是静默无反应。
     fn page_action(&mut self, action: &str, key: &str) {
+        // 破坏性动作先二次确认：渲染器的行按钮没有确认步骤，误点就删。
+        // 确认放在这里而不是每个动作实现里：新增删除类动作时不会漏。
+        if wpa_engine::is_destructive(action) {
+            let label = wpa_engine::pages::action_label(action).unwrap_or(action);
+            let what = if key.is_empty() {
+                String::new()
+            } else {
+                format!("「{key}」")
+            };
+            let ok = crate::native_dialog::confirm(
+                "确认操作",
+                &format!("要{label}{what}吗？\n\n这一步不可撤销。"),
+            );
+            if !ok {
+                toast(&self.window, "已取消");
+                return;
+            }
+        }
         let page = self.page_id.clone();
         let cfg_path = self.cfg_path.clone();
         // 草稿要借出去再收回：`ActionCtx` 同时借用 `cfg` 与 `drafts`，都是 self 的字段。
@@ -1042,9 +1061,19 @@ impl Engine {
                 self.apply_snapshot();
                 self.refresh_stats_ui(0);
             }
+            // 顶部「刷新」：重新装配 + 重下页面。
+            // 用 rebuild 而不是 apply_snapshot：点刷新多半是"我改了 config.toml /
+            // 换了组件文件，让它生效"，只重下页面会看不到变化。
             Cmd::Refresh => {
-                self.apply_snapshot();
-                self.refresh_stats_ui(0);
+                self.rebuild();
+                push_trace(
+                    &self.window,
+                    &self.ui.traces,
+                    "refresh",
+                    "刷新",
+                    "已重新装配并重下页面",
+                    "ok",
+                );
                 toast(&self.window, "已刷新");
             }
             // ---- 通用页面渲染器 ----

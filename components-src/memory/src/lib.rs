@@ -349,8 +349,9 @@ impl exports::windtoolkit::wt::ui::Guest for Memory {
             desc: "长期记忆与当日记录：模型跨会话能记住的东西。".to_string(),
             icon: "memory".to_string(),
             order: 70,
-            // 页头不放"追加"：入口是下面的表单块。
-            actions: Vec::new(),
+            // 追加的入口是下面的表单块；页头只留"刷新"——组件每次被问 views 都会
+            // 重读文件，但用户刚在编辑器里改完、想立刻看到时需要一个明确按钮。
+            actions: vec!["memory.load".to_string()],
             blocks: vec![
                 Block::Stats(vec![
                     Stat {

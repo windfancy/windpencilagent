@@ -272,8 +272,8 @@ mod tests {
         let r = b.rows.row_data(0).unwrap();
         assert_eq!(r.key.as_str(), "s1", "行实体 key 必须原样带到前端");
         assert_eq!(r.cells.row_count(), 5, "标题/轮次/空间/模型/时间");
-        // 行内两个动作 + 页头一个：这是"按钮从哪来"的唯一来源。
-        assert_eq!(r.actions.row_count(), 2);
+        // 行内三个动作（打开 / 导出 / 删除）+ 页头一个：这是"按钮从哪来"的唯一来源。
+        assert_eq!(r.actions.row_count(), 3);
         assert_eq!(rp.actions.row_count(), 1);
         assert_eq!(rp.action_labels.row_data(0).unwrap().as_str(), "新会话");
     }

@@ -65,6 +65,8 @@ struct App {
     input: String,
     busy: bool,
     status: String,
+    /// 破坏性动作的待确认项：`(动作, key)`。终端没有模态框，靠"再执行一次"确认。
+    pending_confirm: Option<(String, String)>,
     shared: Arc<Shared>,
     bridge: Arc<ApprovalBridge>,
     cancel: Arc<AtomicBool>,
@@ -153,6 +155,7 @@ impl App {
             chat: Vec::new(),
             input: String::new(),
             busy: false,
+            pending_confirm: None,
             status: String::new(),
             shared,
             bridge,
@@ -508,21 +511,25 @@ impl App {
                 if !self.pages.is_empty() {
                     self.cur = (self.cur + 1) % self.pages.len();
                     self.sel = 0;
+                    self.pending_confirm = None;
                 }
             }
             KeyCode::BackTab => {
                 if !self.pages.is_empty() {
                     self.cur = (self.cur + self.pages.len() - 1) % self.pages.len();
                     self.sel = 0;
+                    self.pending_confirm = None;
                 }
             }
             KeyCode::Up if self.input.is_empty() => {
                 self.sel = self.sel.saturating_sub(1);
+                self.pending_confirm = None;
             }
             KeyCode::Down if self.input.is_empty() => {
                 let n = self.selectable_rows();
                 if n > 0 && self.sel + 1 < n {
                     self.sel += 1;
+                    self.pending_confirm = None;
                 }
             }
             KeyCode::Char(c) if c.is_ascii_digit() && c != '0' && self.input.is_empty() => {
@@ -602,6 +609,22 @@ impl App {
         if !wpa_engine::pages::is_known_action(action) {
             self.set_status(format!("未登记的动作：{action}"));
             return;
+        }
+        // 破坏性动作要两次：第一次只提示，第二次（同动作同 key）才执行。
+        // 终端没有模态框，这是最接近"二次确认"的做法。
+        if wpa_engine::is_destructive(action) {
+            let want = (action.to_string(), key.to_string());
+            if self.pending_confirm.as_ref() != Some(&want) {
+                self.pending_confirm = Some(want);
+                let label = wpa_engine::pages::action_label(action).unwrap_or(action);
+                self.set_status(format!(
+                    "{label}「{key}」不可撤销：再执行一次确认（换行/切页即取消）"
+                ));
+                return;
+            }
+            self.pending_confirm = None;
+        } else {
+            self.pending_confirm = None;
         }
         let page = self.pages.get(self.cur).map(|p| p.id.clone()).unwrap_or_default();
         let cfg_path = self.cfg_path.clone();

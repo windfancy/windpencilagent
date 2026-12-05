@@ -527,6 +527,14 @@ WIT 契约在 [`crates/wasm-host/wit-wt/`](crates/wasm-host/wit-wt)：`worlds.wi
 - **模型「测试」变真**：`llm::probe_model` 真发一次请求（5s 超时），按状态码区分
   连通 / 凭证被拒 / 该厂商无 `/models` 端点 / 连不上。
 - **熔断复位变真**：`ComponentHost::reset_breaker` 写审计，不再回"重启即复位"。
+- **界面断点清零**：顶部「刷新」此前没有绑定（点了没反应）；`session.export`、
+  `memory.load`、`skill.remove` 三个动作有实现却无入口（R2 删手写页时漏的），
+  现在分别挂到会话行、记忆页头、技能行。删除类动作（会话/领域/空间/任务/模型）
+  加二次确认：桌面端原生确认框（默认焦点在「否」），终端端"再执行一次"。
+- **两道守门测试**：`every_registered_action_is_implemented`（登记了要能跑）与
+  `every_action_a_page_can_render_is_registered`（页面画出来的必须登记过），
+  加上 `component_pages_only_render_registered_actions`（组件页同理），
+  正反两个方向都钉住。
 
 ### 0.1.6
 

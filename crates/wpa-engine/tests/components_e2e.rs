@@ -106,6 +106,68 @@ fn four_components_load_and_expose_eight_tools() {
     assert!(mem.caps.contains(&"fs".to_string()), "{:?}", mem.caps);
 }
 
+/// 组件页上"能点的按钮"必须都是登记过的动作。
+///
+/// 这条守的是反向断点：动作实现了、也登记了，但组件没在页面上画出来——
+/// 用户就只能靠模型调工具，点不到。技能页的「移除」、记忆页的「载入」
+/// 都属于这一类，修过一次，这里钉住。
+#[test]
+fn component_pages_only_render_registered_actions() {
+    let (cfg, root) = app("page-actions");
+    // 技能页的行只在"有技能"时才产生；不造一条，行级动作就测不到。
+    let skill_dir = cfg.data_root().join("skills").join("demo");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: demo\ntrigger: 演示用\n---\n第一步：随便写点什么。\n",
+    )
+    .unwrap();
+    let host = host(&cfg, &root);
+    let views = host.all_views();
+
+    let mut seen: Vec<(String, String)> = Vec::new();
+    for v in &views {
+        for a in &v.actions {
+            seen.push((v.id.clone(), a.clone()));
+        }
+        for b in &v.blocks {
+            let rows: Vec<&wasm_host::ViewRow> = match b {
+                wasm_host::ViewBlock::Entries(r) => r.iter().collect(),
+                wasm_host::ViewBlock::Table { rows, .. } => rows.iter().collect(),
+                wasm_host::ViewBlock::Board(lanes) => lanes.iter().flat_map(|l| l.rows.iter()).collect(),
+                _ => Vec::new(),
+            };
+            for r in rows {
+                for a in &r.actions {
+                    seen.push((v.id.clone(), a.clone()));
+                }
+            }
+        }
+    }
+    assert!(!seen.is_empty(), "组件页一个动作都没有，测试可能没覆盖到");
+
+    for (page, action) in &seen {
+        assert!(
+            wpa_engine::pages::is_known_action(action),
+            "{page} 渲染了未登记的动作 {action}"
+        );
+    }
+
+    // 两个此前"有实现没入口"的动作，必须真的出现在页面上。
+    for want in [
+        ("core.skill.list", "skill.toggle"),
+        ("core.skill.list", "skill.remove"),
+        ("core.memory.board", "memory.load"),
+    ] {
+        assert!(
+            seen.iter().any(|(p, a)| p == want.0 && a == want.1),
+            "{} 页缺 {}：{seen:?}",
+            want.0,
+            want.1
+        );
+    }
+}
+
 #[test]
 fn todo_write_shows_up_on_the_component_page() {
     let (cfg, root) = app("todo");

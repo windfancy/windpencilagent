@@ -473,8 +473,9 @@ impl exports::windtoolkit::wt::ui::Guest for Skill {
                         format!("{} 字", e.body.chars().count()),
                     ],
                     tone: if heavy { "warn".to_string() } else { "ok".to_string() },
-                    // 启用/停用 = 给目录改名加 `.disabled`；动作名由宿主登记。
-                    actions: vec!["skill.toggle".to_string()],
+                    // 启用/停用 = 给目录改名加 `.disabled`；移除 = 移进 `_removed/`（可逆）。
+                    // 两个动作名都由宿主登记，组件只声明"这行能做什么"。
+                    actions: vec!["skill.toggle".to_string(), "skill.remove".to_string()],
                 }
             })
             .collect();

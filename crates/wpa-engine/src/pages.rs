@@ -228,8 +228,13 @@ fn session_row(s: &SessionRow) -> Row {
             format_time(s.updated_ms),
         ],
         tone: if s.turns == 0 { Tone::Muted } else { Tone::Ok },
-        // 打开与删除都挂在行上：删会话是破坏性的，前端必须二次确认。
-        actions: vec!["session.open".into(), "session.delete".into()],
+        // 打开 / 导出 / 删除都挂在行上：删会话是破坏性的，前端必须二次确认；
+        // 导出是"把这一轮对话存成文件"，以前只有手写会话页有按钮，删页后漏了。
+        actions: vec![
+            "session.open".into(),
+            "session.export".into(),
+            "session.delete".into(),
+        ],
     }
 }
 
@@ -1267,6 +1272,152 @@ pub fn format_time(ms: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::snapshot::{ModelRow, PageSel, SkillRow, ToolRow};
+
+    /// **页面里出现的每一个动作都必须登记过**。
+    ///
+    /// `every_registered_action_is_implemented` 守的是"登记了要能跑"；这条守反方向：
+    /// 页面拼出来的动作（行按钮、页级按钮、表单提交）如果没登记，用户点下去只会
+    /// 看到「尚未接线」——按钮在、但按了没用。两类断点都要测。
+    #[test]
+    fn every_action_a_page_can_render_is_registered() {
+        // 每种行都给一条：空数据时页面不产生按钮，测不到。
+        let snap = Snapshot {
+            model: "m".into(),
+            space: "默认空间".into(),
+            tool_count: 1,
+            tools: vec![ToolRow {
+                name: "core.read".into(),
+                group: "g".into(),
+                risk: "low".into(),
+                description: "读文件".into(),
+            }],
+            spaces: vec![SpaceRow {
+                name: "默认空间".into(),
+                active: true,
+                root: "D:/ws".into(),
+                permission: "read".into(),
+                ..Default::default()
+            }],
+            skills: vec![SkillRow {
+                id: "s1".into(),
+                name: "技能".into(),
+                enabled: true,
+                installed: true,
+                status: "可用".into(),
+                ..Default::default()
+            }],
+            domains: vec![DomainCardRow {
+                id: "d1".into(),
+                name: "领域".into(),
+                active: true,
+                ..Default::default()
+            }],
+            models: vec![ModelRow {
+                name: "m".into(),
+                model: "gpt".into(),
+                base_url: "https://api.example.com".into(),
+                active: true,
+                enabled: true,
+                ..Default::default()
+            }],
+            sessions: vec![SessionRow {
+                id: "s1".into(),
+                title: "会话".into(),
+                ..Default::default()
+            }],
+            components: vec![
+                ComponentRow {
+                    id: "core.todo".into(),
+                    name: "任务板".into(),
+                    version: "0.1.0".into(),
+                    abi: "wt@1.0.0".into(),
+                    world: "full".into(),
+                    tools: 2,
+                    views: 1,
+                    enabled: true,
+                    broken: None,
+                    caps: vec!["kv".into()],
+                    breaker: "closed".into(),
+                },
+                ComponentRow {
+                    id: "core.off".into(),
+                    name: "停用的".into(),
+                    enabled: false,
+                    ..Default::default()
+                },
+                ComponentRow {
+                    id: "core.bad".into(),
+                    name: "坏的".into(),
+                    enabled: true,
+                    broken: Some("缺少清单".into()),
+                    ..Default::default()
+                },
+                ComponentRow {
+                    id: "core.tripped".into(),
+                    name: "熔断的".into(),
+                    enabled: true,
+                    breaker: "open".into(),
+                    ..Default::default()
+                },
+            ],
+            sel: PageSel {
+                domain: Some("d1".into()),
+                space: Some("默认空间".into()),
+                model: Some("m".into()),
+            },
+            ..Default::default()
+        };
+        let cfg = crate::config::AppConfig::default();
+        let (pages, _rejects) = build(&snap, &cfg, &[]);
+        assert!(pages.len() >= 9, "宿主页至少 9 页，实际 {}", pages.len());
+
+        let mut checked = 0usize;
+        let mut missing: Vec<String> = Vec::new();
+        for page in &pages {
+            for a in &page.actions {
+                checked += 1;
+                if !is_known_action(a) {
+                    missing.push(format!("{} 页级 {a}", page.id));
+                }
+            }
+            for block in &page.blocks {
+                match block {
+                    Block::Table { rows, .. } | Block::Entries(rows) => {
+                        for row in rows {
+                            for a in &row.actions {
+                                checked += 1;
+                                if !is_known_action(a) {
+                                    missing.push(format!("{} 行 {} 的 {a}", page.id, row.key));
+                                }
+                            }
+                        }
+                    }
+                    Block::Board(lanes) => {
+                        for lane in lanes {
+                            for row in &lane.rows {
+                                for a in &row.actions {
+                                    checked += 1;
+                                    if !is_known_action(a) {
+                                        missing.push(format!("{} 行 {} 的 {a}", page.id, row.key));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Block::Form { submit: Some(a), .. } => {
+                        checked += 1;
+                        if !is_known_action(a) {
+                            missing.push(format!("{} 表单 {a}", page.id));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(checked > 20, "只检查到 {checked} 个动作，用例可能没覆盖到真实页面");
+        assert!(missing.is_empty(), "页面渲染了未登记的动作：{missing:#?}");
+    }
 
     /// 组件页：三种状态（运行 / 停用 / 损坏）都要在表里，动作按状态给。
     ///

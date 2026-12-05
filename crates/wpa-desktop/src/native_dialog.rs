@@ -74,6 +74,23 @@ mod win {
         fn CoInitializeEx(pv: *mut c_void, co_init: u32) -> c_int;
         fn CoUninitialize();
     }
+    #[link(name = "user32")]
+    extern "system" {
+        fn MessageBoxW(
+            hwnd: *mut c_void,
+            text: *const WChar,
+            caption: *const WChar,
+            ty: u32,
+        ) -> c_int;
+    }
+
+    const MB_YESNO: u32 = 0x0000_0004;
+    const MB_ICONWARNING: u32 = 0x0000_0030;
+    // 默认焦点放在「否」：破坏性操作不该因为顺手回车就执行。
+    const MB_DEFBUTTON2: u32 = 0x0000_0100;
+    // 从引擎线程弹、没有 owner 窗口：置顶，否则可能被主窗口挡住。
+    const MB_TOPMOST: u32 = 0x0004_0000;
+    const IDYES: c_int = 6;
 
     const OFN_EXPLORER: u32 = 0x0008_0000;
     const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
@@ -129,6 +146,23 @@ mod win {
         }
     }
 
+    /// 二次确认。返回 true = 用户点了「是」。
+    ///
+    /// 从**引擎线程**调用是安全的：MessageBoxW 会创建自己的模态窗口，UI 主线程
+    /// 的消息循环不受影响（窗口可能不在主窗口正上方，但不会卡界面）。
+    pub fn confirm(title: &str, text: &str) -> bool {
+        let title_w = to_wide(title);
+        let text_w = to_wide(text);
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                text_w.as_ptr(),
+                title_w.as_ptr(),
+                MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST,
+            ) == IDYES
+        }
+    }
+
     /// 选目录。
     pub fn pick_dir(title: &str) -> Option<String> {
         let mut display = vec![0u16; 260];
@@ -175,4 +209,12 @@ pub fn pick_dir(title: &str) -> Option<String> {
     { win::pick_dir(title) }
     #[cfg(not(target_os = "windows"))]
     { let _ = title; None }
+}
+
+/// 二次确认（破坏性操作前调用）。非 Windows 返回 false（宁可不做）。
+pub fn confirm(title: &str, text: &str) -> bool {
+    #[cfg(target_os = "windows")]
+    { win::confirm(title, text) }
+    #[cfg(not(target_os = "windows"))]
+    { let _ = (title, text); false }
 }

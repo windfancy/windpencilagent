@@ -244,6 +244,15 @@ fn run_inner(config_path: PathBuf) -> anyhow::Result<()> {
             let _ = h.send(Cmd::ShowPage(id.to_string()));
         });
     }
+    // 顶部「刷新」：重新装配 + 重下当前页。
+    // 用 rebuild 而不是 apply_snapshot：用户点刷新多半是"我改了 config.toml /
+    // 换了组件文件，让它生效"，只重下页面会看不到变化。
+    {
+        let h = handle.tx.clone();
+        app.on_refresh(move || {
+            let _ = h.send(Cmd::Refresh);
+        });
+    }
     {
         let h = handle.tx.clone();
         app.on_page_action(move |action, key| {
