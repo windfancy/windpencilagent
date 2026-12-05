@@ -417,3 +417,34 @@ fn capability_gate_blocks_undeclared_network() {
         .unwrap_err();
     assert!(err.contains("未声明能力"), "{err}");
 }
+
+/// sandbox 档位下限的效果：`network` 组件拿到 http 能力后，
+/// 拦住它的应该是**策略**（白名单空），而不是"未声明能力"。
+///
+/// 这条守的是"装了但调不动"那类问题：windtoolkit 的组件会经共享库调
+/// `host::http`，而 capabilities 里不一定写了 `http`。
+#[test]
+fn network_baseline_grants_http_and_policy_is_what_denies() {
+    let dir = tmp("baseline");
+    let h = host(&dir, net_for(&[]));
+    // baseline_caps("network") 的内容（wasm-host 里是私有函数，这里按契约重写一遍）
+    h.grant(
+        "core.n",
+        &["audit", "sysinfo", "http", "tcp", "udp", "dns", "tls"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect::<Vec<_>>(),
+    );
+    let err = h
+        .call(
+            "core.n",
+            "http",
+            &serde_json::json!({ "url": "https://example.com" }).to_string(),
+        )
+        .unwrap_err();
+    assert!(
+        !err.contains("未声明能力"),
+        "档位下限应让 http 通过能力闸门：{err}"
+    );
+    assert!(err.contains("越权"), "空白名单应被策略拒绝：{err}");
+}

@@ -13,6 +13,31 @@
 失败一律返回 `host-error.denied(人话)`：越权、参数错、外部失败在文案里区分，
 但类型上不细分——组件为"猜是哪一类失败"写五段分支没有收益。
 
+## 能力从哪来：声明 + 档位下限
+
+`check()` 判的是"该组件当前是否持有某能力"，能力来自两处：
+
+1. **清单声明**（`describe().capabilities`）——组件自己说"我要碰什么"；
+2. **sandbox 档位下限**——`network` / `stateful` 表达"这个组件要出站"，
+   于是网络类能力默认可用：
+
+| sandbox | 默认能力 |
+|---|---|
+| `compute` | `audit`、`sysinfo` |
+| `network` | 上面 + `http`、`tcp`、`udp`、`dns`、`tls` |
+| `stateful` | 上面 + `tcp_stream`、`session`、`job`、`wordlist`、`listen`、`tls_identity` |
+| `full` | `audit`、`sysinfo`（本仓的 `full` 只表示"带 ui/hooks 的内置组件"） |
+
+**为什么要有下限**：windtoolkit 的组件按"主功能"声明能力，共享库
+（`wt-core::net` / `auth` / `oob`）里的调用不会出现在 `capabilities` 里。实测
+14 个组件里有 3 个声明缺项（`wt.auth` 缺 `tcp`、`wt.oob` 缺 `http`、
+`wt.pwd` 缺 `http`）。只认声明的话，这些组件会"装上了、工具在、一调就报越权"。
+
+**为什么不降低安全性**：网络能力的真正护栏是 `http_hosts` / `net_hosts` /
+`net_ports`，**空 = 全拒**。档位只决定"能不能调用"，不决定"能连哪里"。
+
+`kv` / `fs` / `store` / `kb` 不设下限：它们碰的是用户数据，必须显式声明。
+
 ## 状态
 
 全部方法已实现并有测试。表中「测试」列指明验证方式：

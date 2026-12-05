@@ -32,6 +32,28 @@ use crate::hook::{Decision, PluginEvent, Verdict};
 use crate::manifest::{self, PluginManifest, ScanItem, World};
 use crate::wt::{HostCall, Limits as WtLimits, NoHostCall, WtComponent};
 
+/// sandbox 档位对应的能力下限。
+///
+/// - 所有组件：`audit`（写审计）与 `sysinfo`（OS/架构常量）——无外部副作用；
+/// - `network`：一次性出站（http / tcp / udp / dns / tls）；
+/// - `stateful`：再加上有状态句柄（tcp_stream / session / job / wordlist /
+///   listen / tls_identity）。
+///
+/// 不含 `kv` / `fs` / `store` / `kb`：那几项碰用户数据，必须显式声明。
+fn baseline_caps(sandbox: &str) -> &'static [&'static str] {
+    const BASE: &[&str] = &["audit", "sysinfo"];
+    const NET: &[&str] = &["audit", "sysinfo", "http", "tcp", "udp", "dns", "tls"];
+    const STATEFUL: &[&str] = &[
+        "audit", "sysinfo", "http", "tcp", "udp", "dns", "tls", "tcp_stream", "session", "job",
+        "wordlist", "listen", "tls_identity",
+    ];
+    match sandbox {
+        "network" => NET,
+        "stateful" => STATEFUL,
+        _ => BASE,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 对外 DTO：刻意不依赖 wpa-api，保持"宿主不认识业务词汇"
 // ---------------------------------------------------------------------------
@@ -419,6 +441,25 @@ impl ComponentHost {
             });
         }
 
+        // sandbox 档位是"能力下限"：`network` / `stateful` 表达"这个组件要出站"，
+        // 网络类能力因此默认可用（真正的护栏是 net_hosts / net_ports / http_hosts，
+        // 空 = 全拒）。`compute` 与 `full` 不给网络：本仓的 `full` 只表示
+        // "带 ui/hooks 的内置组件"，不该因为带页面就顺带拿到出站能力。
+        //
+        // 为什么需要这条：windtoolkit 的组件按"主功能"声明能力，共享库
+        // （`wt-core::net` / `auth` / `oob`）里的调用不会出现在 capabilities 里
+        // —— 实测 14 个组件里有 3 个声明缺项。不补下限，用户会遇到
+        // "装上了、工具在、一调就报越权"。
+        //
+        // `kv` / `fs` / `store` / `kb` 仍然只认声明：它们碰的是用户数据，
+        // 不能靠档位默认给。
+        let mut caps = caps;
+        for cap in baseline_caps(&m.sandbox) {
+            if !caps.iter().any(|c| c == cap) {
+                caps.push((*cap).to_string());
+            }
+        }
+
         // 能力交给能力提供者登记：没登记的方法它一律拒（双层闸门）。
         self.host_call.grant(&m.id, &caps);
 
@@ -767,4 +808,37 @@ pub fn tool_owners(host: &ComponentHost) -> HashMap<String, String> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 档位决定网络能力的下限，但**不该**决定用户数据能力。
+    ///
+    /// 这条守的是两个方向：`network` 组件不能因为漏声明就调不动 http（实测
+    /// windtoolkit 的共享库调用不会出现在 capabilities 里）；`compute` / `full`
+    /// 也不能因为档位就白拿文件能力。
+    #[test]
+    fn baseline_caps_follow_sandbox_but_never_grant_user_data() {
+        assert_eq!(baseline_caps("compute"), &["audit", "sysinfo"]);
+
+        let net = baseline_caps("network");
+        for cap in ["http", "tcp", "udp", "dns", "tls", "audit", "sysinfo"] {
+            assert!(net.contains(&cap), "network 应含 {cap}");
+        }
+        for cap in ["kv", "fs", "store", "kb", "session", "job"] {
+            assert!(!net.contains(&cap), "network 不该默认给 {cap}");
+        }
+
+        let st = baseline_caps("stateful");
+        for cap in ["tcp_stream", "session", "job", "wordlist", "listen", "tls_identity"] {
+            assert!(st.contains(&cap), "stateful 应含 {cap}");
+        }
+
+        // 本仓的 full = 带 ui/hooks 的内置组件，不是"全能力"。
+        let full = baseline_caps("full");
+        assert!(!full.contains(&"http"), "full 不该因为带页面就获得出站能力");
+        assert_eq!(full, &["audit", "sysinfo"]);
+    }
 }

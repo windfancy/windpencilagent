@@ -201,6 +201,11 @@ dns_resolvers = []     # 空 = 只用系统解析（只给 A/AAAA）
 listen_bind = []       # 空 = 只回环；监听是对外开洞，别随手写 0.0.0.0
 ```
 
+**能力从哪来**：清单声明 + sandbox 档位下限。`network` / `stateful` 组件默认
+持有网络能力（真正护栏是 `http_hosts` / `net_hosts` / `net_ports`，空 = 全拒）；
+`kv` / `fs` / `store` / `kb` 必须显式声明——那几项碰用户数据。这样 windtoolkit
+的组件即使漏声明共享库里的调用，也不会"装上了却调不动"。
+
 **能力面是一张方法表**（`host.call(method, payload)`），P0 本地 / P1 网络原语 /
 P2 有状态全部实现：kv、文件、http、raw_store、kb_search、tcp、tcp_batch、udp、
 dns、tls_cert、session_*、tcp_open/step/close、job_*、wordlist_*、listener_*、

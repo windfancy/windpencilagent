@@ -18,8 +18,9 @@ fn main() {
     let p = Path::new(&p);
     match WtComponent::load(p, Arc::new(Echo), Limits::default()) {
         Ok(c) => {
-            println!("id={} abi={} full={} tools={:?}", c.manifest.id, c.manifest.abi, c.full,
-                c.tools.iter().map(|t| t.name.as_str()).collect::<Vec<_>>());
+            println!("id={} abi={} full={} sandbox={}", c.manifest.id, c.manifest.abi, c.full, c.manifest.sandbox);
+            println!("capabilities={:?}", c.manifest.capabilities);
+            println!("tools={:?}", c.tools.iter().map(|t| t.name.as_str()).collect::<Vec<_>>());
             println!("views={:?}", c.views().iter().map(|v| (&v.id, v.blocks.len())).collect::<Vec<_>>());
             println!("prompts={}", c.prompt_sections().len());
             let r = c.call("todo.list", "{}");
