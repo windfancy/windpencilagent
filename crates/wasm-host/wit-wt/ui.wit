@@ -48,14 +48,6 @@ interface ui {
     section: string,
     /// 改完是否需要重启该组件
     restart: bool,
-    /// 当前值（字符串形态；宿主按 kind 解释）
-    value: string,
-    /// 候选值（kind = choice 时用）
-    options: list<string>,
-    /// 多行文本的行数；0 = 单行
-    lines: u32,
-    /// 只读字段（如实体 id）不画编辑控件
-    readonly: bool,
   }
 
   /// 一个数值块：大号数字 + 小字说明。
@@ -109,8 +101,6 @@ interface ui {
     form(form),
     /// 看板：列 + 列内卡片
     board(list<lane>),
-    /// 一段说明文字（标题 + 正文）
-    text(tuple<string, string>),
   }
 
   record view {

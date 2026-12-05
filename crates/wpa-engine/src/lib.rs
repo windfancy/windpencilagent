@@ -28,6 +28,7 @@ pub mod core_services;
 pub mod domain;
 pub mod external_tool;
 pub mod hooks_bridge;
+pub mod host_call;
 pub mod llm;
 pub mod minimal;
 pub mod pages;
