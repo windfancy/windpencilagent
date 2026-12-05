@@ -8,21 +8,17 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 /// 清单所在的 custom section 名（SDK 构建时写入）。
-pub const MANIFEST_SECTION: &str = "wpa.manifest";
+pub const MANIFEST_SECTION: &str = "wt.manifest";
 
-/// 稳定层 ABI 前缀：只有 `wpa@1.x` 能被本宿主接受。
-pub const SUPPORTED_ABI_PREFIX: &str = "wpa@1.";
+/// 稳定层 ABI 前缀：只有 `wt@1.x` 能被本宿主接受。
+pub const SUPPORTED_ABI_PREFIX: &str = "wt@1.";
 
-/// 当前 ABI 版本。打包链路（`windpencilagent-tui pack`）与组件 `describe()` 都写这个值。
+/// 当前 ABI 版本。打包链路（`windpencilagent-tui pack`）写这个值。
 ///
-/// Why 1.3: `view` 在 1.3 增加了 `actions`（页级按钮）。这是**记录加字段**，
-/// 旧组件重新编译即可，但旧 `.wasm` 的 `view` 记录布局与新宿主不同，
-/// 实例化会在字段偏移上出错——所以按 minor 提前拦，错误信息才说得清原因。
-/// （1.2 是 `ui` 接口引入 `board` 与 `row.key`。）
-pub const ABI_VERSION: &str = "wpa@1.4.0";
-
-/// full world 要求的最小 ABI minor（1.1 起才有 `ui` 导出；1.4 起 `form` 带 `submit`）。
-const FULL_MIN_MINOR: u32 = 4;
+/// 与 `windtoolkit-wt` 的组件一致：`wt@1.0.0`。本仓给契约加的两个接口
+/// （`ui` 页面声明、`hooks` 事件钩子）是**增量**，既有接口一字未动，所以按
+/// wt@1.0.0 编译的第三方组件仍然原样可装。
+pub const ABI_VERSION: &str = "wt@1.0.0";
 
 /// 组件清单。字段逐项对齐 `wpa_api::GroupManifest`，少一个就会丢一类装配能力：
 /// `capabilities` 供能力解析、`depends_on` 供拓扑启停、`phases` 供阶段收敛、
@@ -56,19 +52,22 @@ pub struct PluginManifest {
 /// 组件所处的沙箱层。决定 import 面与默认权限集。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum World {
-    /// 零 import：纯计算 / 纯工具。
-    Base,
-    /// 可读写回合上下文、订阅事件。
-    Standard,
-    /// 额外可联网 / 读写文件 / 起进程 / 回调核心工具。
+    /// 纯计算：不 import host，拿不到网络/文件/进程。
+    Compute,
+    /// 网络类：声明了 http / tcp / udp / dns 等出站能力。
+    Network,
+    /// 有状态：会话、长连接、作业、字典句柄。
+    Stateful,
+    /// 全能力：上面都可能有，且导出页面 / 钩子。
     Full,
 }
 
 impl World {
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim() {
-            "base" => Some(Self::Base),
-            "standard" => Some(Self::Standard),
+            "compute" => Some(Self::Compute),
+            "network" => Some(Self::Network),
+            "stateful" => Some(Self::Stateful),
             "full" => Some(Self::Full),
             _ => None,
         }
@@ -76,15 +75,11 @@ impl World {
 
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Base => "base",
-            Self::Standard => "standard",
+            Self::Compute => "compute",
+            Self::Network => "network",
+            Self::Stateful => "stateful",
             Self::Full => "full",
         }
-    }
-
-    /// 降级：清单声明不可识别时按最严处理，绝不"猜一个宽松的"。
-    pub fn most_restrictive() -> Self {
-        Self::Base
     }
 }
 
@@ -220,23 +215,10 @@ pub fn validate(m: &PluginManifest) -> Result<World, ManifestError> {
     }
     let world = World::parse(&m.sandbox).ok_or_else(|| {
         ManifestError::Invalid(format!(
-            "world `{}` 不可识别（只能是 base / standard / full）",
+            "sandbox `{}` 不可识别（只能是 compute / network / stateful / full）",
             m.sandbox
         ))
     })?;
-    // full 组件从 1.1 起必须导出 `ui`。按 minor 提前拦，比让 wasmtime
-    // 在实例化时报 "missing export" 好定位——那时用户只看到一串指针地址。
-    if world == World::Full {
-        if let Some(minor) = abi_minor(&m.abi) {
-            if minor < FULL_MIN_MINOR {
-                return Err(ManifestError::Invalid(format!(
-                    "full 组件需要 abi >= {ABI_VERSION}（当前 `{}`）：1.1 起 full world 多了一个 `ui` 导出，\
-                     按旧 ABI 编出来的组件装不进来，请重新 `pack`",
-                    m.abi
-                )));
-            }
-        }
-    }
     if !(-1000..=1000).contains(&m.hook_priority) {
         return Err(ManifestError::Invalid(format!(
             "hook-priority {} 越界（-1000..=1000）",
@@ -339,8 +321,8 @@ mod tests {
 
     fn manifest_json(id: &str) -> Vec<u8> {
         format!(
-            r#"{{"id":"{id}","name":"演示","version":"0.1.0","abi":"wpa@1.0.0",
-               "sandbox":"standard","description":"测试","capabilities":["file_read"],
+            r#"{{"id":"{id}","name":"演示","version":"0.1.0","abi":"wt@1.0.0",
+               "sandbox":"compute","description":"测试","capabilities":["file_read"],
                "depends-on":[],"phases":[],"hook-priority":10}}"#
         )
         .into_bytes()
@@ -353,7 +335,7 @@ mod tests {
         assert_eq!(m.id, "file.path_info");
         assert_eq!(m.hook_priority, 10);
         assert_eq!(m.capabilities, vec!["file_read".to_string()]);
-        assert_eq!(validate(&m).unwrap(), World::Standard);
+        assert_eq!(validate(&m).unwrap(), World::Compute);
     }
 
     #[test]
@@ -378,7 +360,7 @@ mod tests {
         // 清单只存在于内嵌 core module 里；能读出来说明扫描下钻进到了 module 层。
         let m = read_manifest(&component).expect("清单应能从内嵌 module 里读出来");
         assert_eq!(m.id, "core.plan");
-        assert_eq!(validate(&m).unwrap(), World::Standard);
+        assert_eq!(validate(&m).unwrap(), World::Compute);
     }
 
     /// 把 core module 包成 component：`\0asm` + 版本 0x000d + 层 0x0001，
@@ -410,7 +392,7 @@ mod tests {
         let m = PluginManifest {
             id: "demo.skill".into(),
             version: "0.1.0".into(),
-            abi: "wpa@1.0.0".into(),
+            abi: "wt@1.0.0".into(),
             sandbox: "base".into(),
             ..Default::default()
         };
@@ -427,7 +409,7 @@ mod tests {
         let mut m = PluginManifest {
             id: "noslash".into(),
             version: "0.1.0".into(),
-            abi: "wpa@1.0.0".into(),
+            abi: "wt@1.0.0".into(),
             sandbox: "base".into(),
             ..Default::default()
         };
@@ -437,7 +419,7 @@ mod tests {
         m.abi = "wpa@2.0.0".into();
         assert!(validate(&m).is_err(), "abi 主版本不符必须拒绝");
 
-        m.abi = "wpa@1.0.0".into();
+        m.abi = "wt@1.0.0".into();
         m.sandbox = "god".into();
         assert!(validate(&m).is_err(), "未知 world 必须拒绝（不得猜测）");
     }
@@ -478,48 +460,5 @@ mod tests {
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
-    }
-}
-
-/// 从 `wpa@1.2.3` 里取 minor。格式不认识时返回 None（交由前缀校验兜底）。
-fn abi_minor(abi: &str) -> Option<u32> {
-    let rest = abi.trim().strip_prefix("wpa@")?;
-    let mut it = rest.split('.');
-    let _major = it.next()?;
-    it.next()?.parse::<u32>().ok()
-}
-
-#[cfg(test)]
-mod abi_tests {
-    use super::*;
-
-    #[test]
-    fn abi_minor_is_parsed() {
-        assert_eq!(abi_minor("wpa@1.1.0"), Some(1));
-        assert_eq!(abi_minor("wpa@1.0.0"), Some(0));
-        assert_eq!(abi_minor("2.0.0"), None);
-    }
-
-    #[test]
-    fn full_component_built_against_old_abi_is_rejected() {
-        // 这条闸的意义：旧 full 组件缺 `ui` 导出，让它在装载时报错
-        // 会是一句 "missing export" 指着一串内部偏移；在清单校验处拦下
-        // 才能直接告诉用户"重新 pack"。
-        let mut m: PluginManifest = serde_json::from_str(
-            r#"{"id":"x.y","name":"x","version":"0.1.0","abi":"wpa@1.0.0","sandbox":"full"}"#,
-        )
-        .unwrap();
-        let err = validate(&m).unwrap_err().to_string();
-        assert!(err.contains("1.1"), "实际：{err}");
-
-        // base/standard 不受这条约束：它们本来就没有 ui 出口。
-        m.sandbox = "base".into();
-        assert!(validate(&m).is_ok());
-        m.sandbox = "standard".into();
-        assert!(validate(&m).is_ok());
-
-        m.sandbox = "full".into();
-        m.abi = ABI_VERSION.into();
-        assert!(validate(&m).is_ok());
     }
 }

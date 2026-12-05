@@ -198,7 +198,7 @@ impl Components {
 /// 纯内置工具的产品形态完全合法。
 pub fn load_components(
     cfg: &AppConfig,
-    registry: Arc<ToolRegistry>,
+    _registry: Arc<ToolRegistry>,
     workspace_root: Option<&Path>,
     read_only: bool,
 ) -> Result<Option<Components>, String> {
@@ -287,85 +287,39 @@ pub fn load_components(
         warnings.push("组件出站主机白名单为空：http 能力对所有组件都是拒绝的".into());
     }
 
-    let mut exec = crate::wasm_services::ExecPolicy::default();
-    for p in &cfg.components.exec_programs {
-        if !p.trim().is_empty() {
-            exec = exec.allow_program(p.trim());
-        }
-    }
-    // cwd 只放在授权根内：否则组件能把工作目录设到任意路径，读到不该读的东西。
-    for r in &roots {
-        exec = exec.allow_cwd(r.clone());
-    }
-    if exec.programs.is_empty() {
-        warnings.push("组件可执行程序白名单为空：process 能力对所有组件都是拒绝的".into());
-    }
+    // 能力提供者：文件与出站都在这里落地（三层闸门的第一、二层）。
+    let fs = wasm_host::FsPolicy::rooted(roots, !read_only);
+    let audit: Arc<dyn wasm_host::AuditSink> = Arc::new(NullAudit);
+    let call = Arc::new(crate::host_call::HostCallImpl::new(
+        &cfg.data_root(),
+        fs,
+        http,
+        read_only,
+        audit.clone(),
+    ));
+    // 组件读不到 cwd / 环境变量，也不知道"今天"是几号——这三个键是稳定契约。
+    call.preset("app.root", app_root.display().to_string());
+    call.preset("app.data", cfg.data_root().display().to_string());
+    // 跨零点不刷新：一次会话不会跨天，跨了也就是当日日志写到昨天，
+    // 比"写进 unknown-date.md"好得多。
+    call.preset("app.today", today_ymd());
 
-    let host_cfg = HostConfig {
-        fs: wasm_host::FsPolicy::rooted(roots, !read_only),
-        kv_dir: Some(cfg.components_kv_dir()),
-        // 组件读不到 cwd / 环境变量，但要知道"自己装在哪"。两个键是稳定契约：
-        // `app.root` = exe 同级目录，`app.data` = 数据目录（默认 `<app.root>/data`）。
-        // 组件据此拼出自己的内容目录，不必猜、也不会因启动目录不同而读空。
-        presets: [
-            ("app.root".to_string(), app_root.display().to_string()),
-            (
-                "app.data".to_string(),
-                cfg.data_root().display().to_string(),
-            ),
-            // 组件读不到系统时间（`no_std` + 无 clock 能力），但"今天"是记忆类
-            // 组件的必需品。按装配时刻预置，跨零点不刷新——一次会话不会跨天，
-            // 跨了也就是当日日志写到昨天，比"写进 unknown-date.md"好得多。
-            ("app.today".to_string(), today_ymd()),
-        ]
-        .into_iter()
-        .collect(),
-        ..Default::default()
-    };
-
-    // 工具回流：允许清单为空 ⇒ 组件一个核心工具都调不动。
-    let invoke =
-        crate::core_services::InvokePolicy::new(cfg.components.invoke_allow.clone(), wpa_api::RiskTier::Low);
-    if cfg.components.invoke_allow.is_empty() {
-        warnings.push("组件可回调的核心工具清单为空：tools.invoke 对组件是拒绝的".into());
-    }
-    let services = crate::wasm_services::component_services(registry, invoke, http, exec)?;
-    let host = ComponentHost::with_services(host_cfg, Arc::new(NullAudit), services)
+    let host_cfg = HostConfig::default();
+    let host = ComponentHost::with_host_call(host_cfg, audit, call)
         .map_err(|e| format!("组件宿主启动失败：{e}"))?;
 
     let items = host
         .discover(&dir)
         .map_err(|e| format!("扫描组件目录失败 {}：{e}", dir.display()))?;
 
-    // 第一遍：只读清单，不装载。
-    //
-    // 必须先拿到**全部**清单才能算组启用状态：一个组的成员可能散落在多个文件里，
-    // 边扫边装会导致"先装到的成员装了、后装到的成员因为组被禁用而跳过"——
-    // 同一个组装了一半，这是最难查的一类不一致。
-    let mut scanned: Vec<(PathBuf, wasm_host::PluginManifest)> = Vec::new();
-    for item in items {
-        // 清单坏的组件不阻断整轮装载：一个坏文件不该让 Agent 起不来。
-        match item.outcome {
-            Ok(m) => match wasm_host::validate(&m) {
-                Ok(_) => scanned.push((item.path, m)),
-                Err(e) => warnings.push(format!(
-                    "跳过清单非法的组件 {}：{e}",
-                    item.path.display()
-                )),
-            },
-            Err(e) => warnings.push(format!("跳过无法解析的组件 {}：{e}", item.path.display())),
-        }
-    }
-
-    // 第二遍：装载。
-    //
-    // 没有"启用/停用组"这一层：一个 `.wasm` 就是一个组件，能扫到就装。
-    // 停用靠改名 `x.wasm.disabled`（与技能目录同一约定），扫描器自然看不见它——
-    // 不需要第二份状态表，也就不存在"表说关了、目录还在"的对账问题。
+    // 逐个装载：清单由组件 `describe()` 自己给（wt 契约的清单在组件里，
+    // 不再依赖打包时烧进 custom section）。装不上就跳过并记原因——一个坏文件
+    // 不该让整轮装配起不来。
     let mut loaded = Vec::new();
-    for (path, manifest) in scanned {
-        match host.load(&path) {
+    for item in items {
+        match host.load(&item.path) {
             Ok(id) => {
+                let m = host.manifest(&id).unwrap_or_default();
                 let tools = host
                     .tools(&id)
                     .map(|specs| specs.into_iter().map(|s| s.name).collect::<Vec<_>>())
@@ -374,17 +328,20 @@ pub fn load_components(
                         Vec::new()
                     });
                 loaded.push(LoadedComponent {
-                    name: if manifest.name.trim().is_empty() {
-                        manifest.id.clone()
+                    name: if m.name.trim().is_empty() {
+                        id.clone()
                     } else {
-                        manifest.name.clone()
+                        m.name.clone()
                     },
                     id,
-                    version: manifest.version.clone(),
+                    version: m.version.clone(),
                     tools,
                 });
             }
-            Err(e) => warnings.push(format!("组件 `{}` 装载失败（已跳过）：{e}", manifest.id)),
+            Err(e) => warnings.push(format!(
+                "跳过无法装载的组件 {}：{e}",
+                item.path.display()
+            )),
         }
     }
 

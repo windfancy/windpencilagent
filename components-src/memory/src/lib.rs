@@ -28,6 +28,7 @@
 extern crate alloc;
 
 mod guest_rt;
+mod hostapi;
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -35,17 +36,14 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 wit_bindgen::generate!({
-    path: "../../wit",
-    world: "full-plugin",
+    path: "../../crates/wasm-host/wit-wt",
+    world: "plugin-full",
 });
 
-use exports::windpencil::wpa::core::{
-    Guest, PluginManifest, PromptSection, SettingsSchema, ToolError, ToolReply, ToolRequest,
-    ToolSpec,
+use exports::windtoolkit::wt::core::{
+    Guest, PluginManifest, PromptSection, ToolError, ToolReply, ToolRequest, ToolSpec,
 };
-use windpencil::wpa::kv;
-use windpencil::wpa::types::{DetailBody, RiskTier};
-use windpencil::wpa::filesystem;
+use windtoolkit::wt::types::{DetailBody, RiskTier};
 
 const TOOL_ADD: &str = "memory.add";
 const TOOL_LIST: &str = "memory.list";
@@ -60,21 +58,20 @@ const MAX_INJECT_LINES: usize = 20;
 struct Memory;
 
 fn mem_dir() -> Result<String, ToolError> {
-    match kv::get("app.data") {
-        Ok(Some(d)) if !d.trim().is_empty() => Ok(format!(
+    match hostapi::kv_get("app.data") {
+        Some(d) if !d.trim().is_empty() => Ok(format!(
             "{}/memory",
             d.trim().trim_end_matches(['/', '\\'])
         )),
-        Ok(_) => Err(ToolError::Runtime(
+        _ => Err(ToolError::Runtime(
             "宿主未预置 app.data：无法定位记忆目录".to_string(),
         )),
-        Err(_) => Err(ToolError::Runtime("读取 app.data 失败".to_string())),
     }
 }
 
 fn today() -> String {
-    match kv::get("app.today") {
-        Ok(Some(d)) if !d.trim().is_empty() => d.trim().to_string(),
+    match hostapi::kv_get("app.today") {
+        Some(d) if !d.trim().is_empty() => d.trim().to_string(),
         _ => String::from("unknown-date"),
     }
 }
@@ -88,10 +85,7 @@ fn daily_path(date: &str) -> Result<String, ToolError> {
 }
 
 fn read_file(path: &str) -> String {
-    match filesystem::read(path) {
-        Ok(bytes) => String::from_utf8_lossy(&bytes).to_string(),
-        Err(_) => String::new(),
-    }
+    hostapi::fs_read(path).unwrap_or_default()
 }
 
 /// 追加一条。文件不存在时按空文件处理；父目录由宿主在写入时补齐
@@ -104,8 +98,8 @@ fn append(path: &str, line: &str) -> Result<(), ToolError> {
     }
     next.push_str(line);
     next.push('\n');
-    filesystem::write(path, next.as_bytes())
-        .map_err(|_| ToolError::Runtime(format!("写入失败：{path}")))
+    hostapi::fs_write(path, &next)
+        .map_err(|e| ToolError::Runtime(format!("写入失败：{path}（{e}）")))
 }
 
 fn add(args: &str) -> Result<ToolReply, ToolError> {
@@ -238,14 +232,11 @@ impl Guest for Memory {
             id: "core.memory".to_string(),
             name: "记忆".to_string(),
             version: "0.1.0".to_string(),
-            abi: "wpa@1.1.0".to_string(),
+            abi: "wt@1.0.0".to_string(),
             sandbox: "full".to_string(),
             description: "长期记忆与当日记录（<data>/memory/*.md），前若干条注入提示词".to_string(),
-            capabilities: vec!["memory".to_string()],
-            depends_on: vec![],
-            phases: vec![],
+            capabilities: vec!["kv".to_string(), "fs".to_string()],
             min_host_version: None,
-            hook_priority: 100,
         }
     }
 
@@ -289,8 +280,8 @@ kind=curated（默认，长期有效）/ daily（当天发生的事）。".to_st
         }]
     }
 
-    fn settings() -> SettingsSchema {
-        SettingsSchema { cards: vec![] }
+    fn settings() -> String {
+        "{}".to_string()
     }
 
     fn risk_for(_tool: String, _args: String) -> RiskTier {
@@ -308,11 +299,11 @@ kind=curated（默认，长期有效）/ daily（当天发生的事）。".to_st
     fn shutdown() {}
 }
 
-impl exports::windpencil::wpa::hooks::Guest for Memory {
+impl exports::windtoolkit::wt::hooks::Guest for Memory {
     fn on_event(
-        _ev: exports::windpencil::wpa::hooks::PluginEvent,
-    ) -> exports::windpencil::wpa::hooks::Verdict {
-        exports::windpencil::wpa::hooks::Verdict::Pass
+        _ev: exports::windtoolkit::wt::hooks::PluginEvent,
+    ) -> exports::windtoolkit::wt::hooks::Verdict {
+        exports::windtoolkit::wt::hooks::Verdict::Pass
     }
 }
 
@@ -324,10 +315,10 @@ impl exports::windpencil::wpa::hooks::Guest for Memory {
 ///
 /// 数据是本组件写在 `<data>/memory/*.md` 的文件，宿主读不到（也不该读）：
 /// 记忆的存储格式归组件所有，界面跟着格式走才能"改格式不改宿主"。
-impl exports::windpencil::wpa::ui::Guest for Memory {
-    fn views() -> Vec<exports::windpencil::wpa::ui::View> {
-        use exports::windpencil::wpa::ui::{Block, Form, Row, Stat, View};
-        use windpencil::wpa::types::{Field, FieldKind};
+impl exports::windtoolkit::wt::ui::Guest for Memory {
+    fn views() -> Vec<exports::windtoolkit::wt::ui::View> {
+        use exports::windtoolkit::wt::ui::{Block, Form, Row, Stat, View};
+        use exports::windtoolkit::wt::ui::{Field, FieldKind};
 
         let curated = curated_path().map(|p| read_file(&p)).unwrap_or_default();
         let daily = daily_path(&today()).map(|p| read_file(&p)).unwrap_or_default();

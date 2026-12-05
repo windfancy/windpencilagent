@@ -422,13 +422,3 @@ macro_rules! impl_wasi_hosts {
 
     };
 }
-
-impl WasiCtx for crate::host::ComponentState {
-    fn table(&mut self) -> &mut wasmtime::component::ResourceTable {
-        &mut self.table
-    }
-
-    fn monotonic_start(&self) -> std::time::Instant {
-        self.monotonic_start
-    }
-}

@@ -46,7 +46,7 @@
                    │                         │
         ┌──────────▼─────────┐   ┌───────────▼──────────────┐
         │ wpa-core（内核）    │   │ wasm-host（组件宿主）    │
-        │ 循环 + 内置 4+use   │   │ WIT 1.4.0 · 沙箱 · 钩子  │
+        │ 循环 + 内置 4+use   │   │ wt@1.0 · 沙箱 · 钩子      │
         │ 只认 Tool/Hooks/LLM │   │ 燃料 + epoch 超时 + 审计 │
         └──────────┬─────────┘   └───────────┬──────────────┘
                    │                         │
@@ -62,7 +62,7 @@
 | `wpa-core` | 内核：循环、检查点、内置工具（4 个 + 条件性 `use`） | 不许依赖 wasmtime、不许认识页面 |
 | `kern-core` | 底层原语：ScopeGuard 授权范围、通用 ID | 只定义契约，不依赖具体实现 |
 | `base-llm` | 三协议客户端 + 回退链 | 不许认识工具与领域 |
-| `wasm-host` | 组件宿主、清单校验、页面块转换 | 不许认识具体组件 |
+| `wasm-host` | 组件宿主（wt 契约）、清单校验、页面块转换 | 不许认识具体组件 |
 | `base-store` | sled 封装（kv / 会话 / 索引） | 不许有业务键名 |
 | `workspace-core` | 多空间与空间记忆 | 不进内核 |
 | `wpa-ui-model` | 页面声明的数据结构（叶子 crate） | 不许依赖 engine |
@@ -126,31 +126,58 @@
 **一个 `.wasm` = 一个组件**。存在即启用；停用就是改名成 `x.wasm.disabled`
 （不引入"组"这层中间概念）。
 
-### 清单
+### 契约：`wt@1.0.0`
 
-清单在**打包期**烧进 wasm 的 `wpa.manifest` custom section，不是运行期自报——
-发现阶段不实例化任何第三方代码，"装了什么"因此可以不执行就问出来。
+组件契约就是 [`windtoolkit-wt`](https://github.com/windfancy/windtoolkit-wit) 的
+`wt@1.0.0`——**不是本仓另造的一套**。这样 windtoolkit 的 14 个组件（73 个工具）
+按原样编译出来就能装进来，不需要重编、不需要适配层。
 
-```toml
-id = "core.todo"        # 必须带命名空间；页面 id 必须以它开头
-world = "full"          # base / standard / full
-version = "0.1.0"
-abi = "wpa@1.4.0"
+```
+wit-wt/
+  types.wit   工具/结果/错误/清单/风险档
+  core.wit    每个组件都要实现的 7 个函数
+  host.wit    宿主能力：log + call(method, payload)
+  ui.wit      ★ 本仓增量：页面声明（可选导出）
+  hooks.wit   ★ 本仓增量：事件钩子（可选导出）
+  worlds.wit  compute-plugin / plugin / plugin-ui / plugin-full
 ```
 
-### 三个世界
+★ 两个接口是**纯增量**：既有 `core` / `host` / `types` 一字未动，包版本仍是
+`wt@1.0.0`。所以"带页面的组件"和"第三方纯工具组件"能同时存在：
 
-权限面由 world **静态**决定。宿主 linker 只注册该 world 声明过的 import，
-组件想用没声明的能力，实例化阶段就失败——fail-closed，不是运行时查表。
-
-| world | 能给什么 | 典型用途 |
+| world | 导出 | 谁能用 |
 |---|---|---|
-| `base` | 纯逻辑 + kv | 纯计算、文本处理 |
-| `standard` | + 会话上下文、hooks | 事件拦截、流程改道 |
-| `full` | + http / 进程 / 工具回调 / **页面声明** | 有界面的能力组件 |
+| `compute-plugin` | `core` | 纯计算（不 import host） |
+| `plugin` | `core` + import `host` | 第三方工具组件（windtoolkit 的 14 个） |
+| `plugin-full` | `core` + `ui` + `hooks` | 有页面、要介入流程的组件 |
 
-`full` 组件必须导出 `ui`；清单声明 `full` 但二进制没有 `ui` 导出会被当场拒绝
-（清单与二进制不符，或按旧 ABI 编的）。
+装载时**先试 `plugin-full` 再退 `plugin`**：导出多的必须先试，否则带页面的组件
+会被当成纯工具装载，页面永远拿不到。
+
+### 清单来自组件自己
+
+`describe()` 返回清单（`id` / `name` / `version` / `abi` / `sandbox` /
+`capabilities`）。`sandbox` 四档：`compute` / `network` / `stateful` / `full`。
+
+`pack` 子命令仍可把清单烧进 `wt.manifest` custom section，用途只有一个：
+**发现阶段不实例化**也能在组件页里显示停用/损坏组件的名字。没烧也能装——
+宿主会退回去问 `describe()`。
+
+### 能力面 = 一张方法表
+
+组件触达外部世界只有 `host.call(method, payload)`，没有第二道门：
+
+| 方法 | 能力 | 说明 |
+|---|---|---|
+| `kv_get` / `kv_put` / `kv_list` / `kv_delete` | `kv` | 按组件 id 隔离，落 `<data>/components/<id>/kv.json` |
+| `fs_read` / `fs_write` / `fs_list` | `fs` | 授权根 + 规范化 + 前缀校验；只读会话拒写 |
+| `http` | `http` | 主机/方法白名单、超时与体积上限、不跟重定向 |
+| `audit` / `sysinfo` | `audit` / `sysinfo` | 审计落行；sysinfo 不含用户名与环境变量 |
+
+完整方法表（含 P1 网络 / P2 有状态）见 [`docs/wt-host-call.md`](docs/wt-host-call.md)。
+
+**三层闸门**：清单声明的能力 ∩ 用户配置（`[components].grants`）→ 策略
+（`FsPolicy` / `HttpPolicy`）→ 审计（事件总线 + 每组件 `audit.jsonl`）。
 
 ### 沙箱与出站
 
@@ -162,12 +189,13 @@ enabled = true
 fs_roots = ["data/knowledge", "data/skills"]  # 组件可读写的文件根
 http_hosts = []        # 出站主机；空 = 全拒
 http_methods = ["GET", "HEAD"]
-exec_programs = []     # 可执行程序绝对路径；空 = 不能起进程
-invoke_allow = []      # 组件可回调的核心工具；空 = 全拒
 ```
 
-另加燃料上限、epoch 超时（默认 3s）、每组件断路器。组件出错不拖垮基座：
-装载失败只进 `warnings`，坏组件被跳过并在 `components` 自检里点名。
+另加燃料上限（默认 1e9）与内存上限（128MiB）、每组件断路器。组件出错不拖垮基座：
+装载失败只进 `warnings`，坏组件被跳过并在「组件与能力」页点名。
+
+**没有 `process` 能力**：组件不能起进程。要跑外部程序，走领域登记的
+`[[external]]` + 内核的 `use` 工具（独立 argv、不经 shell、审批看得到目标）。
 
 ### 内建组件
 
@@ -412,10 +440,15 @@ windpencilagent-tui.exe components
 `src/lib.rs` 的骨架：
 
 ```rust
-wit_bindgen::generate!({ path: "../../wit", world: "full-plugin" });
+wit_bindgen::generate!({
+    path: "../../crates/wasm-host/wit-wt",   // 契约就在仓里，不必另装 SDK
+    world: "plugin-full",                    // 只要工具就写 plugin
+});
 
-// 能力：实现 core::Guest（describe / tools / prompt）
+// 能力：实现 core::Guest（describe / tools / risk-for / call / prompt-sections / settings）
 // 界面：再实现 ui::Guest（views → 若干页 + 数据块）
+// 流程：需要时再实现 hooks::Guest（on-event → 七种裁决）
+// 外部世界：一律 host::call(method, payload)，没有第二道门
 ```
 
 三条约定：
@@ -424,8 +457,9 @@ wit_bindgen::generate!({ path: "../../wit", world: "full-plugin" });
 - **工具名全局唯一**，冲突的后来者被跳过并在自检里点名；
 - **只声明数据**，不猜主题、不写颜色、不假设控件。
 
-WIT 契约在 [`wit/`](wit) 目录：`worlds.wit` 定权限分层，`ui.wit` 定页面协议，
-`core.wit` 定工具与提示词注入。
+WIT 契约在 [`crates/wasm-host/wit-wt/`](crates/wasm-host/wit-wt)：`worlds.wit`
+定三种导出面，`ui.wit` 定页面协议，`core.wit` 定工具与提示词注入，
+`host.wit` 定唯一的能力出口。
 
 完整的开发者指南见 [`docs/plugin-dev.md`](docs/plugin-dev.md)：三类插件如何选型、
 工具型组件的完整骨架、页面与钩子、`domain.toml` 外部工具、打包验收，以及故障对照表。
@@ -434,7 +468,25 @@ WIT 契约在 [`wit/`](wit) 目录：`worlds.wit` 定权限分层，`ui.wit` 定
 
 ## 变更记录
 
-### 未发布（界面全量接线）
+### 0.2.0（破坏性：契约切到 wt，旧组件需重编）
+
+**契约统一到 `wt@1.0.0`**（参考 `windtoolkit-wt` / `wind-pi` 的实现）：
+
+- `wit/`（`wpa@1.4` 六个具名能力接口 + 三套 world）整体删除，改为
+  `crates/wasm-host/wit-wt/`：`core` / `host` / `types` 原样 vendor，
+  增量补 `ui`（页面声明）与 `hooks`（事件钩子）两个可选导出。
+- 能力面从"六个接口"收敛成一张 `host.call(method, payload)` 方法表：
+  kv / 文件 / http / 审计 / sysinfo（P0 已实现，P1 网络与 P2 有状态见
+  [`docs/wt-host-call.md`](docs/wt-host-call.md)）。
+- 自带最小 WASI 子集（clocks / poll / random 真实现，cli 与 streams 是桩），
+  **不链 `wasi:filesystem` / `wasi:sockets`**——组件要文件与网络只能走 `host.call`。
+- 4 个内置组件按新契约重写：能力调用改走 `host.call`，页面与钩子导出不变。
+- 装配层：`ComponentHost::with_host_call` + `wpa-engine::host_call`（三层闸门：
+  声明 → 策略 → 审计）；`ComponentServices` / `ExecPolicy` / `tools.invoke` 一并退场。
+- 附带收益：windtoolkit 的 14 个组件（73 个工具）按 wt@1.0.0 编译出来即可装载，
+  由 `crates/wasm-host/tests/wt_compute.rs` 用真实组件验证。
+
+**界面全量接线**（同版本内）：
 
 - **动作语义下沉**：`wpa-engine::actions` 成为 58 个界面动作的唯一实现，桌面端与终端端
   共用；终端端动作覆盖从 5 个涨到 58 个（无对话框的动作全部可用）。

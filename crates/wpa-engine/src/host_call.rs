@@ -71,6 +71,12 @@ pub struct HostCallImpl {
     read_only: bool,
     audit: Arc<dyn AuditSink>,
     granted: Mutex<Granted>,
+    /// 预置键值（`app.data` / `app.root` / `app.today`）。
+    ///
+    /// 组件读不到进程 cwd、读不到环境变量、也读不到系统时间，但"我在哪""今天
+    /// 几号"是记忆/技能类组件的必需品。预置值优先于落盘值：应用整体搬家后，
+    /// 组件不会继续用旧路径。
+    presets: Mutex<BTreeMap<String, String>>,
 }
 
 impl HostCallImpl {
@@ -88,11 +94,23 @@ impl HostCallImpl {
             read_only,
             audit,
             granted: Mutex::new(Granted::default()),
+            presets: Mutex::new(BTreeMap::new()),
         }
     }
 
+    /// 预置一个 kv 键（覆盖同名落盘值）。
+    pub fn preset(&self, key: impl Into<String>, value: impl Into<String>) {
+        if let Ok(mut p) = self.presets.lock() {
+            p.insert(key.into(), value.into());
+        }
+    }
+
+    fn preset_of(&self, key: &str) -> Option<String> {
+        self.presets.lock().ok().and_then(|p| p.get(key).cloned())
+    }
+
     /// 装载组件时登记它声明的能力。没登记的组件调用任何方法都会被拒。
-    pub fn grant(&self, component: &str, caps: &[String]) {
+    fn grant(&self, component: &str, caps: &[String]) {
         if let Ok(mut g) = self.granted.lock() {
             g.caps.insert(component.to_string(), caps.to_vec());
         }
@@ -193,6 +211,10 @@ fn req_str(v: &serde_json::Value, key: &str) -> Result<String, String> {
 }
 
 impl HostCall for HostCallImpl {
+    fn grant(&self, component: &str, caps: &[String]) {
+        HostCallImpl::grant(self, component, caps);
+    }
+
     fn call(&self, component: &str, method: &str, payload: &str) -> Result<String, String> {
         let out = self.dispatch(component, method, payload);
         match &out {
@@ -211,11 +233,11 @@ impl HostCallImpl {
                 let v = parse(payload)?;
                 let key = req_str(&v, "key")?;
                 let kv = self.load_kv(component);
-                let value = match kv.get(&key) {
+                let value = match self.preset_of(&key).or_else(|| kv.get(&key).cloned()) {
                     // 值可能是 JSON（对象/数组）也可能是纯文本：能解析就原样嵌回，
                     // 解析不了就当一个字符串——组件写进来的东西组件自己认得。
-                    Some(raw) => serde_json::from_str(raw)
-                        .unwrap_or_else(|_| serde_json::Value::String(raw.clone())),
+                    Some(raw) => serde_json::from_str(&raw)
+                        .unwrap_or(serde_json::Value::String(raw)),
                     None => serde_json::Value::Null,
                 };
                 Ok(serde_json::json!({ "value": value }).to_string())
@@ -231,7 +253,14 @@ impl HostCallImpl {
             }
             "kv_list" => {
                 let kv = self.load_kv(component);
-                let keys: Vec<&String> = kv.keys().collect();
+                let mut keys: Vec<String> = kv.keys().cloned().collect();
+                if let Ok(p) = self.presets.lock() {
+                    for k in p.keys() {
+                        if !keys.contains(k) {
+                            keys.push(k.clone());
+                        }
+                    }
+                }
                 Ok(serde_json::json!({ "keys": keys }).to_string())
             }
             "kv_delete" => {
@@ -419,6 +448,14 @@ fn walk(dir: &Path, recursive: bool, exts: &[String], limit: usize, out: &mut Ve
         }
         let p = e.path();
         if p.is_dir() {
+            // 目录也进结果：知识库/技能都是"一个子目录一个库"，
+            // 只列文件的话组件永远看不到它们（这是踩过的坑）。
+            out.push(serde_json::json!({
+                "path": p.display().to_string(),
+                "bytes": 0,
+                "mtime_ms": 0,
+                "dir": true,
+            }));
             if recursive {
                 walk(&p, recursive, exts, limit, out);
             }

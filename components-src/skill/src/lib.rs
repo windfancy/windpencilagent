@@ -36,6 +36,7 @@
 extern crate alloc;
 
 mod guest_rt;
+mod hostapi;
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -43,17 +44,14 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 wit_bindgen::generate!({
-    path: "../../wit",
-    world: "full-plugin",
+    path: "../../crates/wasm-host/wit-wt",
+    world: "plugin-full",
 });
 
-use exports::windpencil::wpa::core::{
-    Guest, PluginManifest, PromptSection, SettingsSchema, ToolError, ToolReply, ToolRequest,
-    ToolSpec,
+use exports::windtoolkit::wt::core::{
+    Guest, PluginManifest, PromptSection, ToolError, ToolReply, ToolRequest, ToolSpec,
 };
-use windpencil::wpa::filesystem;
-use windpencil::wpa::kv;
-use windpencil::wpa::types::{DetailBody, RiskTier};
+use windtoolkit::wt::types::{DetailBody, RiskTier};
 
 const TOOL_LIST: &str = "skill.list";
 const TOOL_LOAD: &str = "skill.load";
@@ -74,32 +72,27 @@ struct SkillEntry {
 }
 
 fn skills_root() -> Result<String, ToolError> {
-    match kv::get("app.data") {
-        Ok(Some(d)) if !d.trim().is_empty() => Ok(format!("{}/skills", d.trim_end_matches('/'))),
-        Ok(_) => Err(ToolError::Runtime(
+    match hostapi::kv_get("app.data") {
+        Some(d) if !d.trim().is_empty() => Ok(format!("{}/skills", d.trim_end_matches('/'))),
+        _ => Err(ToolError::Runtime(
             "宿主未预置 app.data：无法定位技能目录".into(),
         )),
-        Err(e) => Err(ToolError::Runtime(format!("读取 app.data 失败：{e:?}"))),
     }
 }
 
 fn read_text(path: &str) -> Option<String> {
-    let bytes = filesystem::read(path).ok()?;
-    Some(String::from_utf8_lossy(&bytes).to_string())
+    hostapi::fs_read(path)
 }
 
 fn is_dir(path: &str) -> bool {
-    filesystem::list_dir(path).is_ok()
+    !hostapi::fs_list(path).is_empty()
 }
 
 /// 加载全部技能。读不出来的单个技能跳过，不影响其它技能。
 fn load_skills() -> Result<Vec<SkillEntry>, ToolError> {
     let root = skills_root()?;
-    let names = filesystem::list_dir(&root).map_err(|e| {
-        ToolError::Runtime(format!(
-            "列出技能目录失败（{root}）：{e:?}。检查 [components].fs_roots 是否包含数据目录"
-        ))
-    })?;
+    // 列不出目录 = 空列表（宿主会在越权/不存在时返回错误，这里按"没有技能"处理）。
+    let names: Vec<String> = hostapi::fs_list(&root);
 
     let mut out: Vec<SkillEntry> = Vec::new();
     for name in names {
@@ -309,14 +302,11 @@ impl Guest for Skill {
             id: "core.skill".to_string(),
             name: "技能库".to_string(),
             version: "0.1.0".to_string(),
-            abi: "wpa@1.1.0".to_string(),
+            abi: "wt@1.0.0".to_string(),
             sandbox: "full".to_string(),
             description: "技能目录注入与按需加载（<data>/skills/*/SKILL.md）".to_string(),
-            capabilities: vec!["skill".to_string()],
-            depends_on: vec![],
-            phases: vec![],
+            capabilities: vec!["kv".to_string(), "fs".to_string()],
             min_host_version: None,
-            hook_priority: 100,
         }
     }
 
@@ -390,19 +380,19 @@ impl Guest for Skill {
         }]
     }
 
-    fn settings() -> SettingsSchema {
-        SettingsSchema { cards: vec![] }
+    fn settings() -> String {
+        "{}".to_string()
     }
 
     fn shutdown() {}
 }
 
 /// full world 的 `hooks` 出口：本组件不改流程，一律放行。
-impl exports::windpencil::wpa::hooks::Guest for Skill {
+impl exports::windtoolkit::wt::hooks::Guest for Skill {
     fn on_event(
-        _ev: exports::windpencil::wpa::hooks::PluginEvent,
-    ) -> exports::windpencil::wpa::hooks::Verdict {
-        exports::windpencil::wpa::hooks::Verdict::Pass
+        _ev: exports::windtoolkit::wt::hooks::PluginEvent,
+    ) -> exports::windtoolkit::wt::hooks::Verdict {
+        exports::windtoolkit::wt::hooks::Verdict::Pass
     }
 }
 
@@ -465,9 +455,9 @@ fn escape(s: &str) -> String {
 ///
 /// 与 `skill.list` 工具的区别：工具返回给**模型**（要精简、要能直接塞进上下文），
 /// 这里返回给**人**（要能一眼看出"哪个技能被触发了、正文多长"）。
-impl exports::windpencil::wpa::ui::Guest for Skill {
-    fn views() -> Vec<exports::windpencil::wpa::ui::View> {
-        use exports::windpencil::wpa::ui::{Block, Column, Row, Stat, View};
+impl exports::windtoolkit::wt::ui::Guest for Skill {
+    fn views() -> Vec<exports::windtoolkit::wt::ui::View> {
+        use exports::windtoolkit::wt::ui::{Block, Column, Row, Stat, View};
 
         let entries = load_skills().unwrap_or_default();
         let rows: Vec<Row> = entries

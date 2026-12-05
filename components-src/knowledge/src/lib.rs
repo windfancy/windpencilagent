@@ -27,6 +27,7 @@
 extern crate alloc;
 
 mod guest_rt;
+mod hostapi;
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -34,17 +35,14 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 wit_bindgen::generate!({
-    path: "../../wit",
-    world: "full-plugin",
+    path: "../../crates/wasm-host/wit-wt",
+    world: "plugin-full",
 });
 
-use exports::windpencil::wpa::core::{
-    Guest, PluginManifest, PromptSection, SettingsSchema, ToolError, ToolReply, ToolRequest,
-    ToolSpec,
+use exports::windtoolkit::wt::core::{
+    Guest, PluginManifest, PromptSection, ToolError, ToolReply, ToolRequest, ToolSpec,
 };
-use windpencil::wpa::filesystem;
-use windpencil::wpa::kv;
-use windpencil::wpa::types::{DetailBody, RiskTier};
+use windtoolkit::wt::types::{DetailBody, RiskTier};
 
 const TOOL_SEARCH: &str = "kb.search";
 const TOOL_LIST: &str = "kb.list";
@@ -88,33 +86,28 @@ struct Kb {
 /// 不猜 `./data`：从别的目录启动时那会静默读到空库。宿主没给就直接报错
 /// ——"没有知识库"和"路径猜错了"必须能区分开。
 fn kb_root() -> Result<String, ToolError> {
-    match kv::get("app.data") {
-        Ok(Some(d)) if !d.trim().is_empty() => Ok(format!("{}/knowledge", d.trim_end_matches('/'))),
-        Ok(_) => Err(ToolError::Runtime(
+    match hostapi::kv_get("app.data") {
+        Some(d) if !d.trim().is_empty() => Ok(format!("{}/knowledge", d.trim_end_matches('/'))),
+        _ => Err(ToolError::Runtime(
             "宿主未预置 app.data：无法定位知识库目录".into(),
         )),
-        Err(e) => Err(ToolError::Runtime(format!("读取 app.data 失败：{e:?}"))),
     }
 }
 
 fn read_text(path: &str) -> Option<String> {
-    let bytes = filesystem::read(path).ok()?;
-    Some(String::from_utf8_lossy(&bytes).to_string())
+    hostapi::fs_read(path)
 }
 
 fn is_dir(path: &str) -> bool {
-    filesystem::list_dir(path).is_ok()
+    !hostapi::fs_list(path).is_empty()
 }
 
 /// 加载全部知识库（可按名字过滤）。读不出来的库直接跳过：一个库的格式坏了
 /// 不该让其余库也检索不了。
 fn load_kbs(only: Option<&str>) -> Result<Vec<Kb>, ToolError> {
     let root = kb_root()?;
-    let names = filesystem::list_dir(&root).map_err(|e| {
-        ToolError::Runtime(format!(
-            "列出知识库目录失败（{root}）：{e:?}。检查 [components].fs_roots 是否包含数据目录"
-        ))
-    })?;
+    // 列不出目录 = 空列表（越权/不存在由宿主返回错误，这里按"没有知识库"处理）。
+    let names: Vec<String> = hostapi::fs_list(&root);
 
     let mut out: Vec<Kb> = Vec::new();
     for name in names {
@@ -398,14 +391,11 @@ impl Guest for Knowledge {
             id: "core.knowledge".to_string(),
             name: "知识库检索".to_string(),
             version: "0.1.0".to_string(),
-            abi: "wpa@1.1.0".to_string(),
+            abi: "wt@1.0.0".to_string(),
             sandbox: "full".to_string(),
             description: "文件式知识库的分级检索（knowledge.md + learn.jsonl）".to_string(),
-            capabilities: vec!["knowledge".to_string(), "retrieval".to_string()],
-            depends_on: vec![],
-            phases: vec![],
+            capabilities: vec!["kv".to_string(), "fs".to_string()],
             min_host_version: None,
-            hook_priority: 100,
         }
     }
 
@@ -490,8 +480,8 @@ impl Guest for Knowledge {
         }]
     }
 
-    fn settings() -> SettingsSchema {
-        SettingsSchema { cards: vec![] }
+    fn settings() -> String {
+        "{}".to_string()
     }
 
     fn shutdown() {}
@@ -501,9 +491,9 @@ impl Guest for Knowledge {
 ///
 /// 本组件不介入流程：一律 `pass`。押上"我什么都不改"比押上"我在什么时机
 /// 应该拦一下"更安全——后者出错就是拦掉用户的操作。
-impl exports::windpencil::wpa::hooks::Guest for Knowledge {
-    fn on_event(_ev: exports::windpencil::wpa::hooks::PluginEvent) -> exports::windpencil::wpa::hooks::Verdict {
-        exports::windpencil::wpa::hooks::Verdict::Pass
+impl exports::windtoolkit::wt::hooks::Guest for Knowledge {
+    fn on_event(_ev: exports::windtoolkit::wt::hooks::PluginEvent) -> exports::windtoolkit::wt::hooks::Verdict {
+        exports::windtoolkit::wt::hooks::Verdict::Pass
     }
 }
 
@@ -598,8 +588,8 @@ fn escape(s: &str) -> String {
 ///
 /// 之所以仍然实现这个出口：`full-plugin` world 声明了 `export ui`，
 /// 不实现就装不进去。返回空表是合法答案——宿主会跳过，不会多出一个空页。
-impl exports::windpencil::wpa::ui::Guest for Knowledge {
-    fn views() -> Vec<exports::windpencil::wpa::ui::View> {
+impl exports::windtoolkit::wt::ui::Guest for Knowledge {
+    fn views() -> Vec<exports::windtoolkit::wt::ui::View> {
         Vec::new()
     }
 }

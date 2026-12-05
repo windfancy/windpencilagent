@@ -29,6 +29,7 @@
 extern crate alloc;
 
 mod guest_rt;
+mod hostapi;
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -36,16 +37,14 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 wit_bindgen::generate!({
-    path: "../../wit",
-    world: "full-plugin",
+    path: "../../crates/wasm-host/wit-wt",
+    world: "plugin-full",
 });
 
-use exports::windpencil::wpa::core::{
-    Guest, PluginManifest, PromptSection, SettingsSchema, ToolError, ToolReply, ToolRequest,
-    ToolSpec,
+use exports::windtoolkit::wt::core::{
+    Guest, PluginManifest, PromptSection, ToolError, ToolReply, ToolRequest, ToolSpec,
 };
-use windpencil::wpa::kv;
-use windpencil::wpa::types::{DetailBody, RiskTier};
+use windtoolkit::wt::types::{DetailBody, RiskTier};
 
 const KEY: &str = "todos";
 const TOOL_WRITE: &str = "todo.write";
@@ -68,9 +67,9 @@ struct Item {
 }
 
 fn load() -> Vec<Item> {
-    let raw = match kv::get(KEY) {
-        Ok(Some(s)) => s,
-        _ => return Vec::new(),
+    let raw = match hostapi::kv_get(KEY) {
+        Some(s) => s,
+        None => return Vec::new(),
     };
     let mut out = Vec::new();
     for line in raw.lines() {
@@ -100,7 +99,7 @@ fn save(items: &[Item]) -> Result<(), ToolError> {
         raw.push_str(if it.done { "1|" } else { "0|" });
         raw.push_str(&format!("{}|{}\n", it.id, one_line(&it.text)));
     }
-    kv::set(KEY, &raw).map_err(|_| ToolError::Runtime("写入任务清单失败".to_string()))
+    hostapi::kv_set(KEY, &raw).map_err(|e| ToolError::Runtime(format!("写入任务清单失败：{e}")))
 }
 
 /// 压成单行：行式格式的字段里不能出现换行。
@@ -301,14 +300,11 @@ impl Guest for Todo {
             id: "core.todo".to_string(),
             name: "任务板".to_string(),
             version: "0.1.0".to_string(),
-            abi: "wpa@1.1.0".to_string(),
+            abi: "wt@1.0.0".to_string(),
             sandbox: "full".to_string(),
             description: "任务清单：模型自维护 + kv 落盘，桌面任务板直接读 kv".to_string(),
-            capabilities: vec!["todo".to_string()],
-            depends_on: vec![],
-            phases: vec![],
+            capabilities: vec!["kv".to_string()],
             min_host_version: None,
-            hook_priority: 100,
         }
     }
 
@@ -362,8 +358,9 @@ action：add（需 text）/ done（需 id）/ undone（需 id）/ toggle（需 i
         }]
     }
 
-    fn settings() -> SettingsSchema {
-        SettingsSchema { cards: vec![] }
+    fn settings() -> String {
+        // 本组件没有配置项：返回空对象比返回一段假卡片诚实。
+        "{}".to_string()
     }
 
     fn risk_for(_tool: String, _args: String) -> RiskTier {
@@ -382,11 +379,11 @@ action：add（需 text）/ done（需 id）/ undone（需 id）/ toggle（需 i
 }
 
 /// full world 的 `hooks` 出口：本组件不改流程，一律放行。
-impl exports::windpencil::wpa::hooks::Guest for Todo {
+impl exports::windtoolkit::wt::hooks::Guest for Todo {
     fn on_event(
-        _ev: exports::windpencil::wpa::hooks::PluginEvent,
-    ) -> exports::windpencil::wpa::hooks::Verdict {
-        exports::windpencil::wpa::hooks::Verdict::Pass
+        _ev: exports::windtoolkit::wt::hooks::PluginEvent,
+    ) -> exports::windtoolkit::wt::hooks::Verdict {
+        exports::windtoolkit::wt::hooks::Verdict::Pass
     }
 }
 
@@ -401,10 +398,10 @@ impl exports::windpencil::wpa::hooks::Guest for Todo {
 /// 一改（比如加一列"优先级"），宿主界面就静默落后一版。
 ///
 /// 反过来，组件声明页也只是"读自己的 kv"，申请不到任何新权限。
-impl exports::windpencil::wpa::ui::Guest for Todo {
-    fn views() -> Vec<exports::windpencil::wpa::ui::View> {
-        use exports::windpencil::wpa::ui::{Block, Form, Lane, Row, Stat, View};
-        use windpencil::wpa::types::{Field, FieldKind};
+impl exports::windtoolkit::wt::ui::Guest for Todo {
+    fn views() -> Vec<exports::windtoolkit::wt::ui::View> {
+        use exports::windtoolkit::wt::ui::{Block, Form, Lane, Row, Stat, View};
+        use exports::windtoolkit::wt::ui::{Field, FieldKind};
 
         let items = load();
         let done = items.iter().filter(|i| i.done).count();

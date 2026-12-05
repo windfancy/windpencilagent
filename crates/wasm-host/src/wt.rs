@@ -39,6 +39,12 @@ pub trait HostCall: Send + Sync {
     /// `method` 见 `docs/wt-host-call.md`；`payload` 是 JSON 对象字符串。
     /// 成功返回 JSON 字符串，失败返回人话（越权 / 参数错 / 外部世界失败）。
     fn call(&self, component: &str, method: &str, payload: &str) -> Result<String, String>;
+
+    /// 装载时登记组件声明的能力。
+    ///
+    /// 由宿主在 `load()` 里调（能力已按用户配置裁剪过），默认空实现：
+    /// 只做纯计算、不碰 `host.call` 的提供者不需要关心这件事。
+    fn grant(&self, _component: &str, _caps: &[String]) {}
 }
 
 /// 没注入提供者时的默认实现：**一律拒绝**（fail-closed）。
@@ -312,6 +318,76 @@ impl WtComponent {
         }
     }
 
+    /// 取组件声明的页面（`ui` 导出）。非 full 组件没有页面。
+    pub fn views(&self) -> Vec<crate::host::ComponentView> {
+        if !self.full {
+            return Vec::new();
+        }
+        let Ok(linker) = Self::linker(&self.engine, true) else {
+            return Vec::new();
+        };
+        let mut store =
+            Self::new_store(&self.engine, self.host_call.clone(), &self.manifest.id, self.limits);
+        let Ok(inst) = wt_full::PluginFull::instantiate(&mut store, &self.component, &linker) else {
+            return Vec::new();
+        };
+        match inst.windtoolkit_wt_ui().call_views(&mut store) {
+            Ok(v) => v.into_iter().map(convert_view).collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// 取组件注入的提示词分段。
+    pub fn prompt_sections(&self) -> Vec<crate::host::ComponentPromptSection> {
+        let Ok(linker) = Self::linker(&self.engine, self.full) else {
+            return Vec::new();
+        };
+        let mut store =
+            Self::new_store(&self.engine, self.host_call.clone(), &self.manifest.id, self.limits);
+        if self.full {
+            let Ok(inst) = wt_full::PluginFull::instantiate(&mut store, &self.component, &linker)
+            else {
+                return Vec::new();
+            };
+            match inst.windtoolkit_wt_core().call_prompt_sections(&mut store) {
+                Ok(v) => v.into_iter().map(convert_prompt_full).collect(),
+                Err(_) => Vec::new(),
+            }
+        } else {
+            let Ok(inst) = wt::Plugin::instantiate(&mut store, &self.component, &linker) else {
+                return Vec::new();
+            };
+            match inst.windtoolkit_wt_core().call_prompt_sections(&mut store) {
+                Ok(v) => v.into_iter().map(convert_prompt_base).collect(),
+                Err(_) => Vec::new(),
+            }
+        }
+    }
+
+    /// 投递一个事件给 `hooks` 导出。没有该导出（非 full）返回 `Pass`。
+    pub fn on_event(&self, ev: &crate::hook::PluginEvent) -> Result<crate::hook::Verdict, String> {
+        if !self.full {
+            return Ok(crate::hook::Verdict::Pass);
+        }
+        let linker = Self::linker(&self.engine, true)?;
+        let mut store =
+            Self::new_store(&self.engine, self.host_call.clone(), &self.manifest.id, self.limits);
+        let inst = wt_full::PluginFull::instantiate(&mut store, &self.component, &linker)
+            .map_err(|e| format!("实例化失败：{e}"))?;
+        let wit_ev = wt_full::exports::windtoolkit::wt::hooks::PluginEvent {
+            kind: to_wit_kind(ev.kind),
+            turn: ev.turn,
+            tool: ev.tool.clone(),
+            risk: ev.risk.as_deref().map(to_wit_risk),
+            payload: ev.payload.clone(),
+        };
+        let v = inst
+            .windtoolkit_wt_hooks()
+            .call_on_event(&mut store, &wit_ev)
+            .map_err(|e| format!("钩子执行失败：{e}"))?;
+        Ok(from_wit_verdict(v))
+    }
+
     /// 调一次工具。每次调用用新 Store（实例不跨调用复用），
     /// 组件状态一律落 kv/文件——这是"组件近乎无状态"的前提。
     pub fn call(&self, tool: &str, args: &str) -> Result<ComponentReply, String> {
@@ -501,5 +577,172 @@ fn convert_error_full(e: wt_full::windtoolkit::wt::types::ToolError) -> String {
         E::PermissionDenied(m) => format!("越权：{m}"),
         E::Timeout => "组件超时".into(),
         E::Runtime(m) => format!("组件内部错误：{m}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 页面 / 提示词 / 钩子
+// ---------------------------------------------------------------------------
+
+fn convert_field(f: wt_full::exports::windtoolkit::wt::ui::Field) -> crate::host::ViewField {
+    crate::host::ViewField {
+        key: f.key,
+        label: f.label,
+        help: f.help,
+        kind: field_kind_name(&f.kind),
+        options: match f.kind {
+            wt_full::exports::windtoolkit::wt::ui::FieldKind::Choice(opts) => opts,
+            _ => Vec::new(),
+        },
+        section: f.section,
+        restart: f.restart,
+    }
+}
+
+fn field_kind_name(k: &wt_full::exports::windtoolkit::wt::ui::FieldKind) -> String {
+    use wt_full::exports::windtoolkit::wt::ui::FieldKind as K;
+    match k {
+        K::Text => "text",
+        K::Secret => "secret",
+        K::Boolean => "boolean",
+        K::Items => "items",
+        K::Path(true) => "dir",
+        K::Path(false) => "path",
+        K::Int(_) => "int",
+        K::Float(_) => "float",
+        K::Slider(_) => "slider",
+        K::Choice(_) => "choice",
+    }
+    .to_string()
+}
+
+fn convert_row(r: wt_full::exports::windtoolkit::wt::ui::Row) -> crate::host::ViewRow {
+    crate::host::ViewRow {
+        key: r.key,
+        cells: r.cells,
+        tone: r.tone,
+        actions: r.actions,
+    }
+}
+
+fn convert_view(v: wt_full::exports::windtoolkit::wt::ui::View) -> crate::host::ComponentView {
+    use wt_full::exports::windtoolkit::wt::ui::Block as B;
+    let blocks = v
+        .blocks
+        .into_iter()
+        .map(|b| match b {
+            B::Stats(items) => crate::host::ViewBlock::Stats(
+                items
+                    .into_iter()
+                    .map(|s| crate::host::ViewStat {
+                        label: s.label,
+                        value: s.value,
+                        hint: s.hint,
+                    })
+                    .collect(),
+            ),
+            B::Entries(rows) => {
+                crate::host::ViewBlock::Entries(rows.into_iter().map(convert_row).collect())
+            }
+            B::Table((cols, rows)) => crate::host::ViewBlock::Table {
+                columns: cols
+                    .into_iter()
+                    .map(|c| crate::host::ViewColumn {
+                        key: c.key,
+                        label: c.label,
+                        weight: c.weight,
+                    })
+                    .collect(),
+                rows: rows.into_iter().map(convert_row).collect(),
+            },
+            B::Form(f) => crate::host::ViewBlock::Form {
+                fields: f.fields.into_iter().map(convert_field).collect(),
+                submit: f.submit,
+            },
+            B::Board(lanes) => crate::host::ViewBlock::Board(
+                lanes
+                    .into_iter()
+                    .map(|l| crate::host::ViewLane {
+                        id: l.id,
+                        title: l.title,
+                        rows: l.rows.into_iter().map(convert_row).collect(),
+                    })
+                    .collect(),
+            ),
+        })
+        .collect();
+    crate::host::ComponentView {
+        id: v.id,
+        title: v.title,
+        desc: v.desc,
+        icon: v.icon,
+        order: v.order,
+        actions: v.actions,
+        blocks,
+        component: String::new(),
+    }
+}
+
+fn convert_prompt_base(
+    p: wt::windtoolkit::wt::types::PromptSection,
+) -> crate::host::ComponentPromptSection {
+    crate::host::ComponentPromptSection {
+        title: p.title,
+        body: p.body,
+        order: p.order,
+        component: String::new(),
+    }
+}
+
+fn convert_prompt_full(
+    p: wt_full::windtoolkit::wt::types::PromptSection,
+) -> crate::host::ComponentPromptSection {
+    crate::host::ComponentPromptSection {
+        title: p.title,
+        body: p.body,
+        order: p.order,
+        component: String::new(),
+    }
+}
+
+fn to_wit_kind(k: crate::hook::EventKind) -> wt_full::exports::windtoolkit::wt::hooks::EventKind {
+    use crate::hook::EventKind as E;
+    use wt_full::exports::windtoolkit::wt::hooks::EventKind as W;
+    match k {
+        E::AgentStart => W::AgentStart,
+        E::AgentEnd => W::AgentEnd,
+        E::TurnStart => W::TurnStart,
+        E::TurnEnd => W::TurnEnd,
+        E::BeforeLlm => W::BeforeLlm,
+        E::AfterLlm => W::AfterLlm,
+        E::BeforeTool => W::BeforeTool,
+        E::AfterTool => W::AfterTool,
+        E::BeforeCompact => W::BeforeCompact,
+        E::Context => W::Context,
+    }
+}
+
+fn to_wit_risk(r: &str) -> wt_full::windtoolkit::wt::types::RiskTier {
+    use wt_full::windtoolkit::wt::types::RiskTier as R;
+    match r {
+        "low" => R::Low,
+        "medium" => R::Medium,
+        "high" => R::High,
+        "critical" => R::Critical,
+        _ => R::None,
+    }
+}
+
+fn from_wit_verdict(v: wt_full::exports::windtoolkit::wt::hooks::Verdict) -> crate::hook::Verdict {
+    use crate::hook::Verdict as V;
+    use wt_full::exports::windtoolkit::wt::hooks::Verdict as W;
+    match v {
+        W::Pass => V::Pass,
+        W::Allow => V::Allow,
+        W::Ask(m) => V::Ask(m),
+        W::Deny(m) => V::Deny(m),
+        W::Modify(m) => V::Modify(m),
+        W::Steer(m) => V::Steer(m),
+        W::FollowUp(m) => V::FollowUp(m),
     }
 }
